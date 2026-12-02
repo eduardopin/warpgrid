@@ -325,7 +325,9 @@ public:
                       cudaStream_t shared_stream,
                       int max_ctx_chunk, const std::string& draft_vocab_file = "",
                       int n_dspark_slots = 4,
-                      const std::string& tokenizer_json_path = "");
+                      const std::string& tokenizer_json_path = "",
+                      const SafetensorsFile* target_st = nullptr,
+                      bool low_mem = false);
 
     void alloc_df2_snapshots(int num_snaps);
     void save_df2_snapshot(int slot_id, int snap_id, cudaStream_t s);

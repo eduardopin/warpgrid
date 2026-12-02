@@ -15,6 +15,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <string>
@@ -27,6 +28,8 @@ struct LayerWeights {
     bool is_local = true;
     bool is_loop_core = false;
     bool is_mxfp8 = false;
+    bool is_q3 = false;
+    bool is_q2 = false;
 
     // Norms
     __nv_bfloat16* attn_norm = nullptr; // [D] (local) or [3, D] stacked (q, k, v) for global
@@ -84,15 +87,21 @@ struct LayerWeights {
     __nv_bfloat16* gate_weight = nullptr; // [128, 2304]
     float* gate_bias = nullptr;           // [128]
 
-    // MoE experts (NVFP4 or MXFP8)
+    // MoE experts (NVFP4, MXFP8, Q3_G64, or Q2_G64)
     uint8_t* w13_weight = nullptr;
-    uint8_t* w13_scale = nullptr;
+    uint8_t* w13_hi = nullptr;       // Q3_G64 high bitplane [E, 2*inter, D/8]
+    uint8_t* w13_scale = nullptr;    // NVFP4/MXFP8 scales
+    __half*  w13_q_scale = nullptr;  // Q3/Q2 F16 scales [E, 2*inter, D/64]
+    __half*  w13_q_min = nullptr;    // Q3/Q2 F16 mins   [E, 2*inter, D/64]
     uint8_t* w13_scale_swiz = nullptr; // Blackwell 128x4 swizzled scales for cuBLASLt NVFP4
     float* w13_amax = nullptr;
     float* w13_denom = nullptr;
     std::vector<float> h_w13_gscale;   // [128] host amax/denom for zero-sync cuBLASLt alpha
     uint8_t* w2_weight = nullptr;
-    uint8_t* w2_scale = nullptr;
+    uint8_t* w2_hi = nullptr;        // Q3_G64 high bitplane [E, D, inter/8]
+    uint8_t* w2_scale = nullptr;     // NVFP4/MXFP8 scales
+    __half*  w2_q_scale = nullptr;   // Q3/Q2 F16 scales [E, D, inter/64]
+    __half*  w2_q_min = nullptr;     // Q3/Q2 F16 mins   [E, D, inter/64]
     uint8_t* w2_scale_swiz = nullptr;
     float* w2_amax = nullptr;
     float* w2_denom = nullptr;
@@ -326,6 +335,11 @@ public:
     bool has_fp8_tc = false;
     int gpu_cc_major = 0;
     int gpu_cc_minor = 0;
+    bool low_mem = false;
+    bool disable_vision = false;
+    int active_moe_streams = kMoeStreams;
+    void* h_embed_mapped = nullptr;          // zero-copy host-mapped embed.weight in --low-mem
+    __nv_bfloat16* d_dense_dequant_ws = nullptr; // shared scratch for FP8->BF16 prefill in --low-mem
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 
@@ -465,6 +479,10 @@ private:
     void free_slot_vision_local(int slot_id);
     void* alloc_gpu(size_t bytes);
     void linear_bf16(const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y, int M, int N, int K);
+    void linear_dense_bf16_or_fp8(const __nv_bfloat16* X, const __nv_bfloat16* W_bf16,
+                                  const uint8_t* W_fp8, const float* W_sc,
+                                  __nv_bfloat16* Y, int M, int N, int K);
+    void linear_unembed_to_fp32(const __nv_bfloat16* X, float* Y_fp32, int M);
     void linear_bf16_to_fp32(const __nv_bfloat16* X, const __nv_bfloat16* W, float* Y, int M, int N, int K);
     void linear_nvfp4_lt(const uint8_t* X_fp4, const uint8_t* X_scale,
                          const uint8_t* W_fp4, const uint8_t* W_scale,

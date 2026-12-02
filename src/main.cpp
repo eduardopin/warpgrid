@@ -24,6 +24,8 @@ int main(int argc, char** argv) {
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
+    bool low_mem = false;
+    bool disable_vision = false;
     double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
@@ -99,6 +101,8 @@ int main(int argc, char** argv) {
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
+        else if (a == "--low-mem") low_mem = true;
+        else if (a == "--no-vision") disable_vision = true;
         else if (a == "--fast-fp8") {
             head_nvfp4 = true;
             draft_nvfp4 = true;
@@ -131,6 +135,13 @@ int main(int argc, char** argv) {
         model.dense_nvfp4 = dense_nvfp4;
         model.moe_nvfp4 = moe_nvfp4;
         model.local_kv_fp8 = local_kv_fp8;
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
+        model.low_mem = low_mem;
+        model.disable_vision = disable_vision;
+#else
+        (void)low_mem;
+        (void)disable_vision;
+#endif
         model.kv_budget_gb = kv_budget_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
         model.draft_vocab_file = draft_vocab_file;

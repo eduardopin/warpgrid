@@ -1,6 +1,7 @@
 #include "bf16x.hpp"
 #include "model.hpp"
 #include "kernels.cuh"
+#include "quant_q3_q2.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -60,6 +61,7 @@ Inkling2Model::~Inkling2Model() {
     if (h_moe_wts) cudaFreeHost(h_moe_wts);
     if (h_moe_packed_tok) cudaFreeHost(h_moe_packed_tok);
     if (h_moe_packed_wt) cudaFreeHost(h_moe_packed_wt);
+    if (h_embed_mapped) cudaFreeHost(h_embed_mapped);
     for (int s = 0; s < kMaxSlotsCap; ++s) free_slot_vision_local(s);
     for (void* p : extra_allocs) cudaFree(p);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
@@ -96,6 +98,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaDeviceGetAttribute(&gpu_cc_minor, cudaDevAttrComputeCapabilityMinor, cuda_dev));
     has_blackwell_tc = (gpu_cc_major >= 10);
     has_fp8_tc = (gpu_cc_major > 8) || (gpu_cc_major == 8 && gpu_cc_minor >= 9);
+    {
+        size_t init_free = 0, init_total = 0;
+        if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0 && init_total <= (16ULL << 30)) {
+            if (!low_mem) {
+                fprintf(stderr, "[warpgrid] GPU VRAM %.2f GiB <= 16 GiB; auto-enabling --low-mem mode\n",
+                        (double)init_total / (1024.0 * 1024.0 * 1024.0));
+                low_mem = true;
+            }
+        }
+    }
+    active_moe_streams = low_mem ? 2 : kMoeStreams;
     if (!has_blackwell_tc) {
         if (head_nvfp4 || draft_nvfp4 || dense_nvfp4 || moe_nvfp4) {
             fprintf(stderr, "[warpgrid] GPU sm_%d%d lacks Blackwell FP4/MXFP8 Tensor Cores; disabling NVFP4 fast paths\n",
@@ -157,38 +170,69 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     }
 
     std::vector<uint8_t> scratch;
-    scratch.reserve(512 * 1024 * 1024);
+    if (!low_mem) scratch.reserve(512 * 1024 * 1024);
 
     // Top-level weights
-    embed_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.embed.weight", scratch);
+    if (low_mem) {
+        const auto& em = st.info("model.llm.embed.weight");
+        CHECK_CUDA(cudaHostAlloc(&h_embed_mapped, em.nbytes, cudaHostAllocMapped));
+        st.read_into("model.llm.embed.weight", h_embed_mapped, em.nbytes);
+        void* d_embed_alias = nullptr;
+        CHECK_CUDA(cudaHostGetDevicePointer(&d_embed_alias, h_embed_mapped, 0));
+        embed_w = static_cast<__nv_bfloat16*>(d_embed_alias);
+    } else {
+        embed_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.embed.weight", scratch);
+    }
     embed_norm_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.embed_norm.weight", scratch);
     final_norm_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.norm.weight", scratch);
     int v_total = cfg.unpadded_vocab_size;
     int v_per_rank = (v_total + tp_size - 1) / tp_size;
     vocab_start = tp_rank * v_per_rank;
     vocab_local = std::max(0, std::min(v_total - vocab_start, v_per_rank));
-    unembed_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.unembed.weight", scratch);
-    unembed_w_local = unembed_w + (size_t)vocab_start * cfg.hidden_size;
     unembed_fp8 = (uint8_t*)alloc_gpu((size_t)vocab_local * cfg.hidden_size);
     unembed_sc  = (float*)alloc_gpu((size_t)vocab_local * sizeof(float));
-    launch_quantize_bf16_to_fp8_rowwise(unembed_w_local, unembed_fp8, unembed_sc, vocab_local, cfg.hidden_size, stream);
-    static const bool use_bf16x_head = !(getenv("WARPGRID_HEAD_BF16X") != nullptr && atoi(getenv("WARPGRID_HEAD_BF16X")) == 0);
-    if (use_bf16x_head && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
-        const uint8_t* h_unembed_raw = st.tensor_ptr("model.llm.unembed.weight");
-        if (h_unembed_raw == nullptr) {
-            st.load_to_host("model.llm.unembed.weight", scratch);
-            h_unembed_raw = scratch.data();
+    if (low_mem) {
+        // Quantize unembed in 16K-row chunks (~72 MiB temporary VRAM) and keep only FP8 in VRAM.
+        const int chunk_rows = 16384;
+        const size_t row_bytes = (size_t)cfg.hidden_size * sizeof(__nv_bfloat16);
+        __nv_bfloat16* d_tmp_u = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_tmp_u, (size_t)chunk_rows * row_bytes));
+        std::vector<uint8_t> h_chunk((size_t)chunk_rows * row_bytes);
+        for (int r0 = 0; r0 < vocab_local; r0 += chunk_rows) {
+            int nr = std::min(chunk_rows, vocab_local - r0);
+            size_t src_off = (size_t)(vocab_start + r0) * row_bytes;
+            st.read_slice("model.llm.unembed.weight", src_off, h_chunk.data(), (size_t)nr * row_bytes);
+            CHECK_CUDA(cudaMemcpy(d_tmp_u, h_chunk.data(), (size_t)nr * row_bytes, cudaMemcpyHostToDevice));
+            launch_quantize_bf16_to_fp8_rowwise(
+                d_tmp_u, unembed_fp8 + (size_t)r0 * cfg.hidden_size, unembed_sc + r0,
+                nr, cfg.hidden_size, stream);
+            CHECK_CUDA(cudaStreamSynchronize(stream));
         }
-        const uint16_t* h_unembed_local =
-            reinterpret_cast<const uint16_t*>(h_unembed_raw) + static_cast<size_t>(vocab_start) * static_cast<size_t>(cfg.hidden_size);
-        Bf16xBuffer encoded = bf16x_encode_host(h_unembed_local, vocab_local, cfg.hidden_size);
-        unembed_bf16x = (uint8_t*)alloc_gpu(encoded.data.size());
-        CHECK_CUDA(cudaMemcpy(unembed_bf16x, encoded.data.data(), encoded.data.size(), cudaMemcpyHostToDevice));
-    }
-    if (head_nvfp4 && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
-        unembed_fp4 = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 1));
-        unembed_fp4_sc = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 4));
-        launch_quantize_bf16_to_nvfp4(unembed_w_local, unembed_fp4, unembed_fp4_sc, vocab_local, cfg.hidden_size, stream);
+        cudaFree(d_tmp_u);
+        unembed_w = nullptr;
+        unembed_w_local = nullptr;
+    } else {
+        unembed_w = (__nv_bfloat16*)st.load_to_gpu("model.llm.unembed.weight", scratch);
+        unembed_w_local = unembed_w + (size_t)vocab_start * cfg.hidden_size;
+        launch_quantize_bf16_to_fp8_rowwise(unembed_w_local, unembed_fp8, unembed_sc, vocab_local, cfg.hidden_size, stream);
+        static const bool use_bf16x_head = !(getenv("WARPGRID_HEAD_BF16X") != nullptr && atoi(getenv("WARPGRID_HEAD_BF16X")) == 0);
+        if (use_bf16x_head && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
+            const uint8_t* h_unembed_raw = st.tensor_ptr("model.llm.unembed.weight");
+            if (h_unembed_raw == nullptr) {
+                st.load_to_host("model.llm.unembed.weight", scratch);
+                h_unembed_raw = scratch.data();
+            }
+            const uint16_t* h_unembed_local =
+                reinterpret_cast<const uint16_t*>(h_unembed_raw) + static_cast<size_t>(vocab_start) * static_cast<size_t>(cfg.hidden_size);
+            Bf16xBuffer encoded = bf16x_encode_host(h_unembed_local, vocab_local, cfg.hidden_size);
+            unembed_bf16x = (uint8_t*)alloc_gpu(encoded.data.size());
+            CHECK_CUDA(cudaMemcpy(unembed_bf16x, encoded.data.data(), encoded.data.size(), cudaMemcpyHostToDevice));
+        }
+        if (head_nvfp4 && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
+            unembed_fp4 = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 1));
+            unembed_fp4_sc = (uint8_t*)alloc_gpu((size_t)vocab_local * (size_t)(cfg.hidden_size >> 4));
+            launch_quantize_bf16_to_nvfp4(unembed_w_local, unembed_fp4, unembed_fp4_sc, vocab_local, cfg.hidden_size, stream);
+        }
     }
     if (head_nvfp4 || dense_nvfp4 || draft_nvfp4) {
         init_nvfp4_w4a4_scratch();
@@ -244,6 +288,19 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         CHECK_CUDA(cudaMemcpy(message_queries, stacked.data(), stacked.size() * sizeof(float), cudaMemcpyHostToDevice));
     }
 
+    // Allocate shared BF16 scratch matrix in --low-mem mode (reused for load-time FP8 quant & prefill dequant)
+    if (low_mem) {
+        int D_ws = cfg.hidden_size;
+        int q_dim_ws = tp.q_heads * cfg.head_dim;
+        int r_dim_ws = tp.q_heads * cfg.d_rel;
+        int kv_dim_ws = tp.kv_heads * cfg.head_dim;
+        int qrgs_dim_ws = 2 * q_dim_ws + r_dim_ws + tp.q_heads;
+        size_t max_elems = std::max<size_t>(
+            (size_t)qrgs_dim_ws * D_ws,
+            std::max<size_t>((size_t)2 * kv_dim_ws * D_ws, (size_t)D_ws * q_dim_ws));
+        d_dense_dequant_ws = (__nv_bfloat16*)alloc_gpu(max_elems * sizeof(__nv_bfloat16));
+    }
+
     // Load 24 layers
     layers.resize(cfg.num_hidden_layers);
     for (int i = 0; i < cfg.num_hidden_layers; ++i) {
@@ -274,79 +331,124 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             int r_dim = tp.q_heads * cfg.d_rel;
             int kv_dim = tp.kv_heads * cfg.head_dim;
             int qrgs_dim = 2 * q_dim + r_dim + tp.q_heads;
-            lw.w_qrgs = (__nv_bfloat16*)alloc_gpu((size_t)qrgs_dim * D * sizeof(__nv_bfloat16));
-            lw.wq        = lw.w_qrgs;
-            lw.wr        = lw.w_qrgs + (int64_t)q_dim * D;
-            lw.gate_attn = lw.w_qrgs + (int64_t)(q_dim + r_dim) * D;
-            lw.sink_proj = lw.w_qrgs + (int64_t)(2 * q_dim + r_dim) * D;
             auto copy_rows = [&](const std::string& name, __nv_bfloat16* dst, int row_start, int row_count, int cols) {
-                std::vector<uint8_t> raw;
-                st.load_to_host(name, raw);
                 size_t row_bytes = (size_t)cols * sizeof(__nv_bfloat16);
-                CHECK_CUDA(cudaMemcpy(dst, raw.data() + (size_t)row_start * row_bytes,
-                                      (size_t)row_count * row_bytes, cudaMemcpyHostToDevice));
+                const uint8_t* mapped = st.tensor_ptr(name);
+                if (mapped != nullptr) {
+                    CHECK_CUDA(cudaMemcpy(dst, mapped + (size_t)row_start * row_bytes,
+                                          (size_t)row_count * row_bytes, cudaMemcpyHostToDevice));
+                } else {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(name, raw);
+                    CHECK_CUDA(cudaMemcpy(dst, raw.data() + (size_t)row_start * row_bytes,
+                                          (size_t)row_count * row_bytes, cudaMemcpyHostToDevice));
+                }
             };
-            copy_rows(p + "attn.wq_du.weight", lw.wq, tp.q_head_start * cfg.head_dim, q_dim, D);
-            copy_rows(p + "attn.wr_du.weight", lw.wr, tp.q_head_start * cfg.d_rel, r_dim, D);
-            copy_rows(p + "attn.gate_attn.weight", lw.gate_attn, tp.q_head_start * cfg.head_dim, q_dim, D);
-            copy_rows(p + "attn.attn_sink_proj.weight", lw.sink_proj, tp.q_head_start, tp.q_heads, D);
-
-            lw.w_kv = (__nv_bfloat16*)alloc_gpu((size_t)2 * kv_dim * D * sizeof(__nv_bfloat16));
-            lw.wk = lw.w_kv;
-            lw.wv = lw.w_kv + (int64_t)kv_dim * D;
-            copy_rows(p + "attn.wk_dv.weight", lw.wk, tp.kv_head_start * cfg.head_dim, kv_dim, D);
-            copy_rows(p + "attn.wv_dv.weight", lw.wv, tp.kv_head_start * cfg.head_dim, kv_dim, D);
 
             lw.w_qrgs_fp8 = (uint8_t*)alloc_gpu((size_t)qrgs_dim * D);
             lw.w_qrgs_sc  = (float*)alloc_gpu((size_t)qrgs_dim * sizeof(float));
-            launch_quantize_bf16_to_fp8_rowwise(lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, qrgs_dim, D, stream);
             lw.w_kv_fp8   = (uint8_t*)alloc_gpu((size_t)2 * kv_dim * D);
             lw.w_kv_sc    = (float*)alloc_gpu((size_t)2 * kv_dim * sizeof(float));
-            launch_quantize_bf16_to_fp8_rowwise(lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, 2 * kv_dim, D, stream);
+            lw.wo_fp8     = (uint8_t*)alloc_gpu((size_t)D * q_dim);
+            lw.wo_sc      = (float*)alloc_gpu((size_t)D * sizeof(float));
 
-            if (tp_size == 1) {
-                lw.wo = (__nv_bfloat16*)st.load_to_gpu(p + "attn.wo_ud.weight", scratch);
-            } else {
-                std::vector<uint8_t> raw;
-                st.load_to_host(p + "attn.wo_ud.weight", raw);
-                std::vector<uint8_t> sharded((size_t)D * q_dim * sizeof(__nv_bfloat16));
-                size_t src_stride = (size_t)full_q_dim * sizeof(__nv_bfloat16);
-                size_t dst_stride = (size_t)q_dim * sizeof(__nv_bfloat16);
-                size_t col_off = (size_t)tp.q_head_start * cfg.head_dim * sizeof(__nv_bfloat16);
-                for (int d = 0; d < D; ++d) {
-                    memcpy(sharded.data() + (size_t)d * dst_stride,
-                           raw.data() + (size_t)d * src_stride + col_off, dst_stride);
+            if (low_mem) {
+                // Load BF16 into shared scratch, quantize to FP8, and do not keep BF16 copies in VRAM.
+                __nv_bfloat16* tmp_qrgs = d_dense_dequant_ws;
+                copy_rows(p + "attn.wq_du.weight", tmp_qrgs, tp.q_head_start * cfg.head_dim, q_dim, D);
+                copy_rows(p + "attn.wr_du.weight", tmp_qrgs + (int64_t)q_dim * D, tp.q_head_start * cfg.d_rel, r_dim, D);
+                copy_rows(p + "attn.gate_attn.weight", tmp_qrgs + (int64_t)(q_dim + r_dim) * D, tp.q_head_start * cfg.head_dim, q_dim, D);
+                copy_rows(p + "attn.attn_sink_proj.weight", tmp_qrgs + (int64_t)(2 * q_dim + r_dim) * D, tp.q_head_start, tp.q_heads, D);
+                launch_quantize_bf16_to_fp8_rowwise(tmp_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, qrgs_dim, D, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                __nv_bfloat16* tmp_kv = d_dense_dequant_ws;
+                copy_rows(p + "attn.wk_dv.weight", tmp_kv, tp.kv_head_start * cfg.head_dim, kv_dim, D);
+                copy_rows(p + "attn.wv_dv.weight", tmp_kv + (int64_t)kv_dim * D, tp.kv_head_start * cfg.head_dim, kv_dim, D);
+                launch_quantize_bf16_to_fp8_rowwise(tmp_kv, lw.w_kv_fp8, lw.w_kv_sc, 2 * kv_dim, D, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+
+                __nv_bfloat16* tmp_wo = d_dense_dequant_ws;
+                if (tp_size == 1) {
+                    copy_rows(p + "attn.wo_ud.weight", tmp_wo, 0, D, q_dim);
+                } else {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(p + "attn.wo_ud.weight", raw);
+                    std::vector<uint8_t> sharded((size_t)D * q_dim * sizeof(__nv_bfloat16));
+                    size_t src_stride = (size_t)full_q_dim * sizeof(__nv_bfloat16);
+                    size_t dst_stride = (size_t)q_dim * sizeof(__nv_bfloat16);
+                    size_t col_off = (size_t)tp.q_head_start * cfg.head_dim * sizeof(__nv_bfloat16);
+                    for (int d = 0; d < D; ++d) {
+                        memcpy(sharded.data() + (size_t)d * dst_stride,
+                               raw.data() + (size_t)d * src_stride + col_off, dst_stride);
+                    }
+                    CHECK_CUDA(cudaMemcpy(tmp_wo, sharded.data(), sharded.size(), cudaMemcpyHostToDevice));
                 }
-                lw.wo = (__nv_bfloat16*)alloc_gpu(sharded.size());
-                CHECK_CUDA(cudaMemcpy(lw.wo, sharded.data(), sharded.size(), cudaMemcpyHostToDevice));
-            }
-            lw.wo_fp8 = (uint8_t*)alloc_gpu((size_t)D * q_dim);
-            lw.wo_sc  = (float*)alloc_gpu((size_t)D * sizeof(float));
-            launch_quantize_bf16_to_fp8_rowwise(lw.wo, lw.wo_fp8, lw.wo_sc, D, q_dim, stream);
+                launch_quantize_bf16_to_fp8_rowwise(tmp_wo, lw.wo_fp8, lw.wo_sc, D, q_dim, stream);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                lw.qrgs_pad = ((qrgs_dim + 127) / 128) * 128;
+            } else {
+                lw.w_qrgs = (__nv_bfloat16*)alloc_gpu((size_t)qrgs_dim * D * sizeof(__nv_bfloat16));
+                lw.wq        = lw.w_qrgs;
+                lw.wr        = lw.w_qrgs + (int64_t)q_dim * D;
+                lw.gate_attn = lw.w_qrgs + (int64_t)(q_dim + r_dim) * D;
+                lw.sink_proj = lw.w_qrgs + (int64_t)(2 * q_dim + r_dim) * D;
+                copy_rows(p + "attn.wq_du.weight", lw.wq, tp.q_head_start * cfg.head_dim, q_dim, D);
+                copy_rows(p + "attn.wr_du.weight", lw.wr, tp.q_head_start * cfg.d_rel, r_dim, D);
+                copy_rows(p + "attn.gate_attn.weight", lw.gate_attn, tp.q_head_start * cfg.head_dim, q_dim, D);
+                copy_rows(p + "attn.attn_sink_proj.weight", lw.sink_proj, tp.q_head_start, tp.q_heads, D);
 
-            if (dense_nvfp4 && (D % 32) == 0 && (q_dim % 32) == 0) {
-                lw.w_qrgs_fp4 = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 2));
-                lw.w_qrgs_fp4_sc = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 16));
-                launch_quantize_bf16_to_nvfp4(lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, qrgs_dim, D, stream);
-                lw.w_kv_fp4 = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 2));
-                lw.w_kv_fp4_sc = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 16));
-                launch_quantize_bf16_to_nvfp4(lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, 2 * kv_dim, D, stream);
-                lw.wo_fp4 = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 2));
-                lw.wo_fp4_sc = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 16));
-                launch_quantize_bf16_to_nvfp4(lw.wo, lw.wo_fp4, lw.wo_fp4_sc, D, q_dim, stream);
-            }
+                lw.w_kv = (__nv_bfloat16*)alloc_gpu((size_t)2 * kv_dim * D * sizeof(__nv_bfloat16));
+                lw.wk = lw.w_kv;
+                lw.wv = lw.w_kv + (int64_t)kv_dim * D;
+                copy_rows(p + "attn.wk_dv.weight", lw.wk, tp.kv_head_start * cfg.head_dim, kv_dim, D);
+                copy_rows(p + "attn.wv_dv.weight", lw.wv, tp.kv_head_start * cfg.head_dim, kv_dim, D);
 
-            lw.qrgs_pad = ((qrgs_dim + 127) / 128) * 128;
-            if (has_blackwell_tc && (D % 128) == 0 && (kv_dim % 128) == 0 && (q_dim % 128) == 0) {
-                lw.w_qrgs_mxfp8 = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * D);
-                lw.w_qrgs_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * (D / 32));
-                launch_quantize_bf16_to_mxfp8(lw.w_qrgs, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, qrgs_dim, lw.qrgs_pad, D, stream);
-                lw.w_kv_mxfp8 = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * D);
-                lw.w_kv_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 32));
-                launch_quantize_bf16_to_mxfp8(lw.w_kv, lw.w_kv_mxfp8, lw.w_kv_mxfp8_sc, 2 * kv_dim, 2 * kv_dim, D, stream);
-                lw.wo_mxfp8 = (uint8_t*)alloc_gpu((size_t)D * q_dim);
-                lw.wo_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 32));
-                launch_quantize_bf16_to_mxfp8(lw.wo, lw.wo_mxfp8, lw.wo_mxfp8_sc, D, D, q_dim, stream);
+                launch_quantize_bf16_to_fp8_rowwise(lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, qrgs_dim, D, stream);
+                launch_quantize_bf16_to_fp8_rowwise(lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, 2 * kv_dim, D, stream);
+
+                if (tp_size == 1) {
+                    lw.wo = (__nv_bfloat16*)st.load_to_gpu(p + "attn.wo_ud.weight", scratch);
+                } else {
+                    std::vector<uint8_t> raw;
+                    st.load_to_host(p + "attn.wo_ud.weight", raw);
+                    std::vector<uint8_t> sharded((size_t)D * q_dim * sizeof(__nv_bfloat16));
+                    size_t src_stride = (size_t)full_q_dim * sizeof(__nv_bfloat16);
+                    size_t dst_stride = (size_t)q_dim * sizeof(__nv_bfloat16);
+                    size_t col_off = (size_t)tp.q_head_start * cfg.head_dim * sizeof(__nv_bfloat16);
+                    for (int d = 0; d < D; ++d) {
+                        memcpy(sharded.data() + (size_t)d * dst_stride,
+                               raw.data() + (size_t)d * src_stride + col_off, dst_stride);
+                    }
+                    lw.wo = (__nv_bfloat16*)alloc_gpu(sharded.size());
+                    CHECK_CUDA(cudaMemcpy(lw.wo, sharded.data(), sharded.size(), cudaMemcpyHostToDevice));
+                }
+                launch_quantize_bf16_to_fp8_rowwise(lw.wo, lw.wo_fp8, lw.wo_sc, D, q_dim, stream);
+
+                if (dense_nvfp4 && (D % 32) == 0 && (q_dim % 32) == 0) {
+                    lw.w_qrgs_fp4 = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 2));
+                    lw.w_qrgs_fp4_sc = (uint8_t*)alloc_gpu((size_t)qrgs_dim * (D / 16));
+                    launch_quantize_bf16_to_nvfp4(lw.w_qrgs, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, qrgs_dim, D, stream);
+                    lw.w_kv_fp4 = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 2));
+                    lw.w_kv_fp4_sc = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 16));
+                    launch_quantize_bf16_to_nvfp4(lw.w_kv, lw.w_kv_fp4, lw.w_kv_fp4_sc, 2 * kv_dim, D, stream);
+                    lw.wo_fp4 = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 2));
+                    lw.wo_fp4_sc = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 16));
+                    launch_quantize_bf16_to_nvfp4(lw.wo, lw.wo_fp4, lw.wo_fp4_sc, D, q_dim, stream);
+                }
+
+                lw.qrgs_pad = ((qrgs_dim + 127) / 128) * 128;
+                if (has_blackwell_tc && (D % 128) == 0 && (kv_dim % 128) == 0 && (q_dim % 128) == 0) {
+                    lw.w_qrgs_mxfp8 = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * D);
+                    lw.w_qrgs_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * (D / 32));
+                    launch_quantize_bf16_to_mxfp8(lw.w_qrgs, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, qrgs_dim, lw.qrgs_pad, D, stream);
+                    lw.w_kv_mxfp8 = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * D);
+                    lw.w_kv_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)(2 * kv_dim) * (D / 32));
+                    launch_quantize_bf16_to_mxfp8(lw.w_kv, lw.w_kv_mxfp8, lw.w_kv_mxfp8_sc, 2 * kv_dim, 2 * kv_dim, D, stream);
+                    lw.wo_mxfp8 = (uint8_t*)alloc_gpu((size_t)D * q_dim);
+                    lw.wo_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)D * (q_dim / 32));
+                    launch_quantize_bf16_to_mxfp8(lw.wo, lw.wo_mxfp8, lw.wo_mxfp8_sc, D, D, q_dim, stream);
+                }
             }
         }
 
@@ -441,6 +543,66 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         lw.gate_weight = (__nv_bfloat16*)st.load_to_gpu(p + "mlp.gate.weight", scratch);
         lw.gate_bias = (float*)st.load_to_gpu(p + "mlp.gate.bias", scratch);
+
+        lw.is_q3 = st.has(p + "mlp.experts.w13_q3_lo");
+        lw.is_q2 = !lw.is_q3 && st.has(p + "mlp.experts.w13_q2_weight");
+        if (lw.is_q3 || lw.is_q2) {
+            int E = cfg.n_routed_experts;
+            int D = cfg.hidden_size;
+            int full_inter = cfg.intermediate_size;
+            int loc_inter = tp.inter_local;
+            auto load_w13_q_sharded = [&](const std::string& name, size_t row_bytes) -> void* {
+                if (tp_size == 1) return st.load_to_gpu(name, scratch);
+                st.load_to_host(name, scratch);
+                size_t src_exp = (size_t)(2 * full_inter) * row_bytes;
+                size_t dst_exp = (size_t)(2 * loc_inter) * row_bytes;
+                size_t row_off = (size_t)(2 * tp.inter_start) * row_bytes;
+                std::vector<uint8_t> sh((size_t)E * dst_exp);
+                for (int e = 0; e < E; ++e) {
+                    memcpy(sh.data() + (size_t)e * dst_exp,
+                           scratch.data() + (size_t)e * src_exp + row_off, dst_exp);
+                }
+                void* d_p = alloc_gpu(sh.size());
+                CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
+                return d_p;
+            };
+            auto load_w2_q_sharded = [&](const std::string& name, int elem_div, size_t elem_bytes) -> void* {
+                if (tp_size == 1) return st.load_to_gpu(name, scratch);
+                st.load_to_host(name, scratch);
+                size_t src_row = (size_t)(full_inter / elem_div) * elem_bytes;
+                size_t dst_row = (size_t)(loc_inter / elem_div) * elem_bytes;
+                size_t col_off = (size_t)(tp.inter_start / elem_div) * elem_bytes;
+                std::vector<uint8_t> sh((size_t)E * D * dst_row);
+                for (int e = 0; e < E; ++e) {
+                    const uint8_t* s_e = scratch.data() + (size_t)e * D * src_row;
+                    uint8_t* d_e = sh.data() + (size_t)e * D * dst_row;
+                    for (int d = 0; d < D; ++d) {
+                        memcpy(d_e + (size_t)d * dst_row, s_e + (size_t)d * src_row + col_off, dst_row);
+                    }
+                }
+                void* d_p = alloc_gpu(sh.size());
+                CHECK_CUDA(cudaMemcpy(d_p, sh.data(), sh.size(), cudaMemcpyHostToDevice));
+                return d_p;
+            };
+            if (lw.is_q3) {
+                lw.w13_weight  = (uint8_t*)load_w13_q_sharded(p + "mlp.experts.w13_q3_lo", (size_t)(D / 4));
+                lw.w13_hi      = (uint8_t*)load_w13_q_sharded(p + "mlp.experts.w13_q3_hi", (size_t)(D / 8));
+                lw.w13_q_scale = (__half*)load_w13_q_sharded(p + "mlp.experts.w13_q3_scale", (size_t)(D / 64) * sizeof(__half));
+                lw.w13_q_min   = (__half*)load_w13_q_sharded(p + "mlp.experts.w13_q3_min", (size_t)(D / 64) * sizeof(__half));
+                lw.w2_weight   = (uint8_t*)load_w2_q_sharded(p + "mlp.experts.w2_q3_lo", 4, 1);
+                lw.w2_hi       = (uint8_t*)load_w2_q_sharded(p + "mlp.experts.w2_q3_hi", 8, 1);
+                lw.w2_q_scale  = (__half*)load_w2_q_sharded(p + "mlp.experts.w2_q3_scale", 64, sizeof(__half));
+                lw.w2_q_min    = (__half*)load_w2_q_sharded(p + "mlp.experts.w2_q3_min", 64, sizeof(__half));
+            } else {
+                lw.w13_weight  = (uint8_t*)load_w13_q_sharded(p + "mlp.experts.w13_q2_weight", (size_t)(D / 4));
+                lw.w13_q_scale = (__half*)load_w13_q_sharded(p + "mlp.experts.w13_q2_scale", (size_t)(D / 64) * sizeof(__half));
+                lw.w13_q_min   = (__half*)load_w13_q_sharded(p + "mlp.experts.w13_q2_min", (size_t)(D / 64) * sizeof(__half));
+                lw.w2_weight   = (uint8_t*)load_w2_q_sharded(p + "mlp.experts.w2_q2_weight", 4, 1);
+                lw.w2_q_scale  = (__half*)load_w2_q_sharded(p + "mlp.experts.w2_q2_scale", 64, sizeof(__half));
+                lw.w2_q_min    = (__half*)load_w2_q_sharded(p + "mlp.experts.w2_q2_min", 64, sizeof(__half));
+            }
+            continue;
+        }
 
         lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
         bool convert_mxfp8 = lw.is_mxfp8 && moe_nvfp4 &&
@@ -626,6 +788,18 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         }
     }
 
+    bool has_q3_or_q2 = false;
+    for (const auto& lw : layers) {
+        if (lw.is_q3 || lw.is_q2) {
+            has_q3_or_q2 = true;
+            break;
+        }
+    }
+    if (has_q3_or_q2 && use_cuda_graph) {
+        fprintf(stderr, "[warpgrid] Q3/Q2 MoE checkpoint detected; disabling CUDA graph capture for batched MoE compatibility\n");
+        use_cuda_graph = false;
+    }
+
     if (tp_size > 1) {
         cfg.num_attention_heads = tp.q_heads;
         cfg.num_key_value_heads = tp.kv_heads;
@@ -640,7 +814,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) visits.push_back({i, 0});
 
     max_blocks_per_seq = (max_seq_len + 63) / 64;
-    num_snapshots = compute_num_snapshots(max_slots);
+    num_snapshots = low_mem ? ((max_slots == 1) ? 1 : std::min(4, max_slots)) : compute_num_snapshots(max_slots);
 
     caches.resize(visits.size());
     size_t kv_bytes_total = 0;
@@ -824,7 +998,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_attn_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_raw = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
     d_mlp_out = (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
-    size_t split_slots = std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * 32);
+    size_t split_slots = low_mem
+        ? std::max((size_t)std::max(8, max_slots * 8) * 16, (size_t)16 * 16)
+        : std::max((size_t)std::max(kSampledVerifyMaxRows, max_slots) * 16, (size_t)16 * 32);
     d_split_scratch = (float*)alloc_gpu(split_slots * cfg.num_attention_heads * (cfg.head_dim + 2) * sizeof(float));
 
     d_topk_ids = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
@@ -840,21 +1016,25 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     d_exp_gu = (__nv_bfloat16*)alloc_gpu((size_t)(T + 16) * 2 * cfg.intermediate_size * sizeof(__nv_bfloat16));
     d_exp_act = (__nv_bfloat16*)alloc_gpu((size_t)T * cfg.intermediate_size * sizeof(__nv_bfloat16));
     d_exp_down = (__nv_bfloat16*)alloc_gpu((size_t)(T + 16) * D * sizeof(__nv_bfloat16));
-    d_exp_x_fp4 = (uint8_t*)alloc_gpu((size_t)(T + 16) * D);
-    d_exp_x_scale = (uint8_t*)alloc_gpu((size_t)T_pad128 * (D / 16));
-    d_exp_act_fp4 = (uint8_t*)alloc_gpu((size_t)(T + 16) * cfg.intermediate_size);
-    d_exp_act_scale = (uint8_t*)alloc_gpu((size_t)T_pad128 * (cfg.intermediate_size / 16));
-    for (int s = 0; s < kMoeStreams; ++s) {
+    if (has_blackwell_tc) {
+        d_exp_x_fp4 = (uint8_t*)alloc_gpu((size_t)(T + 16) * D);
+        d_exp_x_scale = (uint8_t*)alloc_gpu((size_t)T_pad128 * (D / 16));
+        d_exp_act_fp4 = (uint8_t*)alloc_gpu((size_t)(T + 16) * cfg.intermediate_size);
+        d_exp_act_scale = (uint8_t*)alloc_gpu((size_t)T_pad128 * (cfg.intermediate_size / 16));
+    }
+    for (int s = 0; s < active_moe_streams; ++s) {
         d_exp_w13_bf16_s[s] = (s == 0) ? d_exp_w13_bf16 : (__nv_bfloat16*)alloc_gpu((size_t)2 * cfg.intermediate_size * D * sizeof(__nv_bfloat16));
         d_exp_w2_bf16_s[s]  = (s == 0) ? d_exp_w2_bf16  : (__nv_bfloat16*)alloc_gpu((size_t)D * cfg.intermediate_size * sizeof(__nv_bfloat16));
         d_exp_x_s[s]        = (s == 0) ? d_exp_x        : (__nv_bfloat16*)alloc_gpu((size_t)T * D * sizeof(__nv_bfloat16));
         d_exp_gu_s[s]       = (s == 0) ? d_exp_gu       : (__nv_bfloat16*)alloc_gpu((size_t)(T + 16) * 2 * cfg.intermediate_size * sizeof(__nv_bfloat16));
         d_exp_act_s[s]      = (s == 0) ? d_exp_act      : (__nv_bfloat16*)alloc_gpu((size_t)T * cfg.intermediate_size * sizeof(__nv_bfloat16));
         d_exp_down_s[s]     = (s == 0) ? d_exp_down     : (__nv_bfloat16*)alloc_gpu((size_t)(T + 16) * D * sizeof(__nv_bfloat16));
-        d_exp_x_fp4_s[s]    = (s == 0) ? d_exp_x_fp4    : (uint8_t*)alloc_gpu((size_t)(T + 16) * D);
-        d_exp_x_scale_s[s]  = (s == 0) ? d_exp_x_scale  : (uint8_t*)alloc_gpu((size_t)T_pad128 * (D / 16));
-        d_exp_act_fp4_s[s]  = (s == 0) ? d_exp_act_fp4  : (uint8_t*)alloc_gpu((size_t)(T + 16) * cfg.intermediate_size);
-        d_exp_act_scale_s[s]= (s == 0) ? d_exp_act_scale: (uint8_t*)alloc_gpu((size_t)T_pad128 * (cfg.intermediate_size / 16));
+        if (has_blackwell_tc) {
+            d_exp_x_fp4_s[s]    = (s == 0) ? d_exp_x_fp4    : (uint8_t*)alloc_gpu((size_t)(T + 16) * D);
+            d_exp_x_scale_s[s]  = (s == 0) ? d_exp_x_scale  : (uint8_t*)alloc_gpu((size_t)T_pad128 * (D / 16));
+            d_exp_act_fp4_s[s]  = (s == 0) ? d_exp_act_fp4  : (uint8_t*)alloc_gpu((size_t)(T + 16) * cfg.intermediate_size);
+            d_exp_act_scale_s[s]= (s == 0) ? d_exp_act_scale: (uint8_t*)alloc_gpu((size_t)T_pad128 * (cfg.intermediate_size / 16));
+        }
     }
     d_moe_out_fp32 = (float*)alloc_gpu((size_t)T * D * sizeof(float));
     d_exp_tok_idx = (int32_t*)alloc_gpu((size_t)T * cfg.num_experts_per_tok * sizeof(int32_t));
@@ -868,7 +1048,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaHostAlloc(&h_moe_wts, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_tok, (size_t)T * cfg.num_experts_per_tok * sizeof(int32_t), cudaHostAllocDefault));
     CHECK_CUDA(cudaHostAlloc(&h_moe_packed_wt, (size_t)T * cfg.num_experts_per_tok * sizeof(float), cudaHostAllocDefault));
-    int max_logit_rows = std::max(kSampledVerifyMaxRows, max_slots);
+    int max_logit_rows = low_mem
+        ? std::min(kSampledVerifyMaxRows, std::max(8, max_slots * 8))
+        : std::max(kSampledVerifyMaxRows, max_slots);
     d_logits = (float*)alloc_gpu((size_t)max_logit_rows * (size_t)std::max(vocab_local, 1) * sizeof(float));
     d_out_token = (int32_t*)alloc_gpu((size_t)max_logit_rows * sizeof(int32_t));
     d_out_val = (float*)alloc_gpu((size_t)max_logit_rows * sizeof(float));
@@ -903,9 +1085,11 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
         }
     }
-    {
+    if (!disable_vision) {
         std::vector<uint8_t> vis_scratch;
         vision.try_load(st, cfg, vis_scratch);
+    } else {
+        fprintf(stderr, "[warpgrid] Vision encoder skipped (--no-vision)\n");
     }
     CHECK_CUDA(cudaStreamSynchronize(stream));
     auto t1 = std::chrono::steady_clock::now();
@@ -919,14 +1103,19 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         dspark.use_nvfp4 = draft_nvfp4;
         dspark.load_dflash2(dflash2_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
                             max_batch_tokens, draft_vocab_file, n_ds_slots,
-                            model_dir + "/tokenizer.json");
+                            model_dir + "/tokenizer.json", &st, low_mem);
         if (tp_size == 1 && unembed_bf16x != nullptr) {
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
         dspark.alloc_df2_snapshots(num_snapshots);
     } else if (draft_k > 0 && tp_rank == 0) {
-        dspark.load(model_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
-                    max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
+        if (low_mem && unembed_w == nullptr) {
+            fprintf(stderr, "[warpgrid] Legacy DSpark drafter requires full BF16 unembed; use --dflash2 in --low-mem mode\n");
+            draft_k = 0;
+        } else {
+            dspark.load(model_dir, embed_w, embed_norm_w, unembed_w, cublas, stream,
+                        max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
+        }
     }
 }
 
@@ -1084,6 +1273,32 @@ void Inkling2Model::linear_bf16(
         &beta,
         Y, CUDA_R_16BF, N,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+}
+
+void Inkling2Model::linear_dense_bf16_or_fp8(
+    const __nv_bfloat16* X, const __nv_bfloat16* W_bf16,
+    const uint8_t* W_fp8, const float* W_sc,
+    __nv_bfloat16* Y, int M, int N, int K)
+{
+    if (W_bf16 != nullptr) {
+        linear_bf16(X, W_bf16, Y, M, N, K);
+        return;
+    }
+    launch_dequant_fp8_rowwise_to_bf16(W_fp8, W_sc, d_dense_dequant_ws, N, K, stream);
+    linear_bf16(X, d_dense_dequant_ws, Y, M, N, K);
+}
+
+void Inkling2Model::linear_unembed_to_fp32(const __nv_bfloat16* X, float* Y_fp32, int M) {
+    int D = cfg.hidden_size;
+    if (unembed_w_local != nullptr) {
+        linear_bf16_to_fp32(X, unembed_w_local, Y_fp32, M, vocab_local, D);
+        return;
+    }
+    for (int off = 0; off < M; off += 8) {
+        int ch = std::min(8, M - off);
+        launch_fp8_small_gemm(X + (int64_t)off * D, unembed_fp8, unembed_sc, nullptr,
+                              Y_fp32 + (int64_t)off * vocab_local, ch, vocab_local, D, stream);
+    }
 }
 
 void Inkling2Model::linear_bf16_to_fp32(
@@ -1282,7 +1497,7 @@ void Inkling2Model::run_moe_grouped_prefill(
 
     static const bool disable_fused_tc = (getenv("WARPGRID_MOE_NO_FUSED_TC") != nullptr && atoi(getenv("WARPGRID_MOE_NO_FUSED_TC")) != 0);
     static const int bm16_min_t = (getenv("WARPGRID_MOE_BM16_MIN_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM16_MIN_T")) : 16;
-    if (has_blackwell_tc && !disable_fused_tc && T >= bm16_min_t && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
+    if (has_blackwell_tc && !lw.is_q3 && !lw.is_q2 && !disable_fused_tc && T >= bm16_min_t && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
         uint8_t* act_q = reinterpret_cast<uint8_t*>(d_moe_act_bf16);
         uint8_t* act_sc = act_q + (size_t)T * K * inter;
         if (lw.is_mxfp8) {
@@ -1306,7 +1521,7 @@ void Inkling2Model::run_moe_grouped_prefill(
     }
 
     static const bool force_worklist = (getenv("WARPGRID_MOE_WORKLIST") != nullptr && atoi(getenv("WARPGRID_MOE_WORKLIST")) != 0);
-    bool use_worklist = force_worklist || (!lw.is_mxfp8 && T <= 64) || lw.is_mxfp8;
+    bool use_worklist = !lw.is_q3 && !lw.is_q2 && (force_worklist || (!lw.is_mxfp8 && T <= 64) || lw.is_mxfp8);
     if (use_worklist && E <= 128 && (D % 32) == 0 && (inter % 32) == 0) {
         if (lw.is_mxfp8) {
             launch_moe_worklist_mxfp8(
@@ -1353,7 +1568,7 @@ void Inkling2Model::run_moe_grouped_prefill(
     CHECK_CUDA(cudaMemcpyAsync(d_exp_tok_idx, h_moe_packed_tok, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaMemcpyAsync(d_exp_gammas, h_moe_packed_wt, tk * sizeof(float), cudaMemcpyHostToDevice, stream));
     CHECK_CUDA(cudaEventRecord(moe_start_ev, stream));
-    for (int s = 0; s < kMoeStreams; ++s) {
+    for (int s = 0; s < active_moe_streams; ++s) {
         CHECK_CUDA(cudaStreamWaitEvent(moe_streams[s], moe_start_ev, 0));
     }
 
@@ -1361,13 +1576,13 @@ void Inkling2Model::run_moe_grouped_prefill(
     for (int e = 0; e < E; ++e) {
         int M = counts[e];
         if (M == 0) continue;
-        int s = active_idx++ & (kMoeStreams - 1);
+        int s = active_idx++ % active_moe_streams;
         cudaStream_t st_e = moe_streams[s];
         int off = offsets[e];
         const int32_t* idx_e = d_exp_tok_idx + off;
         const float* wt_e = d_exp_gammas + off;
 
-        if (has_blackwell_tc && !lw.is_mxfp8 && M >= 16) {
+        if (has_blackwell_tc && !lw.is_q3 && !lw.is_q2 && !lw.is_mxfp8 && M >= 16) {
             int M_pad = ((M + 15) / 16) * 16;
             const uint8_t* w13_e = lw.w13_weight + (size_t)e * (2 * inter) * (D / 2);
             const uint8_t* s13_e = lw.w13_scale_swiz + (size_t)e * (2 * inter) * (D / 16);
@@ -1382,7 +1597,7 @@ void Inkling2Model::run_moe_grouped_prefill(
             launch_scatter_add_bf16_to_fp32(d_exp_down_s[s], idx_e, d_moe_out_fp32, M, D, st_e);
             continue;
         }
-        if (has_blackwell_tc && lw.is_mxfp8 && lw.w13_scale_swiz && lw.w2_scale_swiz && M >= 16) {
+        if (has_blackwell_tc && !lw.is_q3 && !lw.is_q2 && lw.is_mxfp8 && lw.w13_scale_swiz && lw.w2_scale_swiz && M >= 16) {
             int M_pad = ((M + 15) / 16) * 16;
             const uint8_t* w13_e = lw.w13_weight + (size_t)e * (2 * inter) * D;
             const uint8_t* s13_e = lw.w13_scale_swiz + (size_t)e * (2 * inter) * (D / 32);
@@ -1399,7 +1614,13 @@ void Inkling2Model::run_moe_grouped_prefill(
         }
 
         launch_gather_bf16(x, idx_e, d_exp_x_s[s], M, D, st_e);
-        if (lw.is_mxfp8) {
+        if (lw.is_q3) {
+            launch_dequant_q3_matrix(lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min, e,
+                                     d_exp_w13_bf16_s[s], 2 * inter, D, st_e);
+        } else if (lw.is_q2) {
+            launch_dequant_q2_matrix(lw.w13_weight, lw.w13_q_scale, lw.w13_q_min, e,
+                                     d_exp_w13_bf16_s[s], 2 * inter, D, st_e);
+        } else if (lw.is_mxfp8) {
             launch_dequant_mxfp8_matrix(lw.w13_weight, lw.w13_scale, e, d_exp_w13_bf16_s[s], 2 * inter, D, st_e);
         } else {
             launch_dequant_nvfp4_matrix(lw.w13_weight, lw.w13_scale, lw.w13_amax, lw.w13_denom, e,
@@ -1417,7 +1638,13 @@ void Inkling2Model::run_moe_grouped_prefill(
         }
         launch_swiglu_softcap_bf16(d_exp_gu_s[s], wt_e, d_exp_act_s[s], M, inter,
                                    cfg.mlp_gate_softcap, cfg.mlp_up_softcap, st_e);
-        if (lw.is_mxfp8) {
+        if (lw.is_q3) {
+            launch_dequant_q3_matrix(lw.w2_weight, lw.w2_hi, lw.w2_q_scale, lw.w2_q_min, e,
+                                     d_exp_w2_bf16_s[s], D, inter, st_e);
+        } else if (lw.is_q2) {
+            launch_dequant_q2_matrix(lw.w2_weight, lw.w2_q_scale, lw.w2_q_min, e,
+                                     d_exp_w2_bf16_s[s], D, inter, st_e);
+        } else if (lw.is_mxfp8) {
             launch_dequant_mxfp8_matrix(lw.w2_weight, lw.w2_scale, e, d_exp_w2_bf16_s[s], D, inter, st_e);
         } else {
             launch_dequant_nvfp4_matrix(lw.w2_weight, lw.w2_scale, lw.w2_amax, lw.w2_denom, e,
@@ -1435,7 +1662,7 @@ void Inkling2Model::run_moe_grouped_prefill(
         }
         launch_scatter_add_bf16_to_fp32(d_exp_down_s[s], idx_e, d_moe_out_fp32, M, D, st_e);
     }
-    for (int s = 0; s < kMoeStreams; ++s) {
+    for (int s = 0; s < active_moe_streams; ++s) {
         CHECK_CUDA(cudaEventRecord(moe_done_ev[s], moe_streams[s]));
         CHECK_CUDA(cudaStreamWaitEvent(stream, moe_done_ev[s], 0));
     }
@@ -1758,14 +1985,14 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                 linear_dense_mxfp8(v_in, lw.w_kv_mxfp8 + (size_t)kv_dim * D, lw.w_kv_mxfp8_sc + (size_t)kv_dim * (D / 32), d_V, T, kv_dim, D, false);
             }
         } else {
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, T, qrgs_dim, D);
+            linear_dense_bf16_or_fp8(q_in, lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, T, qrgs_dim, D);
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, T, q_dim, r_dim, cfg.num_attention_heads, stream);
             if (k_in == v_in) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, T, 2 * kv_dim, D);
+                linear_dense_bf16_or_fp8(k_in, lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, T, 2 * kv_dim, D);
                 launch_split_kv(d_kv_out, d_K, d_V, T, kv_dim, stream);
             } else {
-                linear_bf16(k_in, lw.wk, d_K, T, kv_dim, D);
-                linear_bf16(v_in, lw.wv, d_V, T, kv_dim, D);
+                linear_dense_bf16_or_fp8(k_in, lw.wk, lw.w_kv_fp8, lw.w_kv_sc, d_K, T, kv_dim, D);
+                linear_dense_bf16_or_fp8(v_in, lw.wv, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, T, kv_dim, D);
             }
         }
         mark_end(prof_dense_proj_ms);
@@ -1875,7 +2102,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         } else if (T >= 8 && lw.wo_mxfp8 != nullptr) {
             linear_dense_mxfp8(d_attn_raw, lw.wo_mxfp8, lw.wo_mxfp8_sc, d_attn_proj, T, D, q_dim, fused_attn_mxfp8);
         } else {
-            linear_bf16(d_attn_raw, lw.wo, d_attn_proj, T, D, q_dim);
+            linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, T, D, q_dim);
         }
         if (tp_size > 1) tp_comm.allreduce_bf16_sum(d_attn_proj, (size_t)T * D, stream);
         mark_end(prof_dense_proj_ms);
@@ -1938,9 +2165,27 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         mark_start();
         bool fused_mlp_sconv = false;
         static const bool use_tc_t8 = (getenv("WARPGRID_MOE_TC_T8") != nullptr && atoi(getenv("WARPGRID_MOE_TC_T8")) != 0);
-        if (T >= moe_group_thresh || (use_tc_t8 && T >= 8 && !lw.is_mxfp8)) {
+        if (T >= moe_group_thresh || (use_tc_t8 && T >= 8 && !lw.is_mxfp8 && !lw.is_q3 && !lw.is_q2)) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
             mark_end(lw.is_mxfp8 ? prof_moe_mxfp8_ms : prof_moe_nvfp4_ms);
+        } else if (lw.is_q3) {
+            launch_moe_q3(
+                d_mlp_in, d_topk_ids, d_topk_weights,
+                lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min,
+                lw.w2_weight, lw.w2_hi, lw.w2_q_scale, lw.w2_q_min,
+                d_moe_act, d_mlp_raw,
+                T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+            mark_end(prof_moe_nvfp4_ms);
+        } else if (lw.is_q2) {
+            launch_moe_q2(
+                d_mlp_in, d_topk_ids, d_topk_weights,
+                lw.w13_weight, lw.w13_q_scale, lw.w13_q_min,
+                lw.w2_weight, lw.w2_q_scale, lw.w2_q_min,
+                d_moe_act, d_mlp_raw,
+                T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+            mark_end(prof_moe_nvfp4_ms);
         } else if (T >= 2 && T <= 8) {
             if (lw.is_mxfp8) {
                 launch_moe_small_batch_mxfp8(
@@ -2042,7 +2287,7 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
     } else if (T <= 8) {
         launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, T, vocab_local, D, stream);
     } else {
-        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+        linear_unembed_to_fp32(d_mlp_in, d_logits, T);
     }
     mark_end(prof_lm_head_ms);
 
@@ -2322,7 +2567,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         int qrgs_dim = 2 * q_dim + r_dim + cfg.num_attention_heads;
         bool use_tc = use_tensor_core_batch_decode(B);
         if (use_tc) {
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, B, qrgs_dim, D);
+            linear_dense_bf16_or_fp8(q_in, lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, B, qrgs_dim, D);
         } else if (lw.w_qrgs_fp4) {
             launch_nvfp4_w4a16_gemm(q_in, lw.w_qrgs_fp4, lw.w_qrgs_fp4_sc, d_qrgs, nullptr, B, qrgs_dim, D, stream);
         } else {
@@ -2331,7 +2576,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
         launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, B, q_dim, r_dim, cfg.num_attention_heads, stream);
         if (k_in == v_in) {
             if (use_tc) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, B, 2 * kv_dim, D);
+                linear_dense_bf16_or_fp8(k_in, lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, B, 2 * kv_dim, D);
             } else if (lw.w_kv_fp4) {
                 launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_kv_out, nullptr, B, 2 * kv_dim, D, stream);
             } else {
@@ -2339,8 +2584,8 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             }
             launch_split_kv(d_kv_out, d_K, d_V, B, kv_dim, stream);
         } else if (use_tc) {
-            linear_bf16(k_in, lw.wk, d_K, B, kv_dim, D);
-            linear_bf16(v_in, lw.wv, d_V, B, kv_dim, D);
+            linear_dense_bf16_or_fp8(k_in, lw.wk, lw.w_kv_fp8, lw.w_kv_sc, d_K, B, kv_dim, D);
+            linear_dense_bf16_or_fp8(v_in, lw.wv, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, B, kv_dim, D);
         } else if (lw.w_kv_fp4) {
             launch_nvfp4_w4a16_gemm(k_in, lw.w_kv_fp4, lw.w_kv_fp4_sc, d_K, nullptr, B, kv_dim, D, stream);
             launch_nvfp4_w4a16_gemm(v_in, lw.w_kv_fp4 + (int64_t)kv_dim * (D / 2), lw.w_kv_fp4_sc + (int64_t)kv_dim * (D / 16), d_V, nullptr, B, kv_dim, D, stream);
@@ -2391,7 +2636,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
             vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
             d_block_tables, max_blocks_per_seq);
         if (use_tc) {
-            linear_bf16(d_attn_raw, lw.wo, d_attn_proj, B, D, q_dim);
+            linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, B, D, q_dim);
         } else if (lw.wo_fp4) {
             launch_nvfp4_w4a16_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, B, D, q_dim, stream);
         } else {
@@ -2415,7 +2660,21 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
 
         launch_moe_router(d_mlp_in, lw.gate_weight, lw.gate_bias, d_router_logits, d_topk_ids, d_topk_weights,
                           B, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
-        if (B == 1) {
+        if (lw.is_q3) {
+            if (use_tc) run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
+            else launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,
+                               lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min,
+                               lw.w2_weight, lw.w2_hi, lw.w2_q_scale, lw.w2_q_min,
+                               d_moe_act, d_mlp_raw, B, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                               cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else if (lw.is_q2) {
+            if (use_tc) run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
+            else launch_moe_q2(d_mlp_in, d_topk_ids, d_topk_weights,
+                               lw.w13_weight, lw.w13_q_scale, lw.w13_q_min,
+                               lw.w2_weight, lw.w2_q_scale, lw.w2_q_min,
+                               d_moe_act, d_mlp_raw, B, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                               cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else if (B == 1) {
             if (lw.is_mxfp8) {
                 launch_moe_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
                     lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
@@ -2486,7 +2745,7 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
     if (unembed_fp4) {
         launch_nvfp4_w4a16_gemm(d_mlp_in, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, B, vocab_local, D, stream);
     } else if (use_tensor_core_batch_decode(B)) {
-        linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, B, vocab_local, D);
+        linear_unembed_to_fp32(d_mlp_in, d_logits, B);
     } else {
         launch_fp8_small_gemm(d_mlp_in, unembed_fp8, unembed_sc, nullptr, d_logits, B, vocab_local, D, stream);
     }
@@ -2720,14 +2979,14 @@ void Inkling2Model::forward_ragged_prefill_greedy(
                 launch_fp8_small_gemm(v_in, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, nullptr, total_T, kv_dim, D, stream);
             }
         } else {
-            linear_bf16(q_in, lw.w_qrgs, d_qrgs, total_T, qrgs_dim, D);
+            linear_dense_bf16_or_fp8(q_in, lw.w_qrgs, lw.w_qrgs_fp8, lw.w_qrgs_sc, d_qrgs, total_T, qrgs_dim, D);
             launch_split_qrgs(d_qrgs, d_Q, d_R, d_gate, d_sinks, total_T, q_dim, r_dim, cfg.num_attention_heads, stream);
             if (k_in == v_in) {
-                linear_bf16(k_in, lw.w_kv, d_kv_out, total_T, 2 * kv_dim, D);
+                linear_dense_bf16_or_fp8(k_in, lw.w_kv, lw.w_kv_fp8, lw.w_kv_sc, d_kv_out, total_T, 2 * kv_dim, D);
                 launch_split_kv(d_kv_out, d_K, d_V, total_T, kv_dim, stream);
             } else {
-                linear_bf16(k_in, lw.wk, d_K, total_T, kv_dim, D);
-                linear_bf16(v_in, lw.wv, d_V, total_T, kv_dim, D);
+                linear_dense_bf16_or_fp8(k_in, lw.wk, lw.w_kv_fp8, lw.w_kv_sc, d_K, total_T, kv_dim, D);
+                linear_dense_bf16_or_fp8(v_in, lw.wv, lw.w_kv_fp8 + (int64_t)kv_dim * D, lw.w_kv_sc + kv_dim, d_V, total_T, kv_dim, D);
             }
         }
 
@@ -2773,7 +3032,7 @@ void Inkling2Model::forward_ragged_prefill_greedy(
             d_block_tables, max_blocks_per_seq);
 
         if (total_T <= 8) launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, total_T, D, q_dim, stream);
-        else linear_bf16(d_attn_raw, lw.wo, d_attn_proj, total_T, D, q_dim);
+        else linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, total_T, D, q_dim);
 
         launch_sconv_static_ragged(d_attn_proj, lw.attn_sconv_w, vc.attn_conv_state, d_batch_slots, d_ragged_offsets, d_attn_out, B, D, stream);
 
@@ -2805,6 +3064,18 @@ void Inkling2Model::forward_ragged_prefill_greedy(
 
         if (total_T >= moe_group_thresh) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, total_T);
+        } else if (lw.is_q3) {
+            launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,
+                          lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min,
+                          lw.w2_weight, lw.w2_hi, lw.w2_q_scale, lw.w2_q_min,
+                          d_moe_act, d_mlp_raw, total_T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                          cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else if (lw.is_q2) {
+            launch_moe_q2(d_mlp_in, d_topk_ids, d_topk_weights,
+                          lw.w13_weight, lw.w13_q_scale, lw.w13_q_min,
+                          lw.w2_weight, lw.w2_q_scale, lw.w2_q_min,
+                          d_moe_act, d_mlp_raw, total_T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                          cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
         } else if (use_worklist_batch_decode_moe(total_T, cfg.n_routed_experts, D, cfg.intermediate_size)) {
             if (lw.is_mxfp8) {
                 launch_moe_worklist_mxfp8(
@@ -2864,7 +3135,7 @@ void Inkling2Model::forward_ragged_prefill_greedy(
     if (unembed_fp4) {
         launch_nvfp4_w4a16_gemm(d_attn_proj, unembed_fp4, unembed_fp4_sc, nullptr, d_logits, B, vocab_local, D, stream);
     } else if (use_tensor_core_batch_decode(B)) {
-        linear_bf16_to_fp32(d_attn_proj, unembed_w_local, d_logits, B, vocab_local, D);
+        linear_unembed_to_fp32(d_attn_proj, d_logits, B);
     } else {
         launch_fp8_small_gemm(d_attn_proj, unembed_fp8, unembed_sc, nullptr, d_logits, B, vocab_local, D, stream);
     }
@@ -3469,6 +3740,18 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
         }
         if (T > 16) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
+        } else if (lw.is_q3) {
+            launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,
+                          lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min,
+                          lw.w2_weight, lw.w2_hi, lw.w2_q_scale, lw.w2_q_min,
+                          d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                          cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
+        } else if (lw.is_q2) {
+            launch_moe_q2(d_mlp_in, d_topk_ids, d_topk_weights,
+                          lw.w13_weight, lw.w13_q_scale, lw.w13_q_min,
+                          lw.w2_weight, lw.w2_q_scale, lw.w2_q_min,
+                          d_moe_act, d_mlp_raw, T, D, cfg.intermediate_size, cfg.num_experts_per_tok,
+                          cfg.mlp_gate_softcap, cfg.mlp_up_softcap, stream);
         } else if (lw.is_mxfp8) {
             launch_moe_small_batch_mxfp8(d_mlp_in, d_topk_ids, d_topk_weights,
                 lw.w13_weight, lw.w13_scale, lw.w2_weight, lw.w2_scale,
@@ -3548,7 +3831,7 @@ void Inkling2Model::forward_batch_verify_greedy(
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
-            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+            linear_unembed_to_fp32(d_mlp_in, d_logits, T);
         }
         launch_batched_argmax_val(d_logits, d_out_token, d_out_val, T, vocab_local, vocab_start, 0.0f, stream);
     } else {
@@ -3611,7 +3894,7 @@ void Inkling2Model::forward_batch_verify_logits(
         if (unembed_bf16x) {
             launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
         } else {
-            linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+            linear_unembed_to_fp32(d_mlp_in, d_logits, T);
         }
         tp_gather_logits(T, d_logits, 0, h_logits);
     } else {
@@ -3712,7 +3995,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
         (unembed_bf16x != nullptr && T >= 9 && T <= kSampledVerifyMaxRows) ||
         (T >= 16 && T <= kSampledVerifyMaxRows);
     const bool use_bf16_logits = use_full_head && tp_size == 1 && !any_force_cpu &&
-        ((unembed_fp4 != nullptr && T >= 32) || (unembed_fp4 == nullptr && T > 64));
+        ((unembed_fp4 != nullptr && T >= 32) || (unembed_fp4 == nullptr && unembed_w_local != nullptr && T > 64));
     if (use_full_head) {
         if (use_bf16_logits) {
             __nv_bfloat16* d_logits_bf16 = reinterpret_cast<__nv_bfloat16*>(d_logits);
@@ -3731,7 +4014,7 @@ void Inkling2Model::forward_batch_verify_sampled_impl(
             } else if (unembed_bf16x && T <= 64) {
                 launch_bf16x_lm_head(d_mlp_in, unembed_bf16x, d_logits, T, vocab_local, D, 0.0f, stream);
             } else {
-                linear_bf16_to_fp32(d_mlp_in, unembed_w_local, d_logits, T, vocab_local, D);
+                linear_unembed_to_fp32(d_mlp_in, d_logits, T);
             }
             launch_sampled_verify_extract(
                 d_logits, d_sampled_summaries, d_sampled_cands,

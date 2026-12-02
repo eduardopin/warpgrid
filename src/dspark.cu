@@ -2008,11 +2008,19 @@ void DSparkDrafter::load(
         std::ifstream vf(draft_vocab_file, std::ios::binary | std::ios::ate);
         if (!vf) throw std::runtime_error("Cannot open draft vocab file: " + draft_vocab_file);
         size_t nbytes = (size_t)vf.tellg();
+        if (nbytes == 0 || (nbytes % sizeof(int32_t)) != 0) {
+            throw std::runtime_error("Invalid draft vocab file size: " + draft_vocab_file);
+        }
         vf.seekg(0);
         draft_vocab_size = (int)(nbytes / sizeof(int32_t));
         std::vector<int32_t> h_map(draft_vocab_size);
         vf.read(reinterpret_cast<char*>(h_map.data()), (std::streamsize)nbytes);
 
+        for (int r = 0; r < draft_vocab_size; ++r) {
+            if (h_map[r] < 0 || h_map[r] >= vocab_size) {
+                throw std::runtime_error("DFlash2 draft vocab ID out of range: " + std::to_string(h_map[r]));
+            }
+        }
         d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
         CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
 
@@ -2269,7 +2277,9 @@ void DSparkDrafter::load_dflash2(
     const __nv_bfloat16* embed_w, const __nv_bfloat16* embed_norm_w, const __nv_bfloat16* unembed_w,
     cublasHandle_t shared_cublas, cudaStream_t shared_stream,
     int max_ctx_chunk, const std::string& draft_vocab_file, int n_dspark_slots,
-    const std::string& tokenizer_json_path)
+    const std::string& tokenizer_json_path,
+    const SafetensorsFile* target_st,
+    bool low_mem)
 {
     auto t0 = std::chrono::steady_clock::now();
     target_embed_w = embed_w;
@@ -2279,7 +2289,7 @@ void DSparkDrafter::load_dflash2(
     stream = shared_stream;
     max_dspark_slots = n_dspark_slots;
 
-    st.open(df2_dir + "/model.safetensors");
+    st.open_dir(df2_dir);
     std::vector<uint8_t> scratch;
 
     auto qfp8 = [&](const __nv_bfloat16* src, uint8_t*& dst_w, float*& dst_s, int N, int K) {
@@ -2328,56 +2338,104 @@ void DSparkDrafter::load_dflash2(
         lw.attn_conv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "attention_conv.kernel_projection.weight", scratch);
         lw.mlp_conv_base = (__nv_bfloat16*)st.load_to_gpu(p + "mlp_conv.base_kernel", scratch);
         lw.mlp_conv_proj = (__nv_bfloat16*)st.load_to_gpu(p + "mlp_conv.kernel_projection.weight", scratch);
+        auto load_qfp8_maybe_drop_bf16 = [&](const std::string& name, __nv_bfloat16*& dst_bf16,
+                                             uint8_t*& dst_fp8, float*& dst_sc,
+                                             uint8_t*& dst_fp4, uint8_t*& dst_fp4_sc,
+                                             uint8_t*& dst_mx, uint8_t*& dst_mx_sc,
+                                             bool do_mxfp8, int N, int K) {
+            if (low_mem) {
+                st.load_to_host(name, scratch);
+                __nv_bfloat16* tmp_w = nullptr;
+                CHECK_CUDA(cudaMalloc(&tmp_w, scratch.size()));
+                CHECK_CUDA(cudaMemcpy(tmp_w, scratch.data(), scratch.size(), cudaMemcpyHostToDevice));
+                qfp8(tmp_w, dst_fp8, dst_sc, N, K);
+                if (use_nvfp4) qfp4(tmp_w, dst_fp4, dst_fp4_sc, N, K);
+                if (do_mxfp8) qmxfp8(tmp_w, dst_mx, dst_mx_sc, N, K);
+                CHECK_CUDA(cudaStreamSynchronize(stream));
+                cudaFree(tmp_w);
+                dst_bf16 = nullptr;
+            } else {
+                dst_bf16 = (__nv_bfloat16*)st.load_to_gpu(name, scratch);
+                qfp8(dst_bf16, dst_fp8, dst_sc, N, K);
+                if (use_nvfp4) qfp4(dst_bf16, dst_fp4, dst_fp4_sc, N, K);
+                if (do_mxfp8) qmxfp8(dst_bf16, dst_mx, dst_mx_sc, N, K);
+            }
+        };
+
+        const bool do_mxfp8 = has_blackwell_tc && !use_nvfp4 &&
+            (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0;
         lw.k_proj = (__nv_bfloat16*)st.load_to_gpu(p + "self_attn.k_proj.weight", scratch);
         lw.v_proj = (__nv_bfloat16*)st.load_to_gpu(p + "self_attn.v_proj.weight", scratch);
-
-        lw.q_proj = (__nv_bfloat16*)st.load_to_gpu(p + "self_attn.q_proj.weight", scratch);
-        lw.o_proj = (__nv_bfloat16*)st.load_to_gpu(p + "self_attn.o_proj.weight", scratch);
-        lw.gate_proj = (__nv_bfloat16*)st.load_to_gpu(p + "mlp.gate_proj.weight", scratch);
-        lw.up_proj = (__nv_bfloat16*)st.load_to_gpu(p + "mlp.up_proj.weight", scratch);
-        lw.down_proj = (__nv_bfloat16*)st.load_to_gpu(p + "mlp.down_proj.weight", scratch);
-
-        qfp8(lw.q_proj, lw.q_fp8, lw.q_sc, q_dim, hidden_size);
         qfp8(lw.k_proj, lw.k_fp8, lw.k_sc, kv_dim, hidden_size);
         qfp8(lw.v_proj, lw.v_fp8, lw.v_sc, kv_dim, hidden_size);
-        qfp8(lw.o_proj, lw.o_fp8, lw.o_sc, hidden_size, q_dim);
-        qfp8(lw.gate_proj, lw.gate_fp8, lw.gate_sc, df2_inter, hidden_size);
-        qfp8(lw.up_proj, lw.up_fp8, lw.up_sc, df2_inter, hidden_size);
-        qfp8(lw.down_proj, lw.down_fp8, lw.down_sc, hidden_size, df2_inter);
         if (use_nvfp4) {
-            qfp4(lw.q_proj, lw.q_fp4, lw.q_fp4_sc, q_dim, hidden_size);
             qfp4(lw.k_proj, lw.k_fp4, lw.k_fp4_sc, kv_dim, hidden_size);
             qfp4(lw.v_proj, lw.v_fp4, lw.v_fp4_sc, kv_dim, hidden_size);
-            qfp4(lw.o_proj, lw.o_fp4, lw.o_fp4_sc, hidden_size, q_dim);
-            qfp4(lw.gate_proj, lw.gate_fp4, lw.gate_fp4_sc, df2_inter, hidden_size);
-            qfp4(lw.up_proj, lw.up_fp4, lw.up_fp4_sc, df2_inter, hidden_size);
-            qfp4(lw.down_proj, lw.down_fp4, lw.down_fp4_sc, hidden_size, df2_inter);
         }
-        if (has_blackwell_tc && !use_nvfp4 && (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
-            qmxfp8(lw.q_proj, lw.q_mxfp8, lw.q_mxfp8_sc, q_dim, hidden_size);
+        if (do_mxfp8) {
             qmxfp8(lw.k_proj, lw.k_mxfp8, lw.k_mxfp8_sc, kv_dim, hidden_size);
             qmxfp8(lw.v_proj, lw.v_mxfp8, lw.v_mxfp8_sc, kv_dim, hidden_size);
-            qmxfp8(lw.o_proj, lw.o_mxfp8, lw.o_mxfp8_sc, hidden_size, q_dim);
-            qmxfp8(lw.gate_proj, lw.gate_mxfp8, lw.gate_mxfp8_sc, df2_inter, hidden_size);
-            qmxfp8(lw.up_proj, lw.up_mxfp8, lw.up_mxfp8_sc, df2_inter, hidden_size);
-            qmxfp8(lw.down_proj, lw.down_mxfp8, lw.down_mxfp8_sc, hidden_size, df2_inter);
         }
+        load_qfp8_maybe_drop_bf16(p + "self_attn.q_proj.weight", lw.q_proj, lw.q_fp8, lw.q_sc, lw.q_fp4, lw.q_fp4_sc, lw.q_mxfp8, lw.q_mxfp8_sc, do_mxfp8, q_dim, hidden_size);
+        load_qfp8_maybe_drop_bf16(p + "self_attn.o_proj.weight", lw.o_proj, lw.o_fp8, lw.o_sc, lw.o_fp4, lw.o_fp4_sc, lw.o_mxfp8, lw.o_mxfp8_sc, do_mxfp8, hidden_size, q_dim);
+        load_qfp8_maybe_drop_bf16(p + "mlp.gate_proj.weight", lw.gate_proj, lw.gate_fp8, lw.gate_sc, lw.gate_fp4, lw.gate_fp4_sc, lw.gate_mxfp8, lw.gate_mxfp8_sc, do_mxfp8, df2_inter, hidden_size);
+        load_qfp8_maybe_drop_bf16(p + "mlp.up_proj.weight", lw.up_proj, lw.up_fp8, lw.up_sc, lw.up_fp4, lw.up_fp4_sc, lw.up_mxfp8, lw.up_mxfp8_sc, do_mxfp8, df2_inter, hidden_size);
+        load_qfp8_maybe_drop_bf16(p + "mlp.down_proj.weight", lw.down_proj, lw.down_fp8, lw.down_sc, lw.down_fp4, lw.down_fp4_sc, lw.down_mxfp8, lw.down_mxfp8_sc, do_mxfp8, hidden_size, df2_inter);
     }
 
+    auto build_pruned_from_map = [&](const std::vector<int32_t>& h_map) -> const __nv_bfloat16* {
+        draft_vocab_size = (int)h_map.size();
+        size_t nbytes = h_map.size() * sizeof(int32_t);
+        for (int r = 0; r < draft_vocab_size; ++r) {
+            if (h_map[r] < 0 || h_map[r] >= vocab_size) {
+                throw std::runtime_error("DFlash2 draft vocab ID out of range: " + std::to_string(h_map[r]));
+            }
+        }
+        d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
+        CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
+        size_t pruned_bytes = (size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16);
+        __nv_bfloat16* tmp_pruned = nullptr;
+        if (low_mem) {
+            CHECK_CUDA(cudaMalloc(&tmp_pruned, pruned_bytes));
+        } else {
+            tmp_pruned = (__nv_bfloat16*)alloc_gpu(pruned_bytes);
+            d_pruned_unembed = tmp_pruned;
+        }
+        if (target_unembed_w != nullptr) {
+            launch_gather_bf16(target_unembed_w, d_draft_to_target, tmp_pruned, draft_vocab_size, hidden_size, stream);
+        } else if (target_st != nullptr) {
+            std::vector<uint8_t> h_pruned(pruned_bytes);
+            const size_t row_bytes = (size_t)hidden_size * sizeof(__nv_bfloat16);
+            const uint8_t* mapped = target_st->tensor_ptr("model.llm.unembed.weight");
+            for (int r = 0; r < draft_vocab_size; ++r) {
+                size_t src_off = (size_t)h_map[r] * row_bytes;
+                if (mapped != nullptr) {
+                    std::memcpy(h_pruned.data() + (size_t)r * row_bytes, mapped + src_off, row_bytes);
+                } else {
+                    target_st->read_slice("model.llm.unembed.weight", src_off, h_pruned.data() + (size_t)r * row_bytes, row_bytes);
+                }
+            }
+            CHECK_CUDA(cudaMemcpy(tmp_pruned, h_pruned.data(), pruned_bytes, cudaMemcpyHostToDevice));
+        } else {
+            throw std::runtime_error("DFlash2 requires either target_unembed_w or target_st");
+        }
+        return tmp_pruned;
+    };
+
     const __nv_bfloat16* draft_unembed_src = target_unembed_w;
+    bool free_tmp_pruned = false;
     if (!draft_vocab_file.empty()) {
         std::ifstream vf(draft_vocab_file, std::ios::binary | std::ios::ate);
         if (!vf) throw std::runtime_error("Cannot open draft vocab file: " + draft_vocab_file);
         size_t nbytes = (size_t)vf.tellg();
+        if (nbytes == 0 || (nbytes % sizeof(int32_t)) != 0) {
+            throw std::runtime_error("Invalid draft vocab file size (must be non-empty multiple of 4 bytes): " + draft_vocab_file);
+        }
         vf.seekg(0);
-        draft_vocab_size = (int)(nbytes / sizeof(int32_t));
-        std::vector<int32_t> h_map(draft_vocab_size);
+        std::vector<int32_t> h_map(nbytes / sizeof(int32_t));
         vf.read(reinterpret_cast<char*>(h_map.data()), (std::streamsize)nbytes);
-        d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
-        CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
-        d_pruned_unembed = (__nv_bfloat16*)alloc_gpu((size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16));
-        launch_gather_bf16(target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size, stream);
-        draft_unembed_src = d_pruned_unembed;
+        draft_unembed_src = build_pruned_from_map(h_map);
+        free_tmp_pruned = low_mem;
     } else {
         int hot_vocab = default_dflash2_hot_vocab_size(vocab_size);
         if (const char* env_hot = std::getenv("WARPGRID_DFLASH2_HOT_VOCAB")) {
@@ -2385,17 +2443,17 @@ void DSparkDrafter::load_dflash2(
         }
         std::vector<int32_t> h_map = build_hot_draft_vocab_map(vocab_size, hot_vocab, tokenizer_json_path);
         if (!h_map.empty()) {
-            draft_vocab_size = (int)h_map.size();
-            size_t nbytes = h_map.size() * sizeof(int32_t);
-            d_draft_to_target = (int32_t*)alloc_gpu(nbytes);
-            CHECK_CUDA(cudaMemcpy(d_draft_to_target, h_map.data(), nbytes, cudaMemcpyHostToDevice));
-            d_pruned_unembed = (__nv_bfloat16*)alloc_gpu((size_t)draft_vocab_size * hidden_size * sizeof(__nv_bfloat16));
-            launch_gather_bf16(target_unembed_w, d_draft_to_target, d_pruned_unembed, draft_vocab_size, hidden_size, stream);
-            draft_unembed_src = d_pruned_unembed;
-        } else {
+            draft_unembed_src = build_pruned_from_map(h_map);
+            free_tmp_pruned = low_mem;
+        } else if (target_unembed_w != nullptr) {
             draft_vocab_size = vocab_size;
             d_pruned_unembed = const_cast<__nv_bfloat16*>(target_unembed_w);
             d_draft_to_target = nullptr;
+        } else {
+            std::vector<int32_t> all_ids((size_t)vocab_size);
+            for (int r = 0; r < vocab_size; ++r) all_ids[r] = r;
+            draft_unembed_src = build_pruned_from_map(all_ids);
+            free_tmp_pruned = low_mem;
         }
     }
     qfp8(draft_unembed_src, d_pruned_unembed_fp8, d_pruned_unembed_sc, draft_vocab_size, hidden_size);
@@ -2421,6 +2479,11 @@ void DSparkDrafter::load_dflash2(
             qmxfp8(draft_unembed_src, d_pruned_unembed_mxfp8, d_pruned_unembed_mxfp8_sc, draft_vocab_size, hidden_size);
         }
         df2_mxfp8_ready = true;
+    }
+    if (free_tmp_pruned) {
+        CHECK_CUDA(cudaStreamSynchronize(stream));
+        cudaFree(const_cast<__nv_bfloat16*>(draft_unembed_src));
+        d_pruned_unembed = nullptr;
     }
 
     df2_kv_cap = df2_window + df2_block + 16;
@@ -2806,6 +2869,14 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
     CHECK_CUDA(cudaMemcpyAsync(d_df2_sel_params, sp_vec.data(), (size_t)B_seq * sizeof(DFlash2SelectParams), cudaMemcpyHostToDevice, stream));
 
     auto run_batch_body = [&]() {
+        auto linear_fp8_chunked = [&](const __nv_bfloat16* X, const uint8_t* W_fp8, const float* W_sc,
+                                      __nv_bfloat16* Y, int M, int N, int K) {
+            for (int off = 0; off < M; off += 8) {
+                int ch = std::min(8, M - off);
+                launch_fp8_small_gemm(X + (int64_t)off * K, W_fp8, W_sc,
+                                      Y + (int64_t)off * N, nullptr, ch, N, K, stream);
+            }
+        };
         dflash2_embed_block_batch_kernel<<<dim3(blk, B_seq), 256, 0, stream>>>(
             d_batch_anchor_tok, df2_mask_id, target_embed_w, target_embed_norm_w, df2_res, blk, B_seq, D, df2_eps);
 
@@ -2828,8 +2899,12 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 if (!linear_mxfp8_bf16(df2_xc, lw.v_mxfp8, lw.v_mxfp8_sc, df2_v, total_B, kv_dim, D, true)) {
                     linear_bf16(df2_xc, lw.v_proj, df2_v, total_B, kv_dim, D);
                 }
-            } else {
+            } else if (lw.q_proj != nullptr) {
                 linear_bf16(df2_xc, lw.q_proj, df2_q, total_B, q_dim, D);
+                linear_bf16(df2_xc, lw.k_proj, df2_k, total_B, kv_dim, D);
+                linear_bf16(df2_xc, lw.v_proj, df2_v, total_B, kv_dim, D);
+            } else {
+                linear_fp8_chunked(df2_xc, lw.q_fp8, lw.q_sc, df2_q, total_B, q_dim, D);
                 linear_bf16(df2_xc, lw.k_proj, df2_k, total_B, kv_dim, D);
                 linear_bf16(df2_xc, lw.v_proj, df2_v, total_B, kv_dim, D);
             }
@@ -2865,7 +2940,11 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
                 launch_nvfp4_w4a4_gemm(df2_attn_out, lw.o_fp4, lw.o_fp4_sc, df2_proj_out, nullptr, total_B, D, q_dim, stream);
             } else if (!(df2_mxfp8_ready && total_B >= 16 && lw.o_mxfp8 &&
                          linear_mxfp8_bf16(df2_attn_out, lw.o_mxfp8, lw.o_mxfp8_sc, df2_proj_out, total_B, D, q_dim, false))) {
-                linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, total_B, D, q_dim);
+                if (lw.o_proj != nullptr) {
+                    linear_bf16(df2_attn_out, lw.o_proj, df2_proj_out, total_B, D, q_dim);
+                } else {
+                    linear_fp8_chunked(df2_attn_out, lw.o_fp8, lw.o_sc, df2_proj_out, total_B, D, q_dim);
+                }
             }
             dflash2_grouped_dyn_conv_batch_kernel<<<dim3((D + 255) / 256, blk, B_seq), 256, 0, stream>>>(
                 df2_proj_out, lw.attn_conv_base + 2 * D, df2_dyn, df2_xc, blk, B_seq, D, df2_group_size, 1);
@@ -2883,17 +2962,30 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
             } else if (df2_mxfp8_ready && total_B >= 16 && lw.gate_mxfp8 &&
                        linear_mxfp8_bf16(df2_xc, lw.gate_mxfp8, lw.gate_mxfp8_sc, df2_mlp_g, total_B, df2_inter, D, false)) {
                 if (!linear_mxfp8_bf16(df2_xc, lw.up_mxfp8, lw.up_mxfp8_sc, df2_mlp_u, total_B, df2_inter, D, true)) {
-                    linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);
+                    if (lw.up_proj != nullptr) {
+                        linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);
+                    } else {
+                        linear_fp8_chunked(df2_xc, lw.up_fp8, lw.up_sc, df2_mlp_u, total_B, df2_inter, D);
+                    }
                 }
                 silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
                 if (!linear_mxfp8_bf16(df2_mlp_g, lw.down_mxfp8, lw.down_mxfp8_sc, df2_proj_out, total_B, D, df2_inter, false)) {
-                    linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, total_B, D, df2_inter);
+                    if (lw.down_proj != nullptr) {
+                        linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, total_B, D, df2_inter);
+                    } else {
+                        linear_fp8_chunked(df2_mlp_g, lw.down_fp8, lw.down_sc, df2_proj_out, total_B, D, df2_inter);
+                    }
                 }
-            } else {
+            } else if (lw.gate_proj != nullptr) {
                 linear_bf16(df2_xc, lw.gate_proj, df2_mlp_g, total_B, df2_inter, D);
                 linear_bf16(df2_xc, lw.up_proj, df2_mlp_u, total_B, df2_inter, D);
                 silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
                 linear_bf16(df2_mlp_g, lw.down_proj, df2_proj_out, total_B, D, df2_inter);
+            } else {
+                linear_fp8_chunked(df2_xc, lw.gate_fp8, lw.gate_sc, df2_mlp_g, total_B, df2_inter, D);
+                linear_fp8_chunked(df2_xc, lw.up_fp8, lw.up_sc, df2_mlp_u, total_B, df2_inter, D);
+                silu_mul_kernel<<<(total_B * df2_inter + 255) / 256, 256, 0, stream>>>(df2_mlp_g, df2_mlp_u, total_B * df2_inter);
+                linear_fp8_chunked(df2_mlp_g, lw.down_fp8, lw.down_sc, df2_proj_out, total_B, D, df2_inter);
             }
 
             dflash2_grouped_dyn_conv_batch_kernel<<<dim3((D + 255) / 256, blk, B_seq), 256, 0, stream>>>(
@@ -2912,7 +3004,7 @@ void DSparkDrafter::draft_dflash2_tokens_batch(
         } else if (df2_mxfp8_ready && d_pruned_unembed_mxfp8 && total_nd >= 16 &&
                    linear_mxfp8_bf16(df2_x, d_pruned_unembed_mxfp8, d_pruned_unembed_mxfp8_sc, df2_logits_b, total_nd, draft_vocab_size, D, false)) {
             df2_logits_bf16 = true;
-        } else if (d_pruned_unembed_fp8 && total_nd <= 16) {
+        } else if (d_pruned_unembed_fp8 && (total_nd <= 16 || d_pruned_unembed == nullptr)) {
             for (int off = 0; off < total_nd; off += 8) {
                 int ch = std::min(8, total_nd - off);
                 launch_fp8_small_gemm(df2_x + (int64_t)off * D, d_pruned_unembed_fp8, d_pruned_unembed_sc,
