@@ -15,6 +15,8 @@ int main(int argc, char** argv) {
     int max_seq = 32768;
     int max_chunk = 512;
     int max_slots = 8;
+    bool max_chunk_explicit = false;
+    bool max_slots_explicit = false;
     bool bench_mode = false;
     bool profile_mode = false;
     bool no_gemv = false;
@@ -26,6 +28,14 @@ int main(int argc, char** argv) {
     bool local_kv_fp8 = true;
     bool low_mem = false;
     bool disable_vision = false;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    double vram_budget_gb = 0.0;
+    double ram_budget_gb = 0.0;
+    int cpu_threads = 0;
+    int cpu_moe_max_m = -1;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
     double kv_budget_gb = 0.0;
     int bench_tokens = 128;
     int bench_prefill = 0;
@@ -58,8 +68,8 @@ int main(int argc, char** argv) {
         else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
         else if (a == "--max-seq-len" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
-        else if (a == "--max-chunk" && i + 1 < argc) max_chunk = std::stoi(argv[++i]);
-        else if (a == "--max-slots" && i + 1 < argc) max_slots = std::stoi(argv[++i]);
+        else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
+        else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; }
         else if (a == "--bench") bench_mode = true;
         else if (a == "--profile") profile_mode = true;
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
@@ -103,6 +113,14 @@ int main(int argc, char** argv) {
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
         else if (a == "--low-mem") low_mem = true;
         else if (a == "--no-vision") disable_vision = true;
+        else if (a == "--hybrid") hybrid_moe = true;
+        else if (a == "--no-hybrid") no_hybrid_moe = true;
+        else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
+        else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
+        else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
+        else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
+        else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
         else if (a == "--fast-fp8") {
             head_nvfp4 = true;
             draft_nvfp4 = true;
@@ -138,9 +156,21 @@ int main(int argc, char** argv) {
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
         model.low_mem = low_mem;
         model.disable_vision = disable_vision;
+        model.hybrid_moe = hybrid_moe;
+        model.no_hybrid_moe = no_hybrid_moe;
+        model.max_slots_explicit = max_slots_explicit;
+        model.max_chunk_explicit = max_chunk_explicit;
+        model.vram_budget_gb = vram_budget_gb;
+        model.ram_budget_gb = ram_budget_gb;
+        model.cpu_threads = cpu_threads;
+        model.cpu_moe_max_m = cpu_moe_max_m;
+        model.ssd_cache_dir = ssd_cache_dir;
+        model.ssd_cache_gb = ssd_cache_gb;
 #else
-        (void)low_mem;
-        (void)disable_vision;
+        (void)low_mem; (void)disable_vision; (void)hybrid_moe; (void)no_hybrid_moe;
+        (void)max_slots_explicit; (void)max_chunk_explicit;
+        (void)vram_budget_gb; (void)ram_budget_gb; (void)cpu_threads; (void)cpu_moe_max_m;
+        (void)ssd_cache_dir; (void)ssd_cache_gb;
 #endif
         model.kv_budget_gb = kv_budget_gb;
         model.draft_k = (draft_k == 0 && !dflash2_dir.empty()) ? 7 : draft_k;
@@ -206,6 +236,17 @@ int main(int argc, char** argv) {
             double s = std::chrono::duration<double>(t1 - t0).count();
             printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s\n",
                    bench_prefill, model.max_batch_tokens, s, bench_prefill / s);
+#ifndef WARPGRID_METAL
+            if (model.tier_mgr.active()) {
+                const auto& ts = model.tier_mgr.stats();
+                double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
+                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                       (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
+                       (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
+                       (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                       model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
+            }
+#endif
             model.shutdown_tp_workers();
             return 0;
         }
@@ -317,6 +358,17 @@ int main(int argc, char** argv) {
                        (dec_s * 1000.0) / spec_steps,
                        total_draft_ms / spec_steps, total_verify_ms / spec_steps);
             }
+#ifndef WARPGRID_METAL
+            if (model.tier_mgr.active()) {
+                const auto& ts = model.tier_mgr.stats();
+                double hp = ts.total_expert_calls ? (100.0 * (double)ts.vram_hits / (double)ts.total_expert_calls) : 0.0;
+                printf("Hybrid : calls=%llu, vram_hits=%llu (%.1f%%), cpu=%llu, pcie=%llu, promo=%llu, ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                       (unsigned long long)ts.total_expert_calls, (unsigned long long)ts.vram_hits, hp,
+                       (unsigned long long)ts.cpu_executions, (unsigned long long)ts.pcie_streams,
+                       (unsigned long long)ts.vram_promotions, (unsigned long long)ts.ram_lru_misses,
+                       model.tier_mgr.num_vram_slots(), model.tier_mgr.cpu_pcie_threshold());
+            }
+#endif
             model.shutdown_tp_workers();
             return 0;
         }

@@ -636,15 +636,19 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
         cps.push_back(shared_checkpoint_pos);
     }
     if (cp_end > start_pos) {
-        if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
-            int cp_wide = cp_end - 8 * kKvBlockSize;
-            if (cp_wide > start_pos) cps.push_back(cp_wide);
+        bool single_snap_shared_tail = (num_snapshots == 1 && !cps.empty() &&
+                                        cp_end >= cps[0] && (cp_end - cps[0]) <= 8 * kKvBlockSize);
+        if (!single_snap_shared_tail) {
+            if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
+                int cp_wide = cp_end - 8 * kKvBlockSize;
+                if (cp_wide > start_pos) cps.push_back(cp_wide);
+            }
+            if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
+                int cp_prev = cp_end - kKvBlockSize;
+                if (cp_prev > start_pos) cps.push_back(cp_prev);
+            }
+            cps.push_back(cp_end);
         }
-        if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
-            int cp_prev = cp_end - kKvBlockSize;
-            if (cp_prev > start_pos) cps.push_back(cp_prev);
-        }
-        cps.push_back(cp_end);
     }
     std::sort(cps.begin(), cps.end());
     cps.erase(std::unique(cps.begin(), cps.end()), cps.end());

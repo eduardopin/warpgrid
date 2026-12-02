@@ -5,6 +5,7 @@
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
 #include "../src/sampling.hpp"
+#include "../src/ssd_prefix_cache.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -2675,6 +2676,77 @@ static void test_safetensors_multishard_and_hardening() {
     fs::remove_all(base, ec);
 }
 
+static void test_ssd_prefix_cache_store_roundtrip_and_integrity() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/warpgrid_ssd_kv_test_" + std::to_string((int)getpid());
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    const uint64_t fp1 = 0x123456789abcdef0ULL;
+    const uint64_t fp2 = 0xfedcba9876543210ULL;
+    ink::SsdPrefixCacheStore store;
+    store.init(dir, fp1, 1.0);
+    EXPECT_TRUE(store.enabled());
+
+    std::vector<int64_t> prompt(200);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + (int64_t)i;
+
+    // Save 2-block (128-token) prefix
+    ink::SsdKvPayload p2;
+    p2.hdr.num_blocks = 2;
+    p2.hdr.num_global_visits = 2;
+    p2.hdr.num_local_visits = 1;
+    p2.hdr.kv_dim = 128;
+    p2.hdr.num_kv_heads = 2;
+    p2.hdr.hidden_size = 256;
+    p2.hdr.local_cap = 1024;
+    p2.tokens.assign(prompt.begin(), prompt.begin() + 128);
+    p2.global_kv_raw.resize(512);
+    for (size_t i = 0; i < p2.global_kv_raw.size(); ++i) p2.global_kv_raw[i] = (uint8_t)((i * 37) & 0xFF);
+    p2.local_snap_raw.resize(256);
+    for (size_t i = 0; i < p2.local_snap_raw.size(); ++i) p2.local_snap_raw[i] = (uint8_t)((i * 19 + 5) & 0xFF);
+    EXPECT_TRUE(store.save(p2));
+
+    // Load longest match for a 200-token prompt sharing the first 128 tokens
+    ink::SsdKvPayload loaded;
+    EXPECT_TRUE(store.load_longest_match(prompt, loaded));
+    EXPECT_EQ(loaded.hdr.num_blocks, (uint32_t)2);
+    EXPECT_EQ(loaded.global_kv_raw.size(), p2.global_kv_raw.size());
+    EXPECT_EQ(loaded.local_snap_raw.size(), p2.local_snap_raw.size());
+    EXPECT_TRUE(std::memcmp(loaded.global_kv_raw.data(), p2.global_kv_raw.data(), p2.global_kv_raw.size()) == 0);
+    EXPECT_TRUE(std::memcmp(loaded.local_snap_raw.data(), p2.local_snap_raw.data(), p2.local_snap_raw.size()) == 0);
+
+    // Fingerprint mismatch must reject cleanly (never misapply KV from another model/quant!)
+    ink::SsdPrefixCacheStore wrong_fp;
+    wrong_fp.init(dir, fp2, 1.0);
+    ink::SsdKvPayload bad_loaded;
+    EXPECT_TRUE(!wrong_fp.load_longest_match(prompt, bad_loaded));
+
+    // Corrupt 1 byte in file -> checksum must reject!
+    for (const auto& de : fs::directory_iterator(dir, ec)) {
+        if (de.path().extension() == ".wgkv") {
+            std::fstream f(de.path(), std::ios::in | std::ios::out | std::ios::binary);
+            f.seekg(-1, std::ios::end);
+            char c = 0;
+            f.read(&c, 1);
+            c ^= 0x5A;
+            f.seekp(-1, std::ios::end);
+            f.write(&c, 1);
+            f.flush();
+        }
+    }
+    EXPECT_TRUE(!store.load_longest_match(prompt, bad_loaded));
+
+    // Verify stdlib SHA-256 against NIST FIPS 180-4 test vector ("abc")
+    {
+        ink::Sha256Hasher sha;
+        sha.update("abc", 3);
+        EXPECT_EQ(sha.finalize_u64(), 0xba7816bf8f01cfeaULL);
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2726,6 +2798,7 @@ int main() {
     run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
     run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
     run_test("test_safetensors_multishard_and_hardening", test_safetensors_multishard_and_hardening);
+    run_test("test_ssd_prefix_cache_store_roundtrip_and_integrity", test_ssd_prefix_cache_store_roundtrip_and_integrity);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

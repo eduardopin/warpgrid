@@ -1,0 +1,1099 @@
+#pragma once
+#include "cpu_moe.hpp"
+#include "kernels.cuh"
+#include "quant_q3_q2.cuh"
+#include "safetensors.hpp"
+#include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ink {
+
+// Byte layout of a single packed MoE expert (same contiguous format in VRAM slots, PCIe staging, and RAM LRU).
+struct ExpertBlobLayout {
+    MoeQuantKind kind = MoeQuantKind::NVFP4;
+    int D = 0;
+    int inter = 0;
+
+    size_t off_w13_a = 0, len_w13_a = 0;
+    size_t off_w13_b = 0, len_w13_b = 0;
+    size_t off_w13_sc = 0, len_w13_sc = 0;
+    size_t off_w13_mn = 0, len_w13_mn = 0;
+
+    size_t off_w2_a = 0, len_w2_a = 0;
+    size_t off_w2_b = 0, len_w2_b = 0;
+    size_t off_w2_sc = 0, len_w2_sc = 0;
+    size_t off_w2_mn = 0, len_w2_mn = 0;
+
+    size_t total_bytes = 0;
+
+    static size_t align64(size_t x) { return (x + 63u) & ~size_t(63u); }
+
+    static ExpertBlobLayout make(MoeQuantKind k, int D_, int inter_) {
+        ExpertBlobLayout l{};
+        l.kind = k;
+        l.D = D_;
+        l.inter = inter_;
+        size_t cur = 0;
+        auto add = [&](size_t& off, size_t& len, size_t bytes) {
+            off = cur;
+            len = bytes;
+            cur = align64(cur + bytes);
+        };
+        if (k == MoeQuantKind::Q3_G64) {
+            add(l.off_w13_a,  l.len_w13_a,  (size_t)(2 * inter_) * (D_ / 4));
+            add(l.off_w13_b,  l.len_w13_b,  (size_t)(2 * inter_) * (D_ / 8));
+            add(l.off_w13_sc, l.len_w13_sc, (size_t)(2 * inter_) * (D_ / 64) * sizeof(uint16_t));
+            add(l.off_w13_mn, l.len_w13_mn, (size_t)(2 * inter_) * (D_ / 64) * sizeof(uint16_t));
+            add(l.off_w2_a,   l.len_w2_a,   (size_t)D_ * (inter_ / 4));
+            add(l.off_w2_b,   l.len_w2_b,   (size_t)D_ * (inter_ / 8));
+            add(l.off_w2_sc,  l.len_w2_sc,  (size_t)D_ * (inter_ / 64) * sizeof(uint16_t));
+            add(l.off_w2_mn,  l.len_w2_mn,  (size_t)D_ * (inter_ / 64) * sizeof(uint16_t));
+        } else if (k == MoeQuantKind::Q2_G64) {
+            add(l.off_w13_a,  l.len_w13_a,  (size_t)(2 * inter_) * (D_ / 4));
+            add(l.off_w13_sc, l.len_w13_sc, (size_t)(2 * inter_) * (D_ / 64) * sizeof(uint16_t));
+            add(l.off_w13_mn, l.len_w13_mn, (size_t)(2 * inter_) * (D_ / 64) * sizeof(uint16_t));
+            add(l.off_w2_a,   l.len_w2_a,   (size_t)D_ * (inter_ / 4));
+            add(l.off_w2_sc,  l.len_w2_sc,  (size_t)D_ * (inter_ / 64) * sizeof(uint16_t));
+            add(l.off_w2_mn,  l.len_w2_mn,  (size_t)D_ * (inter_ / 64) * sizeof(uint16_t));
+        } else if (k == MoeQuantKind::NVFP4) {
+            add(l.off_w13_a,  l.len_w13_a,  (size_t)(2 * inter_) * (D_ / 2));
+            add(l.off_w13_b,  l.len_w13_b,  (size_t)(2 * inter_) * (D_ / 16));
+            add(l.off_w2_a,   l.len_w2_a,   (size_t)D_ * (inter_ / 2));
+            add(l.off_w2_b,   l.len_w2_b,   (size_t)D_ * (inter_ / 16));
+        } else { // MXFP8
+            add(l.off_w13_a,  l.len_w13_a,  (size_t)(2 * inter_) * D_);
+            add(l.off_w13_b,  l.len_w13_b,  (size_t)(2 * inter_) * (D_ / 32));
+            add(l.off_w2_a,   l.len_w2_a,   (size_t)D_ * inter_);
+            add(l.off_w2_b,   l.len_w2_b,   (size_t)D_ * (inter_ / 32));
+        }
+        l.total_bytes = cur;
+        return l;
+    }
+};
+
+struct TieredLayerBacking {
+    int layer_id = 0;
+    int visit_weight = 1; // 3 for loop-core layers L6..L17, 1 for prelude/coda
+    int E = 0;
+    ExpertBlobLayout layout;
+
+    // Tensor names in SafetensorsFile (used for read_slice fallback / bounded RAM mode)
+    std::string t_w13_a, t_w13_b, t_w13_sc, t_w13_mn;
+    std::string t_w2_a, t_w2_b, t_w2_sc, t_w2_mn;
+
+    // Zero-copy mmap pointers into SafetensorsFile (nullptr if unmapped)
+    const uint8_t* p_w13_a = nullptr;
+    const uint8_t* p_w13_b = nullptr;
+    const uint8_t* p_w13_sc = nullptr;
+    const uint8_t* p_w13_mn = nullptr;
+    const uint8_t* p_w2_a = nullptr;
+    const uint8_t* p_w2_b = nullptr;
+    const uint8_t* p_w2_sc = nullptr;
+    const uint8_t* p_w2_mn = nullptr;
+
+    std::vector<float> h_w13_gscale;
+    std::vector<float> h_w2_gscale;
+};
+
+struct TierManagerStats {
+    uint64_t total_expert_calls = 0;
+    uint64_t vram_hits = 0;
+    uint64_t cpu_executions = 0;
+    uint64_t pcie_streams = 0;
+    uint64_t vram_promotions = 0;
+    uint64_t ram_lru_misses = 0;
+};
+
+// 3-Tier Hybrid MoE Expert Manager (Tier 1: VRAM Fixed-Slot Pool, Tier 2: RAM/mmap + CPU AVX2, Tier 3: NVMe SSD).
+// Opt-in only; zero overhead on default VRAM-resident execution path.
+class MoeTierManager {
+    struct VramSlot {
+        int layer = -1;
+        int expert = -1;
+        uint64_t score = 0;
+        uint64_t last_step = 0;
+        bool promo_inflight = false;
+        cudaEvent_t done_ev = nullptr;
+    };
+
+    const SafetensorsFile* st_ = nullptr;
+    int num_layers_ = 0;
+    int E_ = 0;
+    int D_ = 0;
+    int inter_ = 0;
+    int max_T_ = 0;
+    int K_ = 0;
+    int act_f32_cap_rows_ = 0;
+    float gate_cap_ = 4.0f;
+    float up_cap_ = 25.0f;
+    bool initialized_ = false;
+    bool bounded_ram_mode_ = false; // true when --ram-budget caps RAM LRU (Tier 3 NVMe paging)
+
+    std::vector<TieredLayerBacking> layers_;
+    size_t slot_stride_ = 0;
+    int num_vram_slots_ = 0;
+    uint8_t* d_vram_pool_ = nullptr;
+    std::vector<VramSlot> slots_;
+    std::vector<int32_t> slot_of_;         // [num_layers * E] -> slot index or -1
+    std::vector<uint32_t> hit_counts_;     // [num_layers * E]
+    uint64_t step_clock_ = 0;
+
+    // 2-slot double-buffered pinned host + VRAM staging ring for async PCIe streaming
+    static constexpr int kStageBufs = 2;
+    uint8_t* h_stage_[kStageBufs] = {};
+    uint8_t* d_stage_[kStageBufs] = {};
+    cudaStream_t copy_stream_ = nullptr;
+    cudaEvent_t copy_done_ev_[kStageBufs] = {};
+    cudaEvent_t comp_done_ev_[kStageBufs] = {};
+    bool stage_copy_pending_[kStageBufs] = {};
+    bool stage_comp_pending_[kStageBufs] = {};
+
+    // Pinned host buffers for overlapped GPU + CPU decode/verify
+    uint16_t* h_x_bf16_ = nullptr;
+    float* h_cpu_out_fp32_ = nullptr;
+    float* d_cpu_out_fp32_ = nullptr;
+    int32_t* h_topk_ids_ = nullptr;
+    float* h_topk_wts_ = nullptr;
+    int32_t* h_packed_tok_ = nullptr;
+    float* h_packed_wt_ = nullptr;
+
+    // Optional bounded Tier-2 RAM LRU pool (used only when --ram-budget is set for Tier 3 NVMe paging)
+    int num_ram_slots_ = 0;
+    std::vector<uint8_t> ram_pool_;
+    std::vector<int> ram_slot_layer_;
+    std::vector<int> ram_slot_expert_;
+    std::vector<uint64_t> ram_slot_touch_;
+    std::vector<int32_t> ram_slot_of_; // [num_layers * E] -> ram slot or -1
+
+    std::unique_ptr<CpuMoeExecutor> cpu_exec_;
+    int cpu_pcie_threshold_ = 3; // M < threshold executes on CPU; M >= threshold streams over PCIe to GPU Tensor Cores
+    bool auto_cpu_pcie_split_ = false;
+    double cal_h2d_ms_ = 0.30;
+    double cal_cpu_m1_ms_ = 0.80;
+    bool dynamic_promote_ = true;
+    TierManagerStats stats_{};
+
+    static void check_cuda(cudaError_t e, const char* msg) {
+        if (e != cudaSuccess) {
+            throw std::runtime_error(std::string("MoeTierManager CUDA error (") + msg + "): " + cudaGetErrorString(e));
+        }
+    }
+
+    int key_idx(int layer, int expert) const { return layer * E_ + expert; }
+
+    void copy_expert_subtensor(const std::string& tname, const uint8_t* mapped,
+                               int expert, size_t len, uint8_t* dst) const {
+        if (len == 0) return;
+        size_t off = (size_t)expert * len;
+        if (mapped != nullptr && !bounded_ram_mode_) {
+            std::memcpy(dst, mapped + off, len);
+        } else {
+            st_->read_slice(tname, off, dst, len);
+        }
+    }
+
+    // Pack one expert into contiguous ExpertBlobLayout at `dst` (for H2D DMA or RAM LRU).
+    void pack_expert_blob(int layer, int expert, uint8_t* dst) {
+        const auto& lb = layers_[layer];
+        const auto& lo = lb.layout;
+        // If bounded RAM LRU is active, serve from RAM or load from NVMe into LRU slot
+        if (bounded_ram_mode_ && num_ram_slots_ > 0) {
+            int k = key_idx(layer, expert);
+            int rs = ram_slot_of_[k];
+            if (rs < 0) {
+                ++stats_.ram_lru_misses;
+                int victim = 0;
+                uint64_t best_t = std::numeric_limits<uint64_t>::max();
+                for (int i = 0; i < num_ram_slots_; ++i) {
+                    if (ram_slot_layer_[i] < 0) { victim = i; break; }
+                    if (ram_slot_touch_[i] < best_t) { best_t = ram_slot_touch_[i]; victim = i; }
+                }
+                if (ram_slot_layer_[victim] >= 0) {
+                    ram_slot_of_[key_idx(ram_slot_layer_[victim], ram_slot_expert_[victim])] = -1;
+                }
+                uint8_t* slot_dst = ram_pool_.data() + (size_t)victim * slot_stride_;
+                copy_expert_subtensor(lb.t_w13_a,  nullptr, expert, lo.len_w13_a,  slot_dst + lo.off_w13_a);
+                copy_expert_subtensor(lb.t_w13_b,  nullptr, expert, lo.len_w13_b,  slot_dst + lo.off_w13_b);
+                copy_expert_subtensor(lb.t_w13_sc, nullptr, expert, lo.len_w13_sc, slot_dst + lo.off_w13_sc);
+                copy_expert_subtensor(lb.t_w13_mn, nullptr, expert, lo.len_w13_mn, slot_dst + lo.off_w13_mn);
+                copy_expert_subtensor(lb.t_w2_a,   nullptr, expert, lo.len_w2_a,   slot_dst + lo.off_w2_a);
+                copy_expert_subtensor(lb.t_w2_b,   nullptr, expert, lo.len_w2_b,   slot_dst + lo.off_w2_b);
+                copy_expert_subtensor(lb.t_w2_sc,  nullptr, expert, lo.len_w2_sc,  slot_dst + lo.off_w2_sc);
+                copy_expert_subtensor(lb.t_w2_mn,  nullptr, expert, lo.len_w2_mn,  slot_dst + lo.off_w2_mn);
+                ram_slot_layer_[victim] = layer;
+                ram_slot_expert_[victim] = expert;
+                ram_slot_of_[k] = victim;
+                rs = victim;
+            }
+            ram_slot_touch_[rs] = ++step_clock_;
+            std::memcpy(dst, ram_pool_.data() + (size_t)rs * slot_stride_, lo.total_bytes);
+            return;
+        }
+        copy_expert_subtensor(lb.t_w13_a,  lb.p_w13_a,  expert, lo.len_w13_a,  dst + lo.off_w13_a);
+        copy_expert_subtensor(lb.t_w13_b,  lb.p_w13_b,  expert, lo.len_w13_b,  dst + lo.off_w13_b);
+        copy_expert_subtensor(lb.t_w13_sc, lb.p_w13_sc, expert, lo.len_w13_sc, dst + lo.off_w13_sc);
+        copy_expert_subtensor(lb.t_w13_mn, lb.p_w13_mn, expert, lo.len_w13_mn, dst + lo.off_w13_mn);
+        copy_expert_subtensor(lb.t_w2_a,   lb.p_w2_a,   expert, lo.len_w2_a,   dst + lo.off_w2_a);
+        copy_expert_subtensor(lb.t_w2_b,   lb.p_w2_b,   expert, lo.len_w2_b,   dst + lo.off_w2_b);
+        copy_expert_subtensor(lb.t_w2_sc,  lb.p_w2_sc,  expert, lo.len_w2_sc,  dst + lo.off_w2_sc);
+        copy_expert_subtensor(lb.t_w2_mn,  lb.p_w2_mn,  expert, lo.len_w2_mn,  dst + lo.off_w2_mn);
+    }
+
+    // Build zero-copy ExpertWeightView for CpuMoeExecutor (either direct mmap or bounded RAM LRU slot).
+    ExpertWeightView get_cpu_expert_view(int layer, int expert, std::vector<uint8_t>& fallback_buf) {
+        const auto& lb = layers_[layer];
+        const auto& lo = lb.layout;
+        ExpertWeightView vw{};
+        vw.kind = lo.kind;
+        if (lo.kind == MoeQuantKind::NVFP4) {
+            vw.w13_gscale = lb.h_w13_gscale[expert];
+            vw.w2_gscale = lb.h_w2_gscale[expert];
+        }
+
+        if (!bounded_ram_mode_ && lb.p_w13_a != nullptr) {
+            // Zero-copy direct view into mmap'd SafetensorsFile!
+            vw.w13_a = lb.p_w13_a + (size_t)expert * lo.len_w13_a;
+            vw.w13_b = lb.p_w13_b ? (lb.p_w13_b + (size_t)expert * lo.len_w13_b) : nullptr;
+            vw.w13_sc_f16 = lb.p_w13_sc ? reinterpret_cast<const uint16_t*>(lb.p_w13_sc + (size_t)expert * lo.len_w13_sc) : nullptr;
+            vw.w13_mn_f16 = lb.p_w13_mn ? reinterpret_cast<const uint16_t*>(lb.p_w13_mn + (size_t)expert * lo.len_w13_mn) : nullptr;
+            vw.w2_a = lb.p_w2_a + (size_t)expert * lo.len_w2_a;
+            vw.w2_b = lb.p_w2_b ? (lb.p_w2_b + (size_t)expert * lo.len_w2_b) : nullptr;
+            vw.w2_sc_f16 = lb.p_w2_sc ? reinterpret_cast<const uint16_t*>(lb.p_w2_sc + (size_t)expert * lo.len_w2_sc) : nullptr;
+            vw.w2_mn_f16 = lb.p_w2_mn ? reinterpret_cast<const uint16_t*>(lb.p_w2_mn + (size_t)expert * lo.len_w2_mn) : nullptr;
+            return vw;
+        }
+
+        // Bounded RAM LRU (Tier 3 NVMe -> Tier 2 RAM)
+        const uint8_t* blob = nullptr;
+        if (bounded_ram_mode_ && num_ram_slots_ > 0) {
+            int k = key_idx(layer, expert);
+            int rs = ram_slot_of_[k];
+            if (rs < 0) {
+                ++stats_.ram_lru_misses;
+                // Find LRU RAM slot
+                int victim = 0;
+                uint64_t best_t = std::numeric_limits<uint64_t>::max();
+                for (int i = 0; i < num_ram_slots_; ++i) {
+                    if (ram_slot_layer_[i] < 0) { victim = i; break; }
+                    if (ram_slot_touch_[i] < best_t) { best_t = ram_slot_touch_[i]; victim = i; }
+                }
+                if (ram_slot_layer_[victim] >= 0) {
+                    ram_slot_of_[key_idx(ram_slot_layer_[victim], ram_slot_expert_[victim])] = -1;
+                }
+                uint8_t* dst = ram_pool_.data() + (size_t)victim * slot_stride_;
+                copy_expert_subtensor(lb.t_w13_a,  nullptr, expert, lo.len_w13_a,  dst + lo.off_w13_a);
+                copy_expert_subtensor(lb.t_w13_b,  nullptr, expert, lo.len_w13_b,  dst + lo.off_w13_b);
+                copy_expert_subtensor(lb.t_w13_sc, nullptr, expert, lo.len_w13_sc, dst + lo.off_w13_sc);
+                copy_expert_subtensor(lb.t_w13_mn, nullptr, expert, lo.len_w13_mn, dst + lo.off_w13_mn);
+                copy_expert_subtensor(lb.t_w2_a,   nullptr, expert, lo.len_w2_a,   dst + lo.off_w2_a);
+                copy_expert_subtensor(lb.t_w2_b,   nullptr, expert, lo.len_w2_b,   dst + lo.off_w2_b);
+                copy_expert_subtensor(lb.t_w2_sc,  nullptr, expert, lo.len_w2_sc,  dst + lo.off_w2_sc);
+                copy_expert_subtensor(lb.t_w2_mn,  nullptr, expert, lo.len_w2_mn,  dst + lo.off_w2_mn);
+                ram_slot_layer_[victim] = layer;
+                ram_slot_expert_[victim] = expert;
+                ram_slot_of_[k] = victim;
+                rs = victim;
+            }
+            ram_slot_touch_[rs] = ++step_clock_;
+            blob = ram_pool_.data() + (size_t)rs * slot_stride_;
+        } else {
+            fallback_buf.resize(lo.total_bytes);
+            pack_expert_blob(layer, expert, fallback_buf.data());
+            blob = fallback_buf.data();
+        }
+
+        vw.w13_a = blob + lo.off_w13_a;
+        vw.w13_b = lo.len_w13_b ? (blob + lo.off_w13_b) : nullptr;
+        vw.w13_sc_f16 = lo.len_w13_sc ? reinterpret_cast<const uint16_t*>(blob + lo.off_w13_sc) : nullptr;
+        vw.w13_mn_f16 = lo.len_w13_mn ? reinterpret_cast<const uint16_t*>(blob + lo.off_w13_mn) : nullptr;
+        vw.w2_a = blob + lo.off_w2_a;
+        vw.w2_b = lo.len_w2_b ? (blob + lo.off_w2_b) : nullptr;
+        vw.w2_sc_f16 = lo.len_w2_sc ? reinterpret_cast<const uint16_t*>(blob + lo.off_w2_sc) : nullptr;
+        vw.w2_mn_f16 = lo.len_w2_mn ? reinterpret_cast<const uint16_t*>(blob + lo.off_w2_mn) : nullptr;
+        return vw;
+    }
+
+    // Launch GPU computation for one packed expert at `d_blob` on `stream`.
+    // Uses direct quantized kernel for M <= 8, and dequant + cuBLAS BF16 Tensor Cores for M > 8!
+    void launch_gpu_expert_blob(
+        int layer, int expert, const uint8_t* d_blob,
+        const __nv_bfloat16* x, const int32_t* d_tok_idx, const float* d_gammas,
+        int M,
+        float* d_act_f32, float* d_out_fp32,
+        __nv_bfloat16* d_w13_bf16, __nv_bfloat16* d_w2_bf16,
+        __nv_bfloat16* d_exp_x, __nv_bfloat16* d_exp_gu,
+        __nv_bfloat16* d_exp_act, __nv_bfloat16* d_exp_down,
+        cublasHandle_t cublas, cudaStream_t stream) const
+    {
+        const auto& lb = layers_[layer];
+        const auto& lo = lb.layout;
+        if (M <= 8) {
+            if (lo.kind == MoeQuantKind::Q3_G64) {
+                launch_moe_single_expert_q3(
+                    x, d_tok_idx, d_gammas,
+                    d_blob + lo.off_w13_a, d_blob + lo.off_w13_b,
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
+                    d_blob + lo.off_w2_a, d_blob + lo.off_w2_b,
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                    d_act_f32, d_out_fp32, M, D_, inter_, gate_cap_, up_cap_, stream);
+            } else if (lo.kind == MoeQuantKind::Q2_G64) {
+                launch_moe_single_expert_q2(
+                    x, d_tok_idx, d_gammas,
+                    d_blob + lo.off_w13_a,
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
+                    d_blob + lo.off_w2_a,
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                    reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                    d_act_f32, d_out_fp32, M, D_, inter_, gate_cap_, up_cap_, stream);
+            } else if (lo.kind == MoeQuantKind::NVFP4) {
+                launch_moe_single_expert_nvfp4(
+                    x, d_tok_idx, d_gammas,
+                    d_blob + lo.off_w13_a, d_blob + lo.off_w13_b, lb.h_w13_gscale[expert],
+                    d_blob + lo.off_w2_a, d_blob + lo.off_w2_b, lb.h_w2_gscale[expert],
+                    d_act_f32, d_out_fp32, M, D_, inter_, gate_cap_, up_cap_, stream);
+            } else {
+                launch_moe_single_expert_mxfp8(
+                    x, d_tok_idx, d_gammas,
+                    d_blob + lo.off_w13_a, d_blob + lo.off_w13_b,
+                    d_blob + lo.off_w2_a, d_blob + lo.off_w2_b,
+                    d_act_f32, d_out_fp32, M, D_, inter_, gate_cap_, up_cap_, stream);
+            }
+            return;
+        }
+
+        // Prefill / larger batch (M > 8): dequant to BF16 + cuBLAS BF16 Tensor Cores!
+        launch_gather_bf16(x, d_tok_idx, d_exp_x, M, D_, stream);
+        if (lo.kind == MoeQuantKind::Q3_G64) {
+            launch_dequant_q3_matrix(
+                d_blob + lo.off_w13_a, d_blob + lo.off_w13_b,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
+                0, d_w13_bf16, 2 * inter_, D_, stream);
+        } else if (lo.kind == MoeQuantKind::Q2_G64) {
+            launch_dequant_q2_matrix(
+                d_blob + lo.off_w13_a,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w13_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w13_mn),
+                0, d_w13_bf16, 2 * inter_, D_, stream);
+        } else if (lo.kind == MoeQuantKind::MXFP8) {
+            launch_dequant_mxfp8_matrix(d_blob + lo.off_w13_a, d_blob + lo.off_w13_b, 0, d_w13_bf16, 2 * inter_, D_, stream);
+        } else {
+            // NVFP4 single-expert fallback: chunk M to fit d_act_f32 capacity safely (moe_single_nvfp4_w2 uses atomicAdd).
+            const int cap_m = (act_f32_cap_rows_ > 0)
+                                  ? act_f32_cap_rows_
+                                  : std::max(1, std::min(max_T_, 16) * std::max(1, K_));
+            for (int off = 0; off < M; off += cap_m) {
+                const int ch = std::min(cap_m, M - off);
+                launch_moe_single_expert_nvfp4(
+                    x, d_tok_idx + off, d_gammas + off,
+                    d_blob + lo.off_w13_a, d_blob + lo.off_w13_b, lb.h_w13_gscale[expert],
+                    d_blob + lo.off_w2_a, d_blob + lo.off_w2_b, lb.h_w2_gscale[expert],
+                    d_act_f32, d_out_fp32, ch, D_, inter_, gate_cap_, up_cap_, stream);
+            }
+            return;
+        }
+        {
+            float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         2 * inter_, M, D_, &alpha,
+                         d_w13_bf16, CUDA_R_16BF, D_,
+                         d_exp_x, CUDA_R_16BF, D_, &beta,
+                         d_exp_gu, CUDA_R_16BF, 2 * inter_,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
+        launch_swiglu_softcap_bf16(d_exp_gu, d_gammas, d_exp_act, M, inter_, gate_cap_, up_cap_, stream);
+        if (lo.kind == MoeQuantKind::Q3_G64) {
+            launch_dequant_q3_matrix(
+                d_blob + lo.off_w2_a, d_blob + lo.off_w2_b,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                0, d_w2_bf16, D_, inter_, stream);
+        } else if (lo.kind == MoeQuantKind::Q2_G64) {
+            launch_dequant_q2_matrix(
+                d_blob + lo.off_w2_a,
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_sc),
+                reinterpret_cast<const __half*>(d_blob + lo.off_w2_mn),
+                0, d_w2_bf16, D_, inter_, stream);
+        } else {
+            launch_dequant_mxfp8_matrix(d_blob + lo.off_w2_a, d_blob + lo.off_w2_b, 0, d_w2_bf16, D_, inter_, stream);
+        }
+        {
+            float alpha = 1.0f, beta = 0.0f;
+            cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                         D_, M, inter_, &alpha,
+                         d_w2_bf16, CUDA_R_16BF, inter_,
+                         d_exp_act, CUDA_R_16BF, inter_, &beta,
+                         d_exp_down, CUDA_R_16BF, D_,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
+        launch_scatter_add_bf16_to_fp32(d_exp_down, d_tok_idx, d_out_fp32, M, D_, stream);
+    }
+
+    // Frequency-weighted eviction: pick slot with lowest weighted score (tie-break by oldest last_step).
+    int select_eviction_slot(uint64_t candidate_score) const {
+        if (num_vram_slots_ <= 0) return -1;
+        int victim = -1;
+        uint64_t best_score = std::numeric_limits<uint64_t>::max();
+        uint64_t best_step = std::numeric_limits<uint64_t>::max();
+        for (int s = 0; s < num_vram_slots_; ++s) {
+            if (slots_[s].layer < 0) return s;
+            if (slots_[s].score < best_score ||
+                (slots_[s].score == best_score && slots_[s].last_step < best_step)) {
+                best_score = slots_[s].score;
+                best_step = slots_[s].last_step;
+                victim = s;
+            }
+        }
+        // Hysteresis: replace untouched prewarm slots quickly; require +3 weighted hits to evict active slots
+        if (victim >= 0 && ((best_step == 0 && candidate_score >= best_score) || candidate_score > best_score + 3)) {
+            return victim;
+        }
+        return -1;
+    }
+
+public:
+    MoeTierManager() = default;
+    ~MoeTierManager() { release(); }
+
+    MoeTierManager(const MoeTierManager&) = delete;
+    MoeTierManager& operator=(const MoeTierManager&) = delete;
+
+    void release() noexcept {
+        for (auto& sl : slots_) {
+            if (sl.done_ev) { cudaEventDestroy(sl.done_ev); sl.done_ev = nullptr; }
+        }
+        slots_.clear();
+        if (d_vram_pool_) { cudaFree(d_vram_pool_); d_vram_pool_ = nullptr; }
+        for (int b = 0; b < kStageBufs; ++b) {
+            if (h_stage_[b]) { cudaFreeHost(h_stage_[b]); h_stage_[b] = nullptr; }
+            if (d_stage_[b]) { cudaFree(d_stage_[b]); d_stage_[b] = nullptr; }
+            if (copy_done_ev_[b]) { cudaEventDestroy(copy_done_ev_[b]); copy_done_ev_[b] = nullptr; }
+            if (comp_done_ev_[b]) { cudaEventDestroy(comp_done_ev_[b]); comp_done_ev_[b] = nullptr; }
+            stage_copy_pending_[b] = false;
+            stage_comp_pending_[b] = false;
+        }
+        if (copy_stream_) { cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
+        if (h_x_bf16_) { cudaFreeHost(h_x_bf16_); h_x_bf16_ = nullptr; }
+        if (h_cpu_out_fp32_) { cudaFreeHost(h_cpu_out_fp32_); h_cpu_out_fp32_ = nullptr; }
+        if (d_cpu_out_fp32_) { cudaFree(d_cpu_out_fp32_); d_cpu_out_fp32_ = nullptr; }
+        if (h_topk_ids_) { cudaFreeHost(h_topk_ids_); h_topk_ids_ = nullptr; }
+        if (h_topk_wts_) { cudaFreeHost(h_topk_wts_); h_topk_wts_ = nullptr; }
+        if (h_packed_tok_) { cudaFreeHost(h_packed_tok_); h_packed_tok_ = nullptr; }
+        if (h_packed_wt_) { cudaFreeHost(h_packed_wt_); h_packed_wt_ = nullptr; }
+        initialized_ = false;
+    }
+
+    bool active() const { return initialized_; }
+    int num_vram_slots() const { return num_vram_slots_; }
+    int cpu_pcie_threshold() const { return cpu_pcie_threshold_; }
+    const TierManagerStats& stats() const { return stats_; }
+
+    // Register all layers' safetensors metadata without loading expert weights to VRAM yet.
+    void register_layers(const SafetensorsFile* st, int num_layers, int E, int D, int inter, int K,
+                         int max_T, float gate_cap, float up_cap,
+                         int loop_core_start, int loop_core_end, int loop_num_passes) {
+        st_ = st;
+        num_layers_ = num_layers;
+        E_ = E;
+        D_ = D;
+        inter_ = inter;
+        K_ = K;
+        max_T_ = max_T;
+        gate_cap_ = gate_cap;
+        up_cap_ = up_cap;
+
+        layers_.clear();
+        layers_.resize(num_layers);
+        slot_stride_ = 0;
+
+        for (int i = 0; i < num_layers; ++i) {
+            auto& lb = layers_[i];
+            lb.layer_id = i;
+            lb.E = E;
+            lb.visit_weight = (i >= loop_core_start && i < loop_core_end) ? loop_num_passes : 1;
+            std::string p = "model.llm.layers." + std::to_string(i) + ".mlp.experts.";
+
+            if (st_->has(p + "w13_q3_lo")) {
+                lb.layout = ExpertBlobLayout::make(MoeQuantKind::Q3_G64, D, inter);
+                lb.t_w13_a  = p + "w13_q3_lo";
+                lb.t_w13_b  = p + "w13_q3_hi";
+                lb.t_w13_sc = p + "w13_q3_scale";
+                lb.t_w13_mn = p + "w13_q3_min";
+                lb.t_w2_a   = p + "w2_q3_lo";
+                lb.t_w2_b   = p + "w2_q3_hi";
+                lb.t_w2_sc  = p + "w2_q3_scale";
+                lb.t_w2_mn  = p + "w2_q3_min";
+            } else if (st_->has(p + "w13_q2_weight")) {
+                lb.layout = ExpertBlobLayout::make(MoeQuantKind::Q2_G64, D, inter);
+                lb.t_w13_a  = p + "w13_q2_weight";
+                lb.t_w13_sc = p + "w13_q2_scale";
+                lb.t_w13_mn = p + "w13_q2_min";
+                lb.t_w2_a   = p + "w2_q2_weight";
+                lb.t_w2_sc  = p + "w2_q2_scale";
+                lb.t_w2_mn  = p + "w2_q2_min";
+            } else if (st_->info(p + "w13_weight").dtype == "F8_E4M3") {
+                lb.layout = ExpertBlobLayout::make(MoeQuantKind::MXFP8, D, inter);
+                lb.t_w13_a = p + "w13_weight";
+                lb.t_w13_b = p + "w13_weight_scale";
+                lb.t_w2_a  = p + "w2_weight";
+                lb.t_w2_b  = p + "w2_weight_scale";
+            } else {
+                lb.layout = ExpertBlobLayout::make(MoeQuantKind::NVFP4, D, inter);
+                lb.t_w13_a = p + "w13_weight";
+                lb.t_w13_b = p + "w13_weight_scale";
+                lb.t_w2_a  = p + "w2_weight";
+                lb.t_w2_b  = p + "w2_weight_scale";
+                std::vector<uint8_t> a13_raw, d13_raw, a2_raw, d2_raw;
+                st_->load_to_host(p + "w13_weight_amax", a13_raw);
+                st_->load_to_host(p + "w13_weight_outer_scale_denominator", d13_raw);
+                st_->load_to_host(p + "w2_weight_amax", a2_raw);
+                st_->load_to_host(p + "w2_weight_outer_scale_denominator", d2_raw);
+                const float* a13 = reinterpret_cast<const float*>(a13_raw.data());
+                const float* a2 = reinterpret_cast<const float*>(a2_raw.data());
+                float d13 = *reinterpret_cast<const float*>(d13_raw.data());
+                float d2 = *reinterpret_cast<const float*>(d2_raw.data());
+                lb.h_w13_gscale.resize(E);
+                lb.h_w2_gscale.resize(E);
+                for (int e = 0; e < E; ++e) {
+                    lb.h_w13_gscale[e] = a13[e] / d13;
+                    lb.h_w2_gscale[e] = a2[e] / d2;
+                }
+            }
+
+            lb.p_w13_a  = lb.t_w13_a.empty()  ? nullptr : st_->tensor_ptr(lb.t_w13_a);
+            lb.p_w13_b  = lb.t_w13_b.empty()  ? nullptr : st_->tensor_ptr(lb.t_w13_b);
+            lb.p_w13_sc = lb.t_w13_sc.empty() ? nullptr : st_->tensor_ptr(lb.t_w13_sc);
+            lb.p_w13_mn = lb.t_w13_mn.empty() ? nullptr : st_->tensor_ptr(lb.t_w13_mn);
+            lb.p_w2_a   = lb.t_w2_a.empty()   ? nullptr : st_->tensor_ptr(lb.t_w2_a);
+            lb.p_w2_b   = lb.t_w2_b.empty()   ? nullptr : st_->tensor_ptr(lb.t_w2_b);
+            lb.p_w2_sc  = lb.t_w2_sc.empty()  ? nullptr : st_->tensor_ptr(lb.t_w2_sc);
+            lb.p_w2_mn  = lb.t_w2_mn.empty()  ? nullptr : st_->tensor_ptr(lb.t_w2_mn);
+
+            slot_stride_ = std::max(slot_stride_, lb.layout.total_bytes);
+        }
+    }
+
+    void set_act_f32_cap_rows(int rows) { act_f32_cap_rows_ = rows; }
+
+    size_t total_model_expert_bytes() const {
+        size_t sum = 0;
+        for (const auto& lb : layers_) sum += (size_t)lb.E * lb.layout.total_bytes;
+        return sum;
+    }
+
+    // Allocate fixed-size VRAM slot pool (after dense weights, KV cache, workspace, and DFlash2 are allocated!),
+    // allocate 2-slot pinned staging ring, optional bounded RAM LRU pool, and pre-warm hot loop-core experts.
+    void finalize_allocations(double vram_budget_gb, double ram_budget_gb,
+                              int cpu_threads, int cpu_max_m_override,
+                              cudaStream_t compute_stream) {
+        if (slot_stride_ == 0) return;
+
+        // Allocate 2-slot double-buffered pinned host + VRAM staging ring (~2 x 3.5-8 MB)
+        check_cuda(cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking), "copy_stream");
+        for (int b = 0; b < kStageBufs; ++b) {
+            check_cuda(cudaHostAlloc(&h_stage_[b], slot_stride_, cudaHostAllocWriteCombined), "h_stage");
+            check_cuda(cudaMalloc(&d_stage_[b], slot_stride_), "d_stage");
+            check_cuda(cudaEventCreateWithFlags(&copy_done_ev_[b], cudaEventDisableTiming), "copy_ev");
+            check_cuda(cudaEventCreateWithFlags(&comp_done_ev_[b], cudaEventDisableTiming), "comp_ev");
+        }
+
+        // Pinned host buffers for overlapped GPU + CPU MoE (at least 4 rows for M=4 startup calibration)
+        const int host_t_cap = std::max(max_T_, 4);
+        check_cuda(cudaHostAlloc(&h_x_bf16_, (size_t)host_t_cap * D_ * sizeof(uint16_t), cudaHostAllocDefault), "h_x");
+        check_cuda(cudaHostAlloc(&h_cpu_out_fp32_, (size_t)host_t_cap * D_ * sizeof(float), cudaHostAllocDefault), "h_cpu_out");
+        check_cuda(cudaMalloc(&d_cpu_out_fp32_, (size_t)host_t_cap * D_ * sizeof(float)), "d_cpu_out");
+        check_cuda(cudaHostAlloc(&h_topk_ids_, (size_t)max_T_ * K_ * sizeof(int32_t), cudaHostAllocDefault), "h_ids");
+        check_cuda(cudaHostAlloc(&h_topk_wts_, (size_t)max_T_ * K_ * sizeof(float), cudaHostAllocDefault), "h_wts");
+        check_cuda(cudaHostAlloc(&h_packed_tok_, (size_t)max_T_ * K_ * sizeof(int32_t), cudaHostAllocDefault), "h_ptok");
+        check_cuda(cudaHostAlloc(&h_packed_wt_, (size_t)max_T_ * K_ * sizeof(float), cudaHostAllocDefault), "h_pwt");
+
+        // Determine available VRAM for expert pool with safe desktop/driver headroom (~420 MiB)
+        size_t free_mem = 0, total_mem = 0;
+        check_cuda(cudaMemGetInfo(&free_mem, &total_mem), "MemGetInfo");
+        const size_t safety_reserve = 420ULL * 1024ULL * 1024ULL;
+        size_t avail_for_pool = (free_mem > safety_reserve) ? (free_mem - safety_reserve) : 0;
+        if (vram_budget_gb > 0.0) {
+            size_t used_now = (total_mem > free_mem) ? (total_mem - free_mem) : 0;
+            size_t cap_bytes = static_cast<size_t>(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            size_t budget_rem = (cap_bytes > used_now) ? (cap_bytes - used_now) : 0;
+            avail_for_pool = std::min(avail_for_pool, budget_rem);
+        }
+
+        const int total_experts = num_layers_ * E_;
+        num_vram_slots_ = std::min(total_experts, static_cast<int>(avail_for_pool / slot_stride_));
+        if (num_vram_slots_ > 0) {
+            check_cuda(cudaMalloc(&d_vram_pool_, (size_t)num_vram_slots_ * slot_stride_), "d_vram_pool");
+            slots_.resize(num_vram_slots_);
+            for (int s = 0; s < num_vram_slots_; ++s) {
+                check_cuda(cudaEventCreateWithFlags(&slots_[s].done_ev, cudaEventDisableTiming), "slot_ev");
+            }
+        }
+
+        slot_of_.assign((size_t)total_experts, -1);
+        hit_counts_.assign((size_t)total_experts, 0);
+
+        // Optional bounded Tier-2 RAM LRU pool (Tier 3 NVMe paging for 8-16 GB RAM machines or >40 GB models)
+        if (ram_budget_gb > 0.0) {
+            size_t ram_bytes = static_cast<size_t>(ram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            if (ram_bytes < total_model_expert_bytes()) {
+                size_t slots_fit = ram_bytes / slot_stride_;
+                if (slots_fit == 0) {
+                    throw std::runtime_error(
+                        "--ram-budget (" + std::to_string(ram_budget_gb) +
+                        " GiB) is too small to hold even 1 MoE expert slot (" +
+                        std::to_string((double)slot_stride_ / (1024.0 * 1024.0)) + " MiB)");
+                }
+                bounded_ram_mode_ = true;
+                num_ram_slots_ = static_cast<int>(std::min<size_t>(slots_fit, static_cast<size_t>(total_experts)));
+                ram_pool_.resize((size_t)num_ram_slots_ * slot_stride_);
+                ram_slot_layer_.assign((size_t)num_ram_slots_, -1);
+                ram_slot_expert_.assign((size_t)num_ram_slots_, -1);
+                ram_slot_touch_.assign((size_t)num_ram_slots_, 0);
+                ram_slot_of_.assign((size_t)total_experts, -1);
+            }
+        }
+
+        cpu_exec_ = std::make_unique<CpuMoeExecutor>(cpu_threads);
+
+        // Pre-warm VRAM pool round-robin across 3x loop-core layers (L6..L17) first so EVERY loop layer has coverage!
+        int filled = 0;
+        for (int pass = 0; pass < 2 && filled < num_vram_slots_; ++pass) {
+            bool want_loop = (pass == 0);
+            for (int e = 0; e < E_ && filled < num_vram_slots_; ++e) {
+                for (int l = 0; l < num_layers_ && filled < num_vram_slots_; ++l) {
+                    bool is_loop = (layers_[l].visit_weight > 1);
+                    if (is_loop != want_loop) continue;
+                    int s = filled++;
+                    pack_expert_blob(l, e, h_stage_[0]);
+                    check_cuda(cudaMemcpyAsync(d_vram_pool_ + (size_t)s * slot_stride_,
+                                               h_stage_[0], layers_[l].layout.total_bytes,
+                                               cudaMemcpyHostToDevice, compute_stream), "prewarm_h2d");
+                    check_cuda(cudaStreamSynchronize(compute_stream), "prewarm_sync");
+                    slots_[s].layer = l;
+                    slots_[s].expert = e;
+                    slots_[s].score = (uint64_t)layers_[l].visit_weight;
+                    slots_[s].last_step = 0;
+                    slot_of_[key_idx(l, e)] = s;
+                }
+            }
+        }
+
+        if (cpu_max_m_override >= 0) {
+            cpu_pcie_threshold_ = cpu_max_m_override + 1;
+            auto_cpu_pcie_split_ = false;
+        } else {
+            auto_cpu_pcie_split_ = true;
+            calibrate_cpu_vs_pcie(compute_stream);
+        }
+
+        initialized_ = true;
+        fprintf(stderr,
+                "[warpgrid-tier] Hybrid MoE active: VRAM pool=%d/%d experts (%.2f GiB, slot=%.2f MiB), "
+                "CPU threads=%d, CPU->PCIe threshold M>=%d, Tier3-RAM-LRU=%s\n",
+                num_vram_slots_, total_experts,
+                ((double)num_vram_slots_ * slot_stride_) / (1024.0 * 1024.0 * 1024.0),
+                (double)slot_stride_ / (1024.0 * 1024.0),
+                cpu_exec_->num_threads(), cpu_pcie_threshold_,
+                bounded_ram_mode_ ? "ON (NVMe-backed)" : "mmap-direct");
+    }
+
+    // Quick startup microbenchmark: compare 1-expert CPU AVX2 vs 1-expert PCIe H2D + GPU at M=1,2,4.
+    void calibrate_cpu_vs_pcie(cudaStream_t stream) {
+        if (layers_.empty() || !cpu_exec_) return;
+        std::memset(h_x_bf16_, 0, (size_t)4 * D_ * sizeof(uint16_t));
+        std::memset(h_cpu_out_fp32_, 0, (size_t)4 * D_ * sizeof(float));
+        int32_t tids[4] = {0, 1, 2, 3};
+        float gams[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+
+        // Measure PCIe H2D of 1 expert blob (warmed)
+        pack_expert_blob(0, 0, h_stage_[0]);
+        cudaMemcpyAsync(d_stage_[0], h_stage_[0], layers_[0].layout.total_bytes, cudaMemcpyHostToDevice, stream);
+        cudaStreamSynchronize(stream);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 5; ++r) {
+            cudaMemcpyAsync(d_stage_[0], h_stage_[0], layers_[0].layout.total_bytes, cudaMemcpyHostToDevice, stream);
+        }
+        cudaStreamSynchronize(stream);
+        double h2d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
+
+        // Measure CPU 1-expert at M=1 and M=4 (warmed to exclude cold mmap page faults and first thread wakeup!)
+        std::vector<uint8_t> fb;
+        ExpertWeightView vw = get_cpu_expert_view(0, 0, fb);
+        for (int w = 0; w < 2; ++w) {
+            cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+        }
+        double m1_samples[5];
+        for (int r = 0; r < 5; ++r) {
+            auto c0 = std::chrono::steady_clock::now();
+            cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+            m1_samples[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        }
+        std::sort(m1_samples, m1_samples + 5);
+        double cpu_m1_ms = m1_samples[2];
+
+        double m4_samples[3];
+        for (int r = 0; r < 3; ++r) {
+            auto c1 = std::chrono::steady_clock::now();
+            cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 4, D_, inter_, gate_cap_, up_cap_);
+            m4_samples[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c1).count();
+        }
+        std::sort(m4_samples, m4_samples + 3);
+        double cpu_m4_ms = m4_samples[1];
+
+        cal_h2d_ms_ = h2d_ms;
+        cal_cpu_m1_ms_ = cpu_m1_ms;
+
+        // Pick crossover: CPU wins whenever cpu_time < h2d_time + pack + gpu_kernel_time (~0.14ms)
+        double pcie_m1 = h2d_ms + 0.14;
+        if (cpu_m1_ms >= pcie_m1 * 1.15) {
+            cpu_pcie_threshold_ = 1; // PCIe is faster even at M=1 (still split-overlapped with CPU on multi-miss decode!)
+        } else if (cpu_m4_ms < pcie_m1) {
+            cpu_pcie_threshold_ = 5; // CPU is faster even at M=4
+        } else {
+            cpu_pcie_threshold_ = 3; // CPU for M=1..2, PCIe async stream for M>=3
+        }
+        fprintf(stderr, "[warpgrid-tier] Calibrated: H2D=%.3f ms/exp, CPU(M=1)=%.3f ms, CPU(M=4)=%.3f ms -> M>=%d on GPU-PCIe (parallel CPU split=%s)\n",
+                h2d_ms, cpu_m1_ms, cpu_m4_ms, cpu_pcie_threshold_, auto_cpu_pcie_split_ ? "ON" : "OFF");
+    }
+
+    // Execute MoE for `layer` across `T` tokens using all 3 tiers (VRAM pool + overlapped CPU + async PCIe stream).
+    void execute_layer_moe(
+        int layer,
+        const __nv_bfloat16* d_x,
+        const int32_t* d_topk_ids,
+        const float* d_topk_wts,
+        int32_t* d_exp_tok_idx,
+        float* d_exp_gammas,
+        float* d_act_f32,
+        float* d_moe_out_fp32,
+        __nv_bfloat16* d_out,
+        __nv_bfloat16* d_w13_bf16,
+        __nv_bfloat16* d_w2_bf16,
+        __nv_bfloat16* d_exp_x,
+        __nv_bfloat16* d_exp_gu,
+        __nv_bfloat16* d_exp_act,
+        __nv_bfloat16* d_exp_down,
+        int T,
+        cublasHandle_t cublas,
+        cudaStream_t stream)
+    {
+        const size_t tk = (size_t)T * K_;
+        const bool eager_x_d2h = (T <= 16 && (cpu_pcie_threshold_ > 1 || auto_cpu_pcie_split_));
+        check_cuda(cudaMemcpyAsync(h_topk_ids_, d_topk_ids, tk * sizeof(int32_t), cudaMemcpyDeviceToHost, stream), "copy_ids");
+        check_cuda(cudaMemcpyAsync(h_topk_wts_, d_topk_wts, tk * sizeof(float), cudaMemcpyDeviceToHost, stream), "copy_wts");
+        if (eager_x_d2h) {
+            check_cuda(cudaMemcpyAsync(h_x_bf16_, d_x, (size_t)T * D_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "x_d2h_eager");
+        }
+        check_cuda(cudaMemsetAsync(d_moe_out_fp32, 0, (size_t)T * D_ * sizeof(float), stream), "zero_out");
+        check_cuda(cudaStreamSynchronize(stream), "sync_router");
+
+        int counts[128] = {};
+        int offsets[129] = {};
+        int cur[128] = {};
+        for (size_t i = 0; i < tk; ++i) counts[h_topk_ids_[i]]++;
+        for (int e = 0; e < E_; ++e) {
+            offsets[e + 1] = offsets[e] + counts[e];
+            cur[e] = offsets[e];
+        }
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K_; ++k) {
+                int e = h_topk_ids_[t * K_ + k];
+                int pos = cur[e]++;
+                h_packed_tok_[pos] = t;
+                h_packed_wt_[pos] = h_topk_wts_[t * K_ + k];
+            }
+        }
+        check_cuda(cudaMemcpyAsync(d_exp_tok_idx, h_packed_tok_, tk * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "ptok_h2d");
+        check_cuda(cudaMemcpyAsync(d_exp_gammas, h_packed_wt_, tk * sizeof(float), cudaMemcpyHostToDevice, stream), "pwt_h2d");
+
+        ++step_clock_;
+        const uint64_t vw_mult = (uint64_t)layers_[layer].visit_weight;
+        const bool is_decode_like = (T <= 8);
+
+        struct ActiveExp { int e; int M; int off; int slot; };
+        std::vector<ActiveExp> vram_hits;
+        std::vector<ActiveExp> cpu_misses;
+        std::vector<ActiveExp> stream_misses;
+        vram_hits.reserve(32);
+        cpu_misses.reserve(32);
+        stream_misses.reserve(32);
+
+        for (int e = 0; e < E_; ++e) {
+            int M = counts[e];
+            if (M == 0) continue;
+            ++stats_.total_expert_calls;
+            int k = key_idx(layer, e);
+            // Keep prefill (T > 8) from uniformly polluting decode hit counts & evicting hot loop experts!
+            if (is_decode_like) {
+                hit_counts_[k] += 1;
+            }
+            int s = slot_of_[k];
+            if (s >= 0) {
+                ++stats_.vram_hits;
+                if (is_decode_like) {
+                    slots_[s].score = (uint64_t)hit_counts_[k] * vw_mult;
+                    slots_[s].last_step = step_clock_;
+                }
+                vram_hits.push_back({e, M, offsets[e], s});
+            } else if (M < cpu_pcie_threshold_) {
+                ++stats_.cpu_executions;
+                cpu_misses.push_back({e, M, offsets[e], -1});
+            } else {
+                ++stats_.pcie_streams;
+                stream_misses.push_back({e, M, offsets[e], -1});
+            }
+        }
+
+        // Decide promotion candidate UP FRONT (decode-only) so a promoted miss streams DIRECTLY into its VRAM slot!
+        int promo_expert = -1;
+        uint64_t promo_score = 0;
+        int promo_victim = -1;
+        if (is_decode_like && dynamic_promote_ && num_vram_slots_ > 0 && (!cpu_misses.empty() || !stream_misses.empty())) {
+            for (const auto& a : cpu_misses) {
+                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
+            }
+            for (const auto& a : stream_misses) {
+                uint64_t sc = (uint64_t)hit_counts_[key_idx(layer, a.e)] * vw_mult;
+                if (sc > promo_score) { promo_score = sc; promo_expert = a.e; }
+            }
+            if (promo_expert >= 0) {
+                promo_victim = select_eviction_slot(promo_score);
+                if (promo_victim < 0) promo_expert = -1;
+            }
+        }
+
+        // Bidirectional 3-engine concurrent work-stealing for decode/verify (T <= 8):
+        // Exact minimax optimizer minimizing max(n_cpu * cpu_m1, n_pcie * h2d + pack) so ALL 3 engines
+        // (GPU VRAM-hits || PCIe DMA || CPU AVX2) only split when mathematically faster than pure PCIe or pure CPU!
+        if (auto_cpu_pcie_split_ && is_decode_like && cal_cpu_m1_ms_ > 0.0) {
+            const int total_misses = (int)(cpu_misses.size() + stream_misses.size());
+            if (total_misses >= 1) {
+                int target_cpu = 0;
+                double best_t = (double)total_misses * cal_h2d_ms_ + 0.10;
+                for (int nc = 1; nc <= total_misses; ++nc) {
+                    int np = total_misses - nc;
+                    double t_cpu = (double)nc * cal_cpu_m1_ms_ + 0.03;
+                    double t_pcie = (np > 0) ? ((double)np * cal_h2d_ms_ + 0.10) : 0.0;
+                    double t_both = std::max(t_cpu, t_pcie);
+                    if (t_both + 0.02 < best_t) {
+                        best_t = t_both;
+                        target_cpu = nc;
+                    }
+                }
+
+                // First: if promo_expert is in cpu_misses, move it to stream_misses for zero-copy inline VRAM promotion!
+                if (promo_expert >= 0) {
+                    for (size_t i = 0; i < cpu_misses.size(); ++i) {
+                        if (cpu_misses[i].e == promo_expert) {
+                            stream_misses.push_back(cpu_misses[i]);
+                            cpu_misses.erase(cpu_misses.begin() + (ptrdiff_t)i);
+                            --stats_.cpu_executions;
+                            ++stats_.pcie_streams;
+                            break;
+                        }
+                    }
+                }
+
+                // Balance from stream_misses -> cpu_misses (only M==1, never promo_expert)
+                while ((int)cpu_misses.size() < target_cpu) {
+                    int pick = -1;
+                    for (size_t i = 0; i < stream_misses.size(); ++i) {
+                        if (stream_misses[i].M == 1 && stream_misses[i].e != promo_expert) { pick = (int)i; break; }
+                    }
+                    if (pick < 0) break;
+                    cpu_misses.push_back(stream_misses[pick]);
+                    stream_misses.erase(stream_misses.begin() + pick);
+                    ++stats_.cpu_executions;
+                    --stats_.pcie_streams;
+                }
+                // Or balance from cpu_misses -> stream_misses if CPU got all misses!
+                while ((int)cpu_misses.size() > target_cpu) {
+                    stream_misses.push_back(cpu_misses.back());
+                    cpu_misses.pop_back();
+                    --stats_.cpu_executions;
+                    ++stats_.pcie_streams;
+                }
+            }
+        }
+
+        // If we have CPU misses and didn't eagerly copy x [T, D] above, copy it BEFORE launching GPU hits so both overlap!
+        if (!cpu_misses.empty() && !eager_x_d2h) {
+            check_cuda(cudaMemcpyAsync(h_x_bf16_, d_x, (size_t)T * D_ * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "x_d2h");
+            check_cuda(cudaStreamSynchronize(stream), "sync_x");
+        }
+
+        // 1. Launch ALL VRAM-resident hits asynchronously on GPU compute stream!
+        for (const auto& a : vram_hits) {
+            if (slots_[a.slot].promo_inflight) {
+                check_cuda(cudaStreamWaitEvent(stream, slots_[a.slot].done_ev, 0), "wait_slot_promo_ready");
+                slots_[a.slot].promo_inflight = false;
+            }
+            const uint8_t* d_blob = d_vram_pool_ + (size_t)a.slot * slot_stride_;
+            launch_gpu_expert_blob(
+                layer, a.e, d_blob, d_x, d_exp_tok_idx + a.off, d_exp_gammas + a.off,
+                a.M, d_act_f32, d_moe_out_fp32,
+                d_w13_bf16, d_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                cublas, stream);
+            check_cuda(cudaEventRecord(slots_[a.slot].done_ev, stream), "rec_slot_done");
+        }
+
+        // Helper for 3-stage non-blocking PCIe streaming of one expert (with zero-copy direct-to-VRAM-slot promotion!)
+        bool promoted_inline = false;
+        const size_t blob_bytes = layers_[layer].layout.total_bytes;
+        auto enqueue_stream_miss = [&](size_t idx) {
+            int buf = (int)(idx & 1u);
+            const auto& a = stream_misses[idx];
+            // Wait ONLY for previous DMA out of host staging slot `buf` (NOT GPU compute!)
+            if (stage_copy_pending_[buf]) {
+                check_cuda(cudaEventSynchronize(copy_done_ev_[buf]), "wait_stage_hcopy");
+                stage_copy_pending_[buf] = false;
+            }
+            pack_expert_blob(layer, a.e, h_stage_[buf]);
+
+            if (promo_victim >= 0 && a.e == promo_expert && !promoted_inline) {
+                // Zero-copy inline promotion: stream directly into d_vram_pool_[promo_victim]!
+                check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim");
+                if (slots_[promo_victim].layer >= 0) {
+                    slot_of_[key_idx(slots_[promo_victim].layer, slots_[promo_victim].expert)] = -1;
+                }
+                uint8_t* d_dst = d_vram_pool_ + (size_t)promo_victim * slot_stride_;
+                check_cuda(cudaMemcpyAsync(d_dst, h_stage_[buf], blob_bytes,
+                                           cudaMemcpyHostToDevice, copy_stream_), "promo_direct_h2d");
+                check_cuda(cudaEventRecord(copy_done_ev_[buf], copy_stream_), "rec_promo_copy");
+                stage_copy_pending_[buf] = true;
+
+                check_cuda(cudaStreamWaitEvent(stream, copy_done_ev_[buf], 0), "wait_promo_copy");
+                launch_gpu_expert_blob(
+                    layer, a.e, d_dst, d_x, d_exp_tok_idx + a.off, d_exp_gammas + a.off,
+                    a.M, d_act_f32, d_moe_out_fp32,
+                    d_w13_bf16, d_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                    cublas, stream);
+                check_cuda(cudaEventRecord(slots_[promo_victim].done_ev, stream), "rec_promo_slot_done");
+
+                slots_[promo_victim].layer = layer;
+                slots_[promo_victim].expert = a.e;
+                slots_[promo_victim].score = promo_score;
+                slots_[promo_victim].last_step = step_clock_;
+                slots_[promo_victim].promo_inflight = false;
+                slot_of_[key_idx(layer, a.e)] = promo_victim;
+                ++stats_.vram_promotions;
+                promoted_inline = true;
+            } else {
+                // GPU-side synchronization for device staging buffer reuse (ZERO CPU stall!)
+                if (stage_comp_pending_[buf]) {
+                    check_cuda(cudaStreamWaitEvent(copy_stream_, comp_done_ev_[buf], 0), "wait_stage_dcomp");
+                }
+                check_cuda(cudaMemcpyAsync(d_stage_[buf], h_stage_[buf], blob_bytes,
+                                           cudaMemcpyHostToDevice, copy_stream_), "stage_h2d");
+                check_cuda(cudaEventRecord(copy_done_ev_[buf], copy_stream_), "rec_copy");
+                stage_copy_pending_[buf] = true;
+
+                check_cuda(cudaStreamWaitEvent(stream, copy_done_ev_[buf], 0), "wait_copy");
+                launch_gpu_expert_blob(
+                    layer, a.e, d_stage_[buf], d_x, d_exp_tok_idx + a.off, d_exp_gammas + a.off,
+                    a.M, d_act_f32, d_moe_out_fp32,
+                    d_w13_bf16, d_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                    cublas, stream);
+                check_cuda(cudaEventRecord(comp_done_ev_[buf], stream), "rec_comp");
+                stage_comp_pending_[buf] = true;
+            }
+        };
+
+        // 2. TRUE 3-ENGINE CONCURRENCY: kick off ALL cpu_misses asynchronously on the P-core worker pool
+        //    at t=0 so GPU SM (VRAM hits) + PCIe DMA (ALL stream_misses) + CPU AVX2 run 100% simultaneously!
+        bool cpu_async_launched = false;
+        if (!cpu_misses.empty() && !bounded_ram_mode_ && layers_[layer].p_w13_a != nullptr && !stream_misses.empty()) {
+            std::vector<ExpertWeightView> views;
+            std::vector<const int32_t*> tptrs;
+            std::vector<const float*> gptrs;
+            std::vector<int> ms;
+            views.reserve(cpu_misses.size());
+            tptrs.reserve(cpu_misses.size());
+            gptrs.reserve(cpu_misses.size());
+            ms.reserve(cpu_misses.size());
+            std::vector<uint8_t> dummy_fb;
+            for (const auto& a : cpu_misses) {
+                views.push_back(get_cpu_expert_view(layer, a.e, dummy_fb));
+                tptrs.push_back(h_packed_tok_ + a.off);
+                gptrs.push_back(h_packed_wt_ + a.off);
+                ms.push_back(a.M);
+            }
+            cpu_exec_->start_batch_async(
+                std::move(views), std::move(tptrs), std::move(gptrs), std::move(ms),
+                h_x_bf16_, h_cpu_out_fp32_, T, D_, inter_, gate_cap_, up_cap_);
+            cpu_async_launched = true;
+        }
+
+        // 3. Stream ALL stream_misses on main thread via non-blocking 3-stage PCIe pipeline!
+        for (size_t idx = 0; idx < stream_misses.size(); ++idx) {
+            enqueue_stream_miss(idx);
+        }
+
+        // 4. Finish / collect CPU AVX2 misses and accumulate into d_moe_out_fp32
+        if (!cpu_misses.empty()) {
+            if (cpu_async_launched) {
+                cpu_exec_->wait_batch_async();
+            } else {
+                std::memset(h_cpu_out_fp32_, 0, (size_t)T * D_ * sizeof(float));
+                std::vector<uint8_t> fb;
+                for (const auto& a : cpu_misses) {
+                    ExpertWeightView vw = get_cpu_expert_view(layer, a.e, fb);
+                    cpu_exec_->run_single_expert(
+                        vw, h_x_bf16_, h_packed_tok_ + a.off, h_packed_wt_ + a.off,
+                        h_cpu_out_fp32_, a.M, D_, inter_, gate_cap_, up_cap_);
+                }
+            }
+            check_cuda(cudaMemcpyAsync(d_cpu_out_fp32_, h_cpu_out_fp32_, (size_t)T * D_ * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream), "cpu_out_h2d");
+            launch_add_fp32_inplace(d_moe_out_fp32, d_cpu_out_fp32_, T * D_, stream);
+        }
+
+        // 5. Fallback promotion if the winning candidate ran on CPU (never blocks stream compute!)
+        if (promo_victim >= 0 && promo_expert >= 0 && !promoted_inline) {
+            if (stage_copy_pending_[0]) {
+                check_cuda(cudaEventSynchronize(copy_done_ev_[0]), "wait_promo_hcopy");
+                stage_copy_pending_[0] = false;
+            }
+            check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim_cpu");
+            if (slots_[promo_victim].layer >= 0) {
+                slot_of_[key_idx(slots_[promo_victim].layer, slots_[promo_victim].expert)] = -1;
+            }
+            pack_expert_blob(layer, promo_expert, h_stage_[0]);
+            check_cuda(cudaMemcpyAsync(d_vram_pool_ + (size_t)promo_victim * slot_stride_,
+                                       h_stage_[0], blob_bytes,
+                                       cudaMemcpyHostToDevice, copy_stream_), "promote_cpu_h2d");
+            check_cuda(cudaEventRecord(copy_done_ev_[0], copy_stream_), "rec_promote_cpu");
+            stage_copy_pending_[0] = true;
+            // Make future GPU hits on this slot wait via slots_[promo_victim].done_ev (do NOT stall current layer!)
+            check_cuda(cudaEventRecord(slots_[promo_victim].done_ev, copy_stream_), "rec_victim_ready");
+            slots_[promo_victim].promo_inflight = true;
+            slots_[promo_victim].layer = layer;
+            slots_[promo_victim].expert = promo_expert;
+            slots_[promo_victim].score = promo_score;
+            slots_[promo_victim].last_step = step_clock_;
+            slot_of_[key_idx(layer, promo_expert)] = promo_victim;
+            ++stats_.vram_promotions;
+        }
+
+        launch_fp32_to_bf16(d_moe_out_fp32, d_out, T * D_, stream);
+    }
+};
+
+} // namespace ink

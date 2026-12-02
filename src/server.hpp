@@ -296,13 +296,18 @@ class OpenAIServer {
                         }
                     } else {
                         PrefixMatch match = prefix_cache.acquire_prefix(req_cview);
+                        if (match.hit_tokens == 0 && model_.ssd_cache_enabled()) {
+                            model_.import_prefix_from_ssd(req_cview, prefix_cache, match);
+                        }
                         slot_used[first_free] = true;
                         slot_blocks[first_free] = std::move(match.phys_blocks);
                         req->slot_id = first_free;
                         req->cached_tokens = match.hit_tokens;
                         req->hit_snap_id = match.snap_id;
                         req->in_place_hit = false;
-                        req->shared_checkpoint_pos = shared_lcp;
+                        if (shared_lcp > req->shared_checkpoint_pos) {
+                            req->shared_checkpoint_pos = shared_lcp;
+                        }
                     }
                     if (!slot_blocks[first_free].empty()) {
                         model_.set_slot_block_table(first_free, slot_blocks[first_free].data(),
@@ -532,6 +537,10 @@ class OpenAIServer {
                             }
                             int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
                                                                                slot_blocks[r->slot_id], sid);
+                            if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
+                                model_.export_prefix_to_ssd(r->slot_id, r->cache_keys, p / kKvBlockSize,
+                                                            slot_blocks[r->slot_id], attached_sid);
+                            }
                             if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
                                 snap_dspark_valid[sid] = false;
                                 snap_dspark_pos[sid] = 0;
@@ -631,6 +640,10 @@ class OpenAIServer {
                     }
                     int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
                                                                        slot_blocks[r->slot_id], sid);
+                    if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
+                        model_.export_prefix_to_ssd(r->slot_id, r->cache_keys, p / kKvBlockSize,
+                                                    slot_blocks[r->slot_id], attached_sid);
+                    }
                     if (sid >= 0 && attached_sid != sid && sid < (int)snap_dspark_valid.size()) {
                         snap_dspark_valid[sid] = false;
                         snap_dspark_pos[sid] = 0;
@@ -1224,6 +1237,23 @@ class OpenAIServer {
             for (int32_t t : st->prompt_ids) st->cache_keys.push_back(static_cast<int64_t>(t));
         }
         int prompt_len = (int)st->prompt_ids.size();
+        // Identify message-turn boundary (end of system/history before the final user message)
+        // so single-snapshot low-mem mode and persistent SSD prefix cache share long documents across queries!
+        if (st->shared_checkpoint_pos == 0 && prompt_len > 4 * kKvBlockSize) {
+            int seen_end = 0;
+            for (int idx = prompt_len - 1; idx >= 0; --idx) {
+                if (st->prompt_ids[idx] == tok_.end_message_id) {
+                    ++seen_end;
+                    if (seen_end == 2) {
+                        int aligned = ((idx + 1) / kKvBlockSize) * kKvBlockSize;
+                        if (aligned >= 4 * kKvBlockSize && aligned < prompt_len) {
+                            st->shared_checkpoint_pos = aligned;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
 
         int clamped_max_tokens = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
         if (clamped_max_tokens <= 0) {

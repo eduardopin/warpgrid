@@ -100,15 +100,62 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     has_fp8_tc = (gpu_cc_major > 8) || (gpu_cc_major == 8 && gpu_cc_minor >= 9);
     {
         size_t init_free = 0, init_total = 0;
-        if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0 && init_total <= (16ULL << 30)) {
-            if (!low_mem) {
+        if (cudaMemGetInfo(&init_free, &init_total) == cudaSuccess && init_total > 0) {
+            if (init_total <= (16ULL << 30) && !low_mem) {
                 fprintf(stderr, "[warpgrid] GPU VRAM %.2f GiB <= 16 GiB; auto-enabling --low-mem mode\n",
                         (double)init_total / (1024.0 * 1024.0 * 1024.0));
                 low_mem = true;
             }
+            if (!hybrid_moe && !no_hybrid_moe && tp_size == 1) {
+                size_t est_moe_bytes = 0;
+                for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+                    std::string ep = "model.llm.layers." + std::to_string(i) + ".mlp.experts.";
+                    if (st.has(ep + "w13_q3_lo")) {
+                        est_moe_bytes += st.info(ep + "w13_q3_lo").nbytes + st.info(ep + "w13_q3_hi").nbytes
+                                       + st.info(ep + "w13_q3_scale").nbytes + st.info(ep + "w13_q3_min").nbytes
+                                       + st.info(ep + "w2_q3_lo").nbytes + st.info(ep + "w2_q3_hi").nbytes
+                                       + st.info(ep + "w2_q3_scale").nbytes + st.info(ep + "w2_q3_min").nbytes;
+                    } else if (st.has(ep + "w13_q2_weight")) {
+                        est_moe_bytes += st.info(ep + "w13_q2_weight").nbytes
+                                       + st.info(ep + "w13_q2_scale").nbytes + st.info(ep + "w13_q2_min").nbytes
+                                       + st.info(ep + "w2_q2_weight").nbytes
+                                       + st.info(ep + "w2_q2_scale").nbytes + st.info(ep + "w2_q2_min").nbytes;
+                    } else if (st.has(ep + "w13_weight")) {
+                        est_moe_bytes += st.info(ep + "w13_weight").nbytes + st.info(ep + "w13_weight_scale").nbytes
+                                       + st.info(ep + "w2_weight").nbytes + st.info(ep + "w2_weight_scale").nbytes;
+                    }
+                }
+                if (est_moe_bytes > static_cast<size_t>((double)init_free * 0.72)) {
+                    fprintf(stderr, "[warpgrid] Model MoE weights (%.2f GiB) exceed 72%% of free VRAM (%.2f GiB); auto-enabling --hybrid 3-tier mode\n",
+                            (double)est_moe_bytes / (1024.0 * 1024.0 * 1024.0),
+                            (double)init_free / (1024.0 * 1024.0 * 1024.0));
+                    hybrid_moe = true;
+                }
+            }
         }
     }
-    active_moe_streams = low_mem ? 2 : kMoeStreams;
+    if (hybrid_moe) {
+        if (tp_size > 1) {
+            throw std::runtime_error("--hybrid 3-tier MoE currently requires --tp-size 1");
+        }
+        low_mem = true;
+        use_cuda_graph = false;
+        size_t f_now = 0, t_now = 0;
+        if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess && t_now <= (12ULL << 30)) {
+            int safe_slots = (t_now <= (8ULL << 30)) ? 1 : 2;
+            if (!max_slots_explicit && max_slots > safe_slots) {
+                fprintf(stderr, "[warpgrid-tier] Small GPU (%.1f GiB VRAM): clamping default --max-slots %d -> %d (pass --max-slots to override)\n",
+                        (double)t_now / (1024.0 * 1024.0 * 1024.0), max_slots, safe_slots);
+                max_slots = safe_slots;
+            }
+            if (!max_chunk_explicit && t_now <= (8ULL << 30) && max_batch_tokens > 256) {
+                fprintf(stderr, "[warpgrid-tier] Small GPU (%.1f GiB VRAM): clamping default --max-chunk %d -> 256 (pass --max-chunk to override)\n",
+                        (double)t_now / (1024.0 * 1024.0 * 1024.0), max_batch_tokens);
+                max_batch_tokens = 256;
+            }
+        }
+    }
+    active_moe_streams = hybrid_moe ? 1 : (low_mem ? 2 : kMoeStreams);
     if (!has_blackwell_tc) {
         if (head_nvfp4 || draft_nvfp4 || dense_nvfp4 || moe_nvfp4) {
             fprintf(stderr, "[warpgrid] GPU sm_%d%d lacks Blackwell FP4/MXFP8 Tensor Cores; disabling NVFP4 fast paths\n",
@@ -546,6 +593,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         lw.is_q3 = st.has(p + "mlp.experts.w13_q3_lo");
         lw.is_q2 = !lw.is_q3 && st.has(p + "mlp.experts.w13_q2_weight");
+        if (hybrid_moe) {
+            if (!lw.is_q3 && !lw.is_q2) {
+                lw.is_mxfp8 = (st.info(p + "mlp.experts.w13_weight").dtype == "F8_E4M3");
+            }
+            continue;
+        }
         if (lw.is_q3 || lw.is_q2) {
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
@@ -886,9 +939,20 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
     size_t free_mem = 0, total_mem = 0;
     cudaMemGetInfo(&free_mem, &total_mem);
+    double eff_kv_budget_gb = kv_budget_gb;
+    if (hybrid_moe && eff_kv_budget_gb <= 0.0) {
+        size_t bytes_per_block = (size_t)num_global_visits * 64ULL *
+            (2ULL * cfg.num_key_value_heads * cfg.head_dim + 2ULL * cfg.num_key_value_heads * sizeof(float));
+        size_t exact_global_bytes = (size_t)max_slots * (size_t)max_blocks_per_seq * bytes_per_block;
+        size_t cap_global_bytes = std::max(
+            (size_t)max_blocks_per_seq * bytes_per_block,
+            static_cast<size_t>((double)free_mem * 0.35));
+        size_t target_global = std::min(exact_global_bytes, cap_global_bytes);
+        eff_kv_budget_gb = (double)(fixed_kv_bytes + target_global) / (1024.0 * 1024.0 * 1024.0);
+    }
     num_kv_blocks = compute_paged_kv_blocks(
         max_slots, max_seq_len, num_global_visits, cfg.num_key_value_heads, cfg.head_dim,
-        kv_budget_gb, fixed_kv_bytes, free_mem + fixed_kv_bytes);
+        eff_kv_budget_gb, fixed_kv_bytes, free_mem + fixed_kv_bytes);
     for (size_t v = 0; v < visits.size(); ++v) {
         auto& vc = caches[v];
         if (vc.is_local) continue;
@@ -1117,6 +1181,353 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                         max_seq_len, max_batch_tokens, draft_vocab_file, n_ds_slots);
         }
     }
+
+    if (hybrid_moe) {
+        tier_mgr.register_layers(
+            &st, cfg.num_hidden_layers, cfg.n_routed_experts, cfg.hidden_size, cfg.intermediate_size,
+            cfg.num_experts_per_tok, max_batch_tokens, cfg.mlp_gate_softcap, cfg.mlp_up_softcap,
+            cfg.loop_core_start, cfg.loop_core_end, cfg.loop_num_passes);
+        tier_mgr.set_act_f32_cap_rows(moe_act_t_alloc * cfg.num_experts_per_tok);
+        tier_mgr.finalize_allocations(vram_budget_gb, ram_budget_gb, cpu_threads, cpu_moe_max_m, stream);
+    }
+
+    if (!ssd_cache_dir.empty()) {
+        if (tp_size > 1) {
+            throw std::runtime_error("--ssd-cache is currently only supported with --tp-size 1");
+        }
+        ssd_cache.init(ssd_cache_dir, compute_model_fingerprint(model_dir), ssd_cache_gb);
+        if (ssd_cache.enabled()) {
+            fprintf(stderr, "[warpgrid-ssd] Persistent RadixPrefixCache enabled at %s (cap=%.1f GiB, fp=%016llx)\n",
+                    ssd_cache_dir.c_str(), ssd_cache_gb,
+                    static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
+        }
+    }
+}
+
+uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {
+    Sha256Hasher sha;
+    auto mix = [&](uint64_t v) { sha.update(&v, sizeof(v)); };
+    auto mix_f = [&](float v) { sha.update(&v, sizeof(v)); };
+    auto mix_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            mix(0u);
+            return;
+        }
+        mix(1u);
+        char buf[65536];
+        while (f.read(buf, sizeof(buf)) || f.gcount() > 0) {
+            sha.update(buf, static_cast<size_t>(f.gcount()));
+        }
+    };
+
+    // 1. Full config.json, safetensors index, and tokenizer.json bytes (covers all model & KV-affecting hyperparameters).
+    mix_file(model_dir + "/config.json");
+    mix_file(model_dir + "/model.safetensors.index.json");
+    mix_file(model_dir + "/tokenizer.json");
+
+    // 2. Runtime KV/layout settings that affect serialized cache compatibility.
+    mix((uint64_t)(local_kv_fp8 ? 1 : 0));
+    mix((uint64_t)tp_size);
+    mix((uint64_t)cfg.num_key_value_heads);
+    mix((uint64_t)cfg.head_dim);
+    mix((uint64_t)cfg.hidden_size);
+    mix((uint64_t)cfg.num_experts_per_tok);
+    mix((uint64_t)cfg.loop_gate_rank);
+    mix_f(cfg.qk_l2_clip_threshold);
+    mix_f(cfg.rel_l2_clip_threshold);
+    mix_f(cfg.route_scale);
+    mix_f(cfg.mlp_gate_softcap);
+    mix_f(cfg.mlp_up_softcap);
+    mix_f(cfg.final_logit_softcapping);
+    mix((uint64_t)st.total_file_bytes());
+    for (const auto& lw : layers) {
+        uint64_t qk = lw.is_q3 ? 3 : (lw.is_q2 ? 2 : (lw.is_mxfp8 ? 8 : 4));
+        mix(qk);
+    }
+
+    // 3. Deterministic SHA-256 across every tensor's metadata + full content for all small tensors (<= 64 KiB,
+    //    covering all norms, routers, gates, biases, sconv weights, and small scales) and 16 evenly spaced 4 KiB
+    //    windows across every large tensor (> 64 KiB) in every layer.
+    const auto& all_tensors = st.tensors();
+    std::vector<std::string> sorted_names;
+    sorted_names.reserve(all_tensors.size());
+    for (const auto& kv : all_tensors) sorted_names.push_back(kv.first);
+    std::sort(sorted_names.begin(), sorted_names.end());
+    mix((uint64_t)sorted_names.size());
+
+    std::vector<uint8_t> sample_buf;
+    constexpr size_t kFullTensorThresh = 65536u;
+    constexpr size_t kWindowBytes = 4096u;
+    constexpr int kNumWindows = 16;
+    for (const std::string& tname : sorted_names) {
+        const auto& ti = all_tensors.at(tname);
+        sha.update(tname.data(), tname.size());
+        mix(0xFFu);
+        sha.update(ti.dtype.data(), ti.dtype.size());
+        mix((uint64_t)ti.shape.size());
+        for (int64_t dim : ti.shape) mix((uint64_t)dim);
+        mix((uint64_t)ti.nbytes);
+        if (ti.nbytes == 0) continue;
+
+        const uint8_t* ptr = st.tensor_ptr(tname);
+        if (ti.nbytes <= kFullTensorThresh) {
+            if (ptr != nullptr) {
+                sha.update(ptr, ti.nbytes);
+            } else {
+                sample_buf.resize(ti.nbytes);
+                st.read_slice(tname, 0, sample_buf.data(), ti.nbytes);
+                sha.update(sample_buf.data(), ti.nbytes);
+            }
+        } else {
+            const size_t max_off = ti.nbytes - kWindowBytes;
+            for (int w = 0; w < kNumWindows; ++w) {
+                const size_t off = (max_off * static_cast<size_t>(w)) / static_cast<size_t>(kNumWindows - 1);
+                if (ptr != nullptr) {
+                    sha.update(ptr + off, kWindowBytes);
+                } else {
+                    sample_buf.resize(kWindowBytes);
+                    st.read_slice(tname, off, sample_buf.data(), kWindowBytes);
+                    sha.update(sample_buf.data(), kWindowBytes);
+                }
+            }
+        }
+    }
+    return sha.finalize_u64();
+}
+
+bool Inkling2Model::export_prefix_to_ssd(
+    int slot_id, const std::vector<int64_t>& tokens,
+    int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id)
+{
+    if (!ssd_cache.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
+    (void)slot_id;
+
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    int D = cfg.hidden_size;
+    uint32_t n_global = 0, n_local = 0, local_cap = 0;
+    for (const auto& vc : caches) {
+        if (vc.is_local) { ++n_local; local_cap = (uint32_t)vc.cap; }
+        else ++n_global;
+    }
+
+    SsdKvPayload payload;
+    payload.hdr.num_blocks = (uint32_t)num_blocks;
+    payload.hdr.num_global_visits = n_global;
+    payload.hdr.num_local_visits = n_local;
+    payload.hdr.kv_dim = (uint32_t)kv_dim;
+    payload.hdr.num_kv_heads = (uint32_t)cfg.num_key_value_heads;
+    payload.hdr.hidden_size = (uint32_t)D;
+    payload.hdr.local_cap = local_cap;
+    const bool use_local_fp8 = local_kv_fp8;
+    payload.hdr.flags = use_local_fp8 ? kSsdKvFlagLocalFp8 : 0u;
+    payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)num_blocks * kKvBlockSize);
+
+    const size_t blk_kv_bytes = (size_t)kKvBlockSize * kv_dim * sizeof(uint8_t);
+    const size_t blk_sc_bytes = (size_t)kKvBlockSize * cfg.num_key_value_heads * sizeof(float);
+    const size_t per_blk_total = 2 * blk_kv_bytes + 2 * blk_sc_bytes;
+    payload.global_kv_raw.resize((size_t)n_global * num_blocks * per_blk_total);
+
+    size_t g_off = 0;
+    for (const auto& vc : caches) {
+        if (vc.is_local) continue;
+        for (int b = 0; b < num_blocks; ++b) {
+            int32_t pb = phys_blocks[b];
+            size_t pos_off = (size_t)pb * kKvBlockSize;
+            CHECK_CUDA(cudaMemcpy(payload.global_kv_raw.data() + g_off, vc.k_cache_fp8 + pos_off * kv_dim, blk_kv_bytes, cudaMemcpyDeviceToHost));
+            g_off += blk_kv_bytes;
+            CHECK_CUDA(cudaMemcpy(payload.global_kv_raw.data() + g_off, vc.v_cache_fp8 + pos_off * kv_dim, blk_kv_bytes, cudaMemcpyDeviceToHost));
+            g_off += blk_kv_bytes;
+            CHECK_CUDA(cudaMemcpy(payload.global_kv_raw.data() + g_off, vc.k_scale_fp8 + pos_off * cfg.num_key_value_heads, blk_sc_bytes, cudaMemcpyDeviceToHost));
+            g_off += blk_sc_bytes;
+            CHECK_CUDA(cudaMemcpy(payload.global_kv_raw.data() + g_off, vc.v_scale_fp8 + pos_off * cfg.num_key_value_heads, blk_sc_bytes, cudaMemcpyDeviceToHost));
+            g_off += blk_sc_bytes;
+        }
+    }
+
+    const size_t conv_kv_bytes = (size_t)3 * kv_dim * sizeof(__nv_bfloat16);
+    const size_t conv_d_bytes = (size_t)3 * D * sizeof(__nv_bfloat16);
+    size_t snap_bytes = 0;
+    for (const auto& vc : caches) {
+        if (vc.is_local) {
+            if (vc.local_k_prefill_snap_fp8 != nullptr) {
+                snap_bytes += 2 * (size_t)vc.cap * kv_dim * sizeof(uint8_t)
+                            + 2 * (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+            } else {
+                snap_bytes += 2 * (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+            }
+        }
+        snap_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
+    }
+    payload.local_snap_raw.resize(snap_bytes);
+    size_t l_off = 0;
+    for (const auto& vc : caches) {
+        if (vc.is_local) {
+            if (vc.local_k_prefill_snap_fp8 != nullptr) {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
+                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+                int64_t so = (int64_t)snap_id * vc.cap * kv_dim;
+                int64_t sco = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_prefill_snap_fp8 + so, one_kv, cudaMemcpyDeviceToHost));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_prefill_snap_fp8 + so, one_kv, cudaMemcpyDeviceToHost));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_sc_prefill_snap + sco, one_sc, cudaMemcpyDeviceToHost));
+                l_off += one_sc;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_sc_prefill_snap + sco, one_sc, cudaMemcpyDeviceToHost));
+                l_off += one_sc;
+            } else {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+                int64_t so = (int64_t)snap_id * vc.cap * kv_dim;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_prefill_snap + so, one_kv, cudaMemcpyDeviceToHost));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_prefill_snap + so, one_kv, cudaMemcpyDeviceToHost));
+                l_off += one_kv;
+            }
+        }
+        int64_t ko = (int64_t)snap_id * 3 * kv_dim;
+        int64_t doff = (int64_t)snap_id * 3 * D;
+        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.k_conv_prefill_snap + ko, conv_kv_bytes, cudaMemcpyDeviceToHost));
+        l_off += conv_kv_bytes;
+        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.v_conv_prefill_snap + ko, conv_kv_bytes, cudaMemcpyDeviceToHost));
+        l_off += conv_kv_bytes;
+        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.attn_conv_prefill_snap + doff, conv_d_bytes, cudaMemcpyDeviceToHost));
+        l_off += conv_d_bytes;
+        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.mlp_conv_prefill_snap + doff, conv_d_bytes, cudaMemcpyDeviceToHost));
+        l_off += conv_d_bytes;
+    }
+
+    return ssd_cache.save(std::move(payload));
+}
+
+bool Inkling2Model::import_prefix_from_ssd(
+    const std::vector<int64_t>& prompt_tokens,
+    RadixPrefixCache& pcache, PrefixMatch& out_match)
+{
+    if (!ssd_cache.enabled() || num_snapshots <= 0) return false;
+    SsdKvPayload payload;
+    if (!ssd_cache.load_longest_match(prompt_tokens, payload)) return false;
+
+    const bool want_local_fp8 = local_kv_fp8;
+    const bool got_local_fp8 = (payload.hdr.flags & kSsdKvFlagLocalFp8) != 0;
+    if (want_local_fp8 != got_local_fp8) return false;
+
+    int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    int D = cfg.hidden_size;
+    int num_blocks = (int)payload.hdr.num_blocks;
+    if (num_blocks <= 0 || (int)payload.hdr.kv_dim != kv_dim ||
+        (int)payload.hdr.num_kv_heads != cfg.num_key_value_heads ||
+        (int)payload.hdr.hidden_size != D) return false;
+    uint32_t expected_global = 0, expected_local = 0, local_cap = 0;
+    const size_t blk_kv_bytes = (size_t)kKvBlockSize * kv_dim * sizeof(uint8_t);
+    const size_t blk_sc_bytes = (size_t)kKvBlockSize * cfg.num_key_value_heads * sizeof(float);
+    const size_t conv_kv_bytes = (size_t)3 * kv_dim * sizeof(__nv_bfloat16);
+    const size_t conv_d_bytes = (size_t)3 * D * sizeof(__nv_bfloat16);
+    size_t expected_local_bytes = 0;
+    for (const auto& vc : caches) {
+        if (vc.is_local) {
+            ++expected_local;
+            local_cap = (uint32_t)vc.cap;
+            if (vc.local_k_prefill_snap_fp8 != nullptr) {
+                expected_local_bytes += 2 * (size_t)vc.cap * kv_dim * sizeof(uint8_t)
+                                      + 2 * (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+            } else {
+                expected_local_bytes += 2 * (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+            }
+        } else {
+            ++expected_global;
+        }
+        expected_local_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
+    }
+    const size_t expected_global_bytes =
+        (size_t)expected_global * (size_t)num_blocks * (2 * blk_kv_bytes + 2 * blk_sc_bytes);
+    if (payload.hdr.local_cap != local_cap ||
+        payload.hdr.num_global_visits != expected_global ||
+        payload.hdr.num_local_visits != expected_local ||
+        payload.global_kv_raw.size() != expected_global_bytes ||
+        payload.local_snap_raw.size() != expected_local_bytes) {
+        return false;
+    }
+
+    std::vector<int32_t> blocks;
+    blocks.reserve((size_t)num_blocks);
+    for (int b = 0; b < num_blocks; ++b) {
+        int32_t blk = pcache.alloc_block();
+        if (blk < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        blocks.push_back(blk);
+    }
+    int32_t sid = pcache.alloc_snapshot();
+    if (sid < 0) {
+        pcache.release_slot_blocks(blocks);
+        return false;
+    }
+
+    size_t g_off = 0;
+    for (auto& vc : caches) {
+        if (vc.is_local) continue;
+        for (int b = 0; b < num_blocks; ++b) {
+            int32_t pb = blocks[b];
+            size_t pos_off = (size_t)pb * kKvBlockSize;
+            CHECK_CUDA(cudaMemcpyAsync(vc.k_cache_fp8 + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes, cudaMemcpyHostToDevice, stream));
+            g_off += blk_kv_bytes;
+            CHECK_CUDA(cudaMemcpyAsync(vc.v_cache_fp8 + pos_off * kv_dim, payload.global_kv_raw.data() + g_off, blk_kv_bytes, cudaMemcpyHostToDevice, stream));
+            g_off += blk_kv_bytes;
+            CHECK_CUDA(cudaMemcpyAsync(vc.k_scale_fp8 + pos_off * cfg.num_key_value_heads, payload.global_kv_raw.data() + g_off, blk_sc_bytes, cudaMemcpyHostToDevice, stream));
+            g_off += blk_sc_bytes;
+            CHECK_CUDA(cudaMemcpyAsync(vc.v_scale_fp8 + pos_off * cfg.num_key_value_heads, payload.global_kv_raw.data() + g_off, blk_sc_bytes, cudaMemcpyHostToDevice, stream));
+            g_off += blk_sc_bytes;
+        }
+    }
+
+    size_t l_off = 0;
+    for (auto& vc : caches) {
+        if (vc.is_local) {
+            if (vc.local_k_prefill_snap_fp8 != nullptr) {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
+                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
+                int64_t so = (int64_t)sid * vc.cap * kv_dim;
+                int64_t sco = (int64_t)sid * vc.cap * cfg.num_key_value_heads;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap_fp8 + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap_fp8 + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_sc_prefill_snap + sco, payload.local_snap_raw.data() + l_off, one_sc, cudaMemcpyHostToDevice, stream));
+                l_off += one_sc;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_sc_prefill_snap + sco, payload.local_snap_raw.data() + l_off, one_sc, cudaMemcpyHostToDevice, stream));
+                l_off += one_sc;
+            } else {
+                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
+                int64_t so = (int64_t)sid * vc.cap * kv_dim;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
+                l_off += one_kv;
+                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
+                l_off += one_kv;
+            }
+        }
+        int64_t ko = (int64_t)sid * 3 * kv_dim;
+        int64_t doff = (int64_t)sid * 3 * D;
+        CHECK_CUDA(cudaMemcpyAsync(vc.k_conv_prefill_snap + ko, payload.local_snap_raw.data() + l_off, conv_kv_bytes, cudaMemcpyHostToDevice, stream));
+        l_off += conv_kv_bytes;
+        CHECK_CUDA(cudaMemcpyAsync(vc.v_conv_prefill_snap + ko, payload.local_snap_raw.data() + l_off, conv_kv_bytes, cudaMemcpyHostToDevice, stream));
+        l_off += conv_kv_bytes;
+        CHECK_CUDA(cudaMemcpyAsync(vc.attn_conv_prefill_snap + doff, payload.local_snap_raw.data() + l_off, conv_d_bytes, cudaMemcpyHostToDevice, stream));
+        l_off += conv_d_bytes;
+        CHECK_CUDA(cudaMemcpyAsync(vc.mlp_conv_prefill_snap + doff, payload.local_snap_raw.data() + l_off, conv_d_bytes, cudaMemcpyHostToDevice, stream));
+        l_off += conv_d_bytes;
+    }
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+
+    pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+    pcache.release_slot_blocks(blocks);
+    out_match = pcache.acquire_prefix(prompt_tokens);
+    fprintf(stderr, "[warpgrid-ssd] Rehydrated %d cached prefix tokens (%d blocks) from NVMe SSD!\n",
+            out_match.hit_tokens, num_blocks);
+    return out_match.hit_tokens > 0;
 }
 
 void Inkling2Model::reset_cache(int slot_id) {
@@ -1691,6 +2102,15 @@ void Inkling2Model::print_profile() const {
     row("MoE NVFP4 (44x)",    prof_moe_nvfp4_ms);
     row("MoE MXFP8 (4x)",     prof_moe_mxfp8_ms);
     row("LM Head + Sample",   prof_lm_head_ms);
+    if (tier_mgr.active()) {
+        const auto& s = tier_mgr.stats();
+        double hit_pct = s.total_expert_calls ? (100.0 * (double)s.vram_hits / (double)s.total_expert_calls) : 0.0;
+        fprintf(stderr, "  Hybrid MoE TierMgr    : calls=%llu vram_hits=%llu (%.1f%%) cpu=%llu pcie=%llu promo=%llu ram_miss=%llu (slots=%d, cpu_max_m=%d)\n",
+                (unsigned long long)s.total_expert_calls, (unsigned long long)s.vram_hits, hit_pct,
+                (unsigned long long)s.cpu_executions, (unsigned long long)s.pcie_streams,
+                (unsigned long long)s.vram_promotions, (unsigned long long)s.ram_lru_misses,
+                tier_mgr.num_vram_slots(), tier_mgr.cpu_pcie_threshold());
+    }
 }
 
 void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
@@ -2165,7 +2585,14 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         mark_start();
         bool fused_mlp_sconv = false;
         static const bool use_tc_t8 = (getenv("WARPGRID_MOE_TC_T8") != nullptr && atoi(getenv("WARPGRID_MOE_TC_T8")) != 0);
-        if (T >= moe_group_thresh || (use_tc_t8 && T >= 8 && !lw.is_mxfp8 && !lw.is_q3 && !lw.is_q2)) {
+        if (tier_mgr.active()) {
+            tier_mgr.execute_layer_moe(
+                i, d_mlp_in, d_topk_ids, d_topk_weights,
+                d_exp_tok_idx, d_exp_gammas, d_moe_act, d_moe_out_fp32, d_mlp_raw,
+                d_exp_w13_bf16, d_exp_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                T, cublas, stream);
+            mark_end(prof_moe_nvfp4_ms);
+        } else if (T >= moe_group_thresh || (use_tc_t8 && T >= 8 && !lw.is_mxfp8 && !lw.is_q3 && !lw.is_q2)) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
             mark_end(lw.is_mxfp8 ? prof_moe_mxfp8_ms : prof_moe_nvfp4_ms);
         } else if (lw.is_q3) {
@@ -2660,7 +3087,13 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
 
         launch_moe_router(d_mlp_in, lw.gate_weight, lw.gate_bias, d_router_logits, d_topk_ids, d_topk_weights,
                           B, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
-        if (lw.is_q3) {
+        if (tier_mgr.active()) {
+            tier_mgr.execute_layer_moe(
+                i, d_mlp_in, d_topk_ids, d_topk_weights,
+                d_exp_tok_idx, d_exp_gammas, d_moe_act, d_moe_out_fp32, d_mlp_raw,
+                d_exp_w13_bf16, d_exp_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                B, cublas, stream);
+        } else if (lw.is_q3) {
             if (use_tc) run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, B);
             else launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,
                                lw.w13_weight, lw.w13_hi, lw.w13_q_scale, lw.w13_q_min,
@@ -2756,6 +3189,10 @@ void Inkling2Model::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens)
 {
+    if (B == 1 && tp_size == 1 && !use_cuda_graph) {
+        h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
+        return;
+    }
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ForwardBatchDecode;
@@ -2795,6 +3232,13 @@ void Inkling2Model::forward_batch_decode_logits(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, std::vector<float>& h_logits)
 {
+    if (B == 1 && tp_size == 1 && !use_cuda_graph) {
+        forward_internal(h_tokens, 1, h_positions[0], h_slots[0]);
+        const size_t V = (size_t)cfg.unpadded_vocab_size;
+        h_logits.resize(V);
+        tp_gather_logits(1, d_logits, 0, h_logits);
+        return;
+    }
     if (tp_size > 1 && tp_rank == 0 && !tp_broadcast_guard) {
         TpStepCmd c{};
         c.op = TpOp::ForwardBatchDecode;
@@ -3062,7 +3506,13 @@ void Inkling2Model::forward_ragged_prefill_greedy(
                 total_T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
         }
 
-        if (total_T >= moe_group_thresh) {
+        if (tier_mgr.active()) {
+            tier_mgr.execute_layer_moe(
+                i, d_mlp_in, d_topk_ids, d_topk_weights,
+                d_exp_tok_idx, d_exp_gammas, d_moe_act, d_moe_out_fp32, d_mlp_raw,
+                d_exp_w13_bf16, d_exp_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                total_T, cublas, stream);
+        } else if (total_T >= moe_group_thresh) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, total_T);
         } else if (lw.is_q3) {
             launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,
@@ -3738,7 +4188,13 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L) {
             launch_moe_router(d_mlp_in, lw.gate_weight, lw.gate_bias, d_router_logits, d_topk_ids, d_topk_weights,
                               T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
         }
-        if (T > 16) {
+        if (tier_mgr.active()) {
+            tier_mgr.execute_layer_moe(
+                i, d_mlp_in, d_topk_ids, d_topk_weights,
+                d_exp_tok_idx, d_exp_gammas, d_moe_act, d_moe_out_fp32, d_mlp_raw,
+                d_exp_w13_bf16, d_exp_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                T, cublas, stream);
+        } else if (T > 16) {
             run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T);
         } else if (lw.is_q3) {
             launch_moe_q3(d_mlp_in, d_topk_ids, d_topk_weights,

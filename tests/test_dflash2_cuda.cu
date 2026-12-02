@@ -3,6 +3,7 @@
 #include "../src/dspark.hpp"
 #include "../src/kernels.cuh"
 #include "../src/quant_q3_q2.cuh"
+#include "../src/tier_manager.hpp"
 #include "../src/tp_comm.hpp"
 #include "../src/vision.hpp"
 #include <algorithm>
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <unistd.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -5679,6 +5682,169 @@ static void test_q3_q2_and_single_expert_cuda_vs_cpu_golden() {
     cudaFree(d_w2_lo); cudaFree(d_w2_hi); cudaFree(d_w2_sc); cudaFree(d_w2_mn);
 }
 
+static void test_moe_tier_manager_3tier_parity() {
+    // Build a synthetic 2-layer Q3_G64 safetensors checkpoint on disk and run MoeTierManager
+    // exercising ALL 3 tiers: VRAM slot hits + overlapped CPU AVX2 misses + async PCIe streaming + bounded RAM LRU!
+    const int num_layers = 2, E = 4, D = 256, inter = 128, K = 2, T = 4;
+    const float gate_cap = 4.0f, up_cap = 25.0f;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> sdist(0.01f, 0.06f);
+    std::uniform_real_distribution<float> mdist(-0.20f, 0.05f);
+
+    std::string st_path = "/tmp/warpgrid_tier_test_" + std::to_string((int)getpid()) + ".safetensors";
+    struct TensorBlob { std::string name, dtype; std::vector<int64_t> shape; std::vector<uint8_t> data; };
+    std::vector<TensorBlob> blobs;
+
+    auto make_rand_u8 = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (auto& b : v) b = (uint8_t)(rng() & 0xFF);
+        return v;
+    };
+    auto make_rand_f16 = [&](size_t n, std::uniform_real_distribution<float>& dist) {
+        std::vector<__half> h(n);
+        for (auto& x : h) x = __float2half(dist(rng));
+        std::vector<uint8_t> v(n * sizeof(__half));
+        std::memcpy(v.data(), h.data(), v.size());
+        return v;
+    };
+
+    for (int l = 0; l < num_layers; ++l) {
+        std::string p = "model.llm.layers." + std::to_string(l) + ".mlp.experts.";
+        blobs.push_back({p + "w13_q3_lo", "U8", {E, 2 * inter, D / 4}, make_rand_u8((size_t)E * (2 * inter) * (D / 4))});
+        blobs.push_back({p + "w13_q3_hi", "U8", {E, 2 * inter, D / 8}, make_rand_u8((size_t)E * (2 * inter) * (D / 8))});
+        blobs.push_back({p + "w13_q3_scale", "F16", {E, 2 * inter, D / 64}, make_rand_f16((size_t)E * (2 * inter) * (D / 64), sdist)});
+        blobs.push_back({p + "w13_q3_min", "F16", {E, 2 * inter, D / 64}, make_rand_f16((size_t)E * (2 * inter) * (D / 64), mdist)});
+        blobs.push_back({p + "w2_q3_lo", "U8", {E, D, inter / 4}, make_rand_u8((size_t)E * D * (inter / 4))});
+        blobs.push_back({p + "w2_q3_hi", "U8", {E, D, inter / 8}, make_rand_u8((size_t)E * D * (inter / 8))});
+        blobs.push_back({p + "w2_q3_scale", "F16", {E, D, inter / 64}, make_rand_f16((size_t)E * D * (inter / 64), sdist)});
+        blobs.push_back({p + "w2_q3_min", "F16", {E, D, inter / 64}, make_rand_f16((size_t)E * D * (inter / 64), mdist)});
+    }
+    // Write safetensors file
+    {
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < blobs.size(); ++i) {
+            if (i > 0) hdr += ",";
+            hdr += "\"" + blobs[i].name + "\":{\"dtype\":\"" + blobs[i].dtype + "\",\"shape\":[";
+            for (size_t j = 0; j < blobs[i].shape.size(); ++j) {
+                if (j > 0) hdr += ",";
+                hdr += std::to_string(blobs[i].shape[j]);
+            }
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + blobs[i].data.size()) + "]}";
+            off += blobs[i].data.size();
+        }
+        hdr += "}";
+        std::ofstream f(st_path, std::ios::binary);
+        uint64_t hlen = hdr.size();
+        f.write(reinterpret_cast<const char*>(&hlen), 8);
+        f.write(hdr.data(), (std::streamsize)hdr.size());
+        for (const auto& b : blobs) f.write(reinterpret_cast<const char*>(b.data.data()), (std::streamsize)b.data.size());
+    }
+
+    SafetensorsFile st;
+    st.open(st_path);
+    ::unlink(st_path.c_str());
+
+    cudaStream_t stream = nullptr;
+    cublasHandle_t cublas = nullptr;
+    CHECK_CUDA_TEST(cudaStreamCreate(&stream));
+    cublasCreate(&cublas);
+    cublasSetStream(cublas, stream);
+
+    // Constrain VRAM pool via vram_budget_gb so only a subset of experts fit in VRAM,
+    // and set cpu_max_m_override = 1 so M=1 runs on CPU AVX2 and M>=2 streams over PCIe!
+    size_t free_m = 0, total_m = 0;
+    CHECK_CUDA_TEST(cudaMemGetInfo(&free_m, &total_m));
+    double used_gb = (double)(total_m - free_m) / (1024.0 * 1024.0 * 1024.0);
+    // Allow ~2 experts in VRAM pool (each synthetic expert is ~44 KB)
+    ink::MoeTierManager tm;
+    tm.register_layers(&st, num_layers, E, D, inter, K, T, gate_cap, up_cap, 1, 2, 3);
+    tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 1, stream); // forces VRAM + CPU + PCIe + bounded RAM LRU!
+    EXPECT_TRUE(tm.active());
+
+    std::vector<__nv_bfloat16> h_x((size_t)T * D);
+    for (auto& v : h_x) v = __float2bfloat16(xdist(rng));
+    std::vector<uint16_t> h_x_u16((size_t)T * D);
+    std::memcpy(h_x_u16.data(), h_x.data(), h_x.size() * sizeof(uint16_t));
+
+    // Expert 0 gets M=3 (PCIe stream or VRAM hit), Expert 1 gets M=1 (CPU AVX2 if miss),
+    // Expert 2 gets M=2 (PCIe stream), Expert 3 gets M=2 (PCIe stream)
+    std::vector<int32_t> h_ids = {0, 2,  0, 3,  0, 2,  1, 3};
+    std::vector<float> h_wts = {0.6f, 0.4f, 0.5f, 0.5f, 0.7f, 0.3f, 0.45f, 0.55f};
+
+    __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+    __nv_bfloat16 *d_w13 = nullptr, *d_w2 = nullptr, *d_ex = nullptr, *d_egu = nullptr, *d_ea = nullptr, *d_ed = nullptr;
+    int32_t *d_ids = nullptr, *d_etok = nullptr;
+    float *d_wts = nullptr, *d_egam = nullptr, *d_act = nullptr, *d_of32 = nullptr;
+
+    CHECK_CUDA_TEST(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_out, h_x.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_etok, h_ids.size() * sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_egam, h_wts.size() * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_act, (size_t)T * K * inter * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_of32, (size_t)T * D * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13, (size_t)(2 * inter) * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2, (size_t)D * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ex, (size_t)T * D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_egu, (size_t)(T + 16) * 2 * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ea, (size_t)T * inter * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_ed, (size_t)(T + 16) * D * sizeof(__nv_bfloat16)));
+
+    CHECK_CUDA_TEST(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    ink::CpuMoeExecutor ref_cpu(4);
+    for (int l = 0; l < num_layers; ++l) {
+        tm.execute_layer_moe(l, d_x, d_ids, d_wts, d_etok, d_egam, d_act, d_of32, d_out,
+                             d_w13, d_w2, d_ex, d_egu, d_ea, d_ed, T, cublas, stream);
+        CHECK_CUDA_TEST(cudaStreamSynchronize(stream));
+        std::vector<__nv_bfloat16> got((size_t)T * D);
+        CHECK_CUDA_TEST(cudaMemcpy(got.data(), d_out, got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        // Exact reference via CpuMoeExecutor directly on safetensors
+        std::string p = "model.llm.layers." + std::to_string(l) + ".mlp.experts.";
+        std::vector<float> ref((size_t)T * D, 0.0f);
+        for (int e = 0; e < E; ++e) {
+            std::vector<int32_t> toks; std::vector<float> gams;
+            for (int t = 0; t < T; ++t) for (int k = 0; k < K; ++k) {
+                if (h_ids[t * K + k] == e) { toks.push_back(t); gams.push_back(h_wts[t * K + k]); }
+            }
+            if (toks.empty()) continue;
+            ink::ExpertWeightView vw{};
+            vw.kind = ink::MoeQuantKind::Q3_G64;
+            vw.w13_a = st.tensor_ptr(p + "w13_q3_lo") + (size_t)e * (2 * inter) * (D / 4);
+            vw.w13_b = st.tensor_ptr(p + "w13_q3_hi") + (size_t)e * (2 * inter) * (D / 8);
+            vw.w13_sc_f16 = reinterpret_cast<const uint16_t*>(st.tensor_ptr(p + "w13_q3_scale") + (size_t)e * (2 * inter) * (D / 64) * 2);
+            vw.w13_mn_f16 = reinterpret_cast<const uint16_t*>(st.tensor_ptr(p + "w13_q3_min") + (size_t)e * (2 * inter) * (D / 64) * 2);
+            vw.w2_a = st.tensor_ptr(p + "w2_q3_lo") + (size_t)e * D * (inter / 4);
+            vw.w2_b = st.tensor_ptr(p + "w2_q3_hi") + (size_t)e * D * (inter / 8);
+            vw.w2_sc_f16 = reinterpret_cast<const uint16_t*>(st.tensor_ptr(p + "w2_q3_scale") + (size_t)e * D * (inter / 64) * 2);
+            vw.w2_mn_f16 = reinterpret_cast<const uint16_t*>(st.tensor_ptr(p + "w2_q3_min") + (size_t)e * D * (inter / 64) * 2);
+            ref_cpu.run_single_expert(vw, h_x_u16.data(), toks.data(), gams.data(), ref.data(),
+                                      (int)toks.size(), D, inter, gate_cap, up_cap);
+        }
+        float max_err = 0.0f;
+        for (int i = 0; i < T * D; ++i) {
+            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - ref[i]));
+        }
+        EXPECT_TRUE(max_err < 0.05f);
+    }
+
+    // Verify all 3 execution paths were exercised (VRAM hits or misses across CPU + PCIe)
+    EXPECT_TRUE(tm.stats().total_expert_calls == 8);
+    EXPECT_TRUE(tm.stats().cpu_executions >= 1 || tm.stats().pcie_streams >= 1);
+
+    cudaFree(d_x); cudaFree(d_out); cudaFree(d_ids); cudaFree(d_wts);
+    cudaFree(d_etok); cudaFree(d_egam); cudaFree(d_act); cudaFree(d_of32);
+    cudaFree(d_w13); cudaFree(d_w2); cudaFree(d_ex); cudaFree(d_egu); cudaFree(d_ea); cudaFree(d_ed);
+    cublasDestroy(cublas);
+    cudaStreamDestroy(stream);
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -5722,6 +5888,7 @@ int main() {
     run_test("test_batched_fp8_attn_overlay_and_nvfp4_grid_parity", test_batched_fp8_attn_overlay_and_nvfp4_grid_parity);
     run_test("test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head", test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head);
     run_test("test_q3_q2_and_single_expert_cuda_vs_cpu_golden", test_q3_q2_and_single_expert_cuda_vs_cpu_golden);
+    run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

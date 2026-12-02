@@ -9,6 +9,8 @@
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "ssd_prefix_cache.hpp"
+#include "tier_manager.hpp"
 #include "tp_comm.hpp"
 #include "vision.hpp"
 #include "vision_preprocess.hpp"
@@ -337,6 +339,18 @@ public:
     int gpu_cc_minor = 0;
     bool low_mem = false;
     bool disable_vision = false;
+    bool hybrid_moe = false;
+    bool no_hybrid_moe = false;
+    bool max_slots_explicit = false;
+    bool max_chunk_explicit = false;
+    double vram_budget_gb = 0.0;
+    double ram_budget_gb = 0.0;
+    int cpu_threads = 0;
+    int cpu_moe_max_m = -1;
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    MoeTierManager tier_mgr;
+    SsdPrefixCacheStore ssd_cache;
     int active_moe_streams = kMoeStreams;
     void* h_embed_mapped = nullptr;          // zero-copy host-mapped embed.weight in --low-mem
     __nv_bfloat16* d_dense_dequant_ws = nullptr; // shared scratch for FP8->BF16 prefill in --low-mem
@@ -379,6 +393,12 @@ public:
     void save_boundary_snapshot(int slot_id, int snap_id);
     void restore_boundary_snapshot(int slot_id, int snap_id);
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
+    bool ssd_cache_enabled() const { return ssd_cache.enabled(); }
+    uint64_t compute_model_fingerprint(const std::string& model_dir) const;
+    bool export_prefix_to_ssd(int slot_id, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id);
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match);
 
     // Forward a chunk of tokens for `slot_id` starting at start_pos, returns greedy next token
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
