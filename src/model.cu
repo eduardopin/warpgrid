@@ -88,7 +88,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             use_cuda_graph = false;
         }
     }
-    st.open(model_dir + "/model-00001-of-00001.safetensors");
+    st.open_dir(model_dir);
 
     int cuda_dev = 0;
     CHECK_CUDA(cudaGetDevice(&cuda_dev));
@@ -174,8 +174,13 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     launch_quantize_bf16_to_fp8_rowwise(unembed_w_local, unembed_fp8, unembed_sc, vocab_local, cfg.hidden_size, stream);
     static const bool use_bf16x_head = !(getenv("WARPGRID_HEAD_BF16X") != nullptr && atoi(getenv("WARPGRID_HEAD_BF16X")) == 0);
     if (use_bf16x_head && vocab_local > 0 && (cfg.hidden_size % 32) == 0) {
+        const uint8_t* h_unembed_raw = st.tensor_ptr("model.llm.unembed.weight");
+        if (h_unembed_raw == nullptr) {
+            st.load_to_host("model.llm.unembed.weight", scratch);
+            h_unembed_raw = scratch.data();
+        }
         const uint16_t* h_unembed_local =
-            reinterpret_cast<const uint16_t*>(scratch.data()) + static_cast<size_t>(vocab_start) * static_cast<size_t>(cfg.hidden_size);
+            reinterpret_cast<const uint16_t*>(h_unembed_raw) + static_cast<size_t>(vocab_start) * static_cast<size_t>(cfg.hidden_size);
         Bf16xBuffer encoded = bf16x_encode_host(h_unembed_local, vocab_local, cfg.hidden_size);
         unembed_bf16x = (uint8_t*)alloc_gpu(encoded.data.size());
         CHECK_CUDA(cudaMemcpy(unembed_bf16x, encoded.data.data(), encoded.data.size(), cudaMemcpyHostToDevice));

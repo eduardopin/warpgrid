@@ -2417,6 +2417,264 @@ static void test_pack_sparse_dry_block_and_overflow() {
     EXPECT_EQ((int)ent_unarmed.size(), 0);
 }
 
+static void write_synthetic_safetensors(const std::string& path, const std::string& header_json,
+                                        const std::vector<uint8_t>& payload) {
+    std::ofstream f(path, std::ios::binary);
+    uint64_t hlen = (uint64_t)header_json.size();
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(header_json.data(), (std::streamsize)header_json.size());
+    if (!payload.empty()) {
+        f.write(reinterpret_cast<const char*>(payload.data()), (std::streamsize)payload.size());
+    }
+}
+
+static void test_safetensors_multishard_and_hardening() {
+    namespace fs = std::filesystem;
+    std::string base = "/tmp/warpgrid_multishard_test_" + std::to_string((int)getpid());
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base + "/single01");
+    fs::create_directories(base + "/singleplain");
+    fs::create_directories(base + "/sharded");
+    fs::create_directories(base + "/bad_trav");
+    fs::create_directories(base + "/bad_missing");
+    fs::create_directories(base + "/bad_header");
+
+    // 1. Single-file fallback: model-00001-of-00001.safetensors
+    {
+        std::vector<uint8_t> raw(8);
+        float vals[2] = {1.5f, -3.25f};
+        std::memcpy(raw.data(), vals, 8);
+        write_synthetic_safetensors(
+            base + "/single01/model-00001-of-00001.safetensors",
+            R"({"w0":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})",
+            raw);
+        SafetensorsFile st;
+        st.open_dir(base + "/single01");
+        EXPECT_EQ(st.shard_count(), (size_t)1);
+        EXPECT_TRUE(st.has("w0"));
+        EXPECT_EQ(st.get("w0").nbytes, (size_t)8);
+        const uint8_t* ptr = st.tensor_ptr("w0");
+        EXPECT_TRUE(ptr != nullptr);
+        float out[2] = {};
+        std::memcpy(out, ptr, 8);
+        EXPECT_TRUE(std::abs(out[0] - 1.5f) < 1e-7f && std::abs(out[1] + 3.25f) < 1e-7f);
+    }
+
+    // 2. Single-file fallback: model.safetensors
+    {
+        std::vector<uint8_t> raw = {10, 20, 30, 40};
+        write_synthetic_safetensors(
+            base + "/singleplain/model.safetensors",
+            R"({"u":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}})",
+            raw);
+        SafetensorsFile st;
+        st.open_dir(base + "/singleplain");
+        EXPECT_EQ(st.shard_count(), (size_t)1);
+        EXPECT_TRUE(st.has("u"));
+        uint8_t slice[2] = {};
+        st.read_slice("u", 1, slice, 2);
+        EXPECT_EQ(slice[0], (uint8_t)20);
+        EXPECT_EQ(slice[1], (uint8_t)30);
+    }
+
+    // 3. Multi-shard model.safetensors.index.json across 3 shards + move semantics
+    {
+        std::vector<uint8_t> p1(12), p2(8), p3(6);
+        float a[2] = {2.0f, 4.0f};
+        uint16_t b[2] = {0x3f80, 0x4000};
+        std::memcpy(p1.data(), a, 8);
+        std::memcpy(p1.data() + 8, b, 4);
+        int32_t c[2] = {7, -9};
+        std::memcpy(p2.data(), c, 8);
+        uint8_t d[6] = {1, 2, 3, 4, 5, 6};
+        std::memcpy(p3.data(), d, 6);
+
+        write_synthetic_safetensors(
+            base + "/sharded/model-00001-of-00003.safetensors",
+            R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[8,12]}})",
+            p1);
+        write_synthetic_safetensors(
+            base + "/sharded/model-00002-of-00003.safetensors",
+            R"({"c":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}})",
+            p2);
+        write_synthetic_safetensors(
+            base + "/sharded/model-00003-of-00003.safetensors",
+            R"({"d":{"dtype":"U8","shape":[2,3],"data_offsets":[0,6]}})",
+            p3);
+        {
+            std::ofstream idx(base + "/sharded/model.safetensors.index.json");
+            idx << R"({"metadata":{"total_size":26},"weight_map":{"a":"model-00001-of-00003.safetensors","b":"model-00001-of-00003.safetensors","c":"model-00002-of-00003.safetensors","d":"model-00003-of-00003.safetensors"}})";
+        }
+
+        SafetensorsFile st0;
+        st0.open_dir(base + "/sharded");
+        EXPECT_EQ(st0.shard_count(), (size_t)3);
+        EXPECT_TRUE(st0.total_file_bytes() > 26);
+
+        // Move construct and verify shards stay valid and cleanly owned
+        SafetensorsFile st(std::move(st0));
+        EXPECT_EQ(st0.shard_count(), (size_t)0);
+        EXPECT_EQ(st.shard_count(), (size_t)3);
+        EXPECT_TRUE(st.has("a") && st.has("b") && st.has("c") && st.has("d"));
+        EXPECT_EQ(st.get("d").shape.size(), (size_t)2);
+        EXPECT_EQ(st.get("d").shape[0], (int64_t)2);
+        EXPECT_EQ(st.get("d").shape[1], (int64_t)3);
+
+        int32_t c_out[2] = {};
+        st.read_into("c", c_out, sizeof(c_out));
+        EXPECT_EQ(c_out[0], 7);
+        EXPECT_EQ(c_out[1], -9);
+
+        const uint8_t* d_ptr = st.tensor_ptr("d");
+        EXPECT_TRUE(d_ptr != nullptr);
+        for (int i = 0; i < 6; ++i) EXPECT_EQ(d_ptr[i], (uint8_t)(i + 1));
+
+        // Re-open on another directory cleans up cleanly
+        st.open_dir(base + "/singleplain");
+        EXPECT_EQ(st.shard_count(), (size_t)1);
+        EXPECT_TRUE(st.has("u") && !st.has("c"));
+    }
+
+    // 4. Path traversal rejection (../ and absolute path)
+    {
+        {
+            std::ofstream idx(base + "/bad_trav/model.safetensors.index.json");
+            idx << R"({"weight_map":{"x":"../singleplain/model.safetensors"}})";
+        }
+        bool threw = false;
+        try {
+            SafetensorsFile st;
+            st.open_dir(base + "/bad_trav");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+
+        {
+            std::ofstream idx(base + "/bad_trav/model.safetensors.index.json");
+            idx << R"({"weight_map":{"x":"/etc/passwd"}})";
+        }
+        threw = false;
+        try {
+            SafetensorsFile st;
+            st.open_dir(base + "/bad_trav");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    }
+
+    // 5. Missing shard file error handling
+    {
+        {
+            std::ofstream idx(base + "/bad_missing/model.safetensors.index.json");
+            idx << R"({"weight_map":{"x":"model-00001-of-00002.safetensors"}})";
+        }
+        bool threw = false;
+        try {
+            SafetensorsFile st;
+            st.open_dir(base + "/bad_missing");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    }
+
+    // 6. Malformed header fuzzing: inverted offsets, OOB offset, shape*dtype mismatch
+    {
+        std::vector<uint8_t> raw(8, 0);
+        // s1 < s0
+        write_synthetic_safetensors(
+            base + "/bad_header/inv.safetensors",
+            R"({"x":{"dtype":"U8","shape":[4],"data_offsets":[6,2]}})",
+            raw);
+        bool threw = false;
+        try { SafetensorsFile st; st.open(base + "/bad_header/inv.safetensors"); } catch (const std::runtime_error&) { threw = true; }
+        EXPECT_TRUE(threw);
+
+        // OOB offset
+        write_synthetic_safetensors(
+            base + "/bad_header/oob.safetensors",
+            R"({"x":{"dtype":"U8","shape":[16],"data_offsets":[0,16]}})",
+            raw);
+        threw = false;
+        try { SafetensorsFile st; st.open(base + "/bad_header/oob.safetensors"); } catch (const std::runtime_error&) { threw = true; }
+        EXPECT_TRUE(threw);
+
+        // shape * dtype != nbytes
+        write_synthetic_safetensors(
+            base + "/bad_header/mismatch.safetensors",
+            R"({"x":{"dtype":"F32","shape":[4],"data_offsets":[0,8]}})",
+            raw);
+        threw = false;
+        try { SafetensorsFile st; st.open(base + "/bad_header/mismatch.safetensors"); } catch (const std::runtime_error&) { threw = true; }
+        EXPECT_TRUE(threw);
+
+        // Unknown dtype must be rejected
+        write_synthetic_safetensors(
+            base + "/bad_header/unknown_dtype.safetensors",
+            R"({"x":{"dtype":"UNKNOWN_DT","shape":[2],"data_offsets":[0,8]}})",
+            raw);
+        threw = false;
+        try { SafetensorsFile st; st.open(base + "/bad_header/unknown_dtype.safetensors"); } catch (const std::runtime_error&) { threw = true; }
+        EXPECT_TRUE(threw);
+    }
+
+    // 7. Hugging Face cache snapshot layout: leaf symlinks into sibling ../../blobs/<hash> MUST succeed,
+    //    while symlinked subdirectories escaping model_dir MUST be rejected.
+    {
+        fs::create_directories(base + "/hf_cache/blobs");
+        fs::create_directories(base + "/hf_cache/snapshots/rev1");
+        std::vector<uint8_t> blob_a(16);
+        for (int i = 0; i < 4; ++i) {
+            float v = 10.0f + (float)i;
+            std::memcpy(blob_a.data() + i * 4, &v, 4);
+        }
+        write_synthetic_safetensors(
+            base + "/hf_cache/blobs/sha256_aaa",
+            R"({"layer.w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
+            blob_a);
+        fs::create_symlink("../../blobs/sha256_aaa",
+                           base + "/hf_cache/snapshots/rev1/model-00001-of-00001.safetensors");
+        {
+            std::ofstream idx(base + "/hf_cache/snapshots/rev1/model.safetensors.index.json");
+            idx << R"({"metadata":{},"weight_map":{"layer.w":"model-00001-of-00001.safetensors"}})";
+        }
+        SafetensorsFile st;
+        st.open_dir(base + "/hf_cache/snapshots/rev1");
+        EXPECT_EQ(st.shard_count(), (size_t)1);
+        EXPECT_TRUE(st.has("layer.w"));
+        std::vector<float> got(4, 0.0f);
+        st.read_into("layer.w", got.data(), got.size() * sizeof(float));
+        EXPECT_EQ(got[0], 10.0f);
+        EXPECT_EQ(got[3], 13.0f);
+
+        // Symlinked subdirectory escaping model_dir must still be rejected
+        fs::create_directories(base + "/hf_escape_target");
+        write_synthetic_safetensors(
+            base + "/hf_escape_target/secret.safetensors",
+            R"({"s":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}})",
+            blob_a);
+        fs::create_directories(base + "/hf_escape_model");
+        fs::create_symlink("../hf_escape_target", base + "/hf_escape_model/sub");
+        {
+            std::ofstream idx(base + "/hf_escape_model/model.safetensors.index.json");
+            idx << R"({"metadata":{},"weight_map":{"s":"sub/secret.safetensors"}})";
+        }
+        bool threw = false;
+        try {
+            SafetensorsFile bad;
+            bad.open_dir(base + "/hf_escape_model");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    }
+
+    fs::remove_all(base, ec);
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -2467,6 +2725,7 @@ int main() {
     run_test("test_min_p_filtering_and_baseline_bit_exactness", test_min_p_filtering_and_baseline_bit_exactness);
     run_test("test_adaptive_batch_verify_k_full_width_and_stochastic_policy", test_adaptive_batch_verify_k_full_width_and_stochastic_policy);
     run_test("test_pack_sparse_dry_block_and_overflow", test_pack_sparse_dry_block_and_overflow);
+    run_test("test_safetensors_multishard_and_hardening", test_safetensors_multishard_and_hardening);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

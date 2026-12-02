@@ -6,69 +6,375 @@
 #include <cuda_runtime.h>
 #endif
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct TensorMeta {
     std::string dtype;
     std::vector<int64_t> shape;
-    size_t offset = 0; // relative to data_base
+    size_t offset = 0;    // relative to shard data_base
     size_t nbytes = 0;
+    size_t shard_idx = 0; // index into shards_
 };
 
 class SafetensorsFile {
-    int fd_ = -1;
-    size_t data_base_ = 0;
+    struct Shard {
+        int fd = -1;
+        void* mapped = nullptr;
+        size_t file_size = 0;
+        size_t data_base = 0;
+        std::string path;
+    };
+
+    static constexpr uint64_t kMaxHeaderBytes = 256ULL * 1024ULL * 1024ULL;
+
+    std::vector<Shard> shards_;
     std::unordered_map<std::string, TensorMeta> meta_;
 #ifndef WARPGRID_METAL
     std::vector<void*> gpu_allocs_;
     std::unordered_map<std::string, void*> gpu_ptrs_;
 #endif
 
+    static size_t dtype_itemsize(const std::string& dtype) {
+        if (dtype == "F64" || dtype == "I64" || dtype == "U64") return 8;
+        if (dtype == "F32" || dtype == "I32" || dtype == "U32") return 4;
+        if (dtype == "F16" || dtype == "BF16" || dtype == "I16" || dtype == "U16") return 2;
+        if (dtype == "F8_E4M3" || dtype == "F8_E5M2" || dtype == "I8" || dtype == "U8" || dtype == "BOOL") return 1;
+        return 0;
+    }
+
+    static bool is_subpath_within(const std::filesystem::path& base, const std::filesystem::path& candidate) {
+        auto b_it = base.begin();
+        auto c_it = candidate.begin();
+        for (; b_it != base.end(); ++b_it, ++c_it) {
+            if (c_it == candidate.end() || *b_it != *c_it) return false;
+        }
+        return c_it != candidate.end();
+    }
+
+    static bool is_dir_within_or_equal(const std::filesystem::path& base, const std::filesystem::path& candidate) {
+        auto b_it = base.begin();
+        auto c_it = candidate.begin();
+        for (; b_it != base.end(); ++b_it, ++c_it) {
+            if (c_it == candidate.end() || *b_it != *c_it) return false;
+        }
+        return true;
+    }
+
+    static void validate_shard_relpath(const std::string& rel) {
+        if (rel.empty()) {
+            throw std::runtime_error("Invalid empty shard path in safetensors index");
+        }
+        if (rel.find('\0') != std::string::npos || rel.find('\\') != std::string::npos) {
+            throw std::runtime_error("Invalid characters in shard path: " + rel);
+        }
+        if (rel[0] == '/') {
+            throw std::runtime_error("Absolute shard path not allowed: " + rel);
+        }
+        std::filesystem::path p(rel);
+        if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) {
+            throw std::runtime_error("Absolute shard path not allowed: " + rel);
+        }
+        for (const auto& part : p) {
+            if (part == "..") {
+                throw std::runtime_error("Path traversal rejected in shard path: " + rel);
+            }
+        }
+    }
+
+    static void pread_exact(int fd, void* dst, size_t nbytes, off_t offset, const std::string& ctx) {
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t got = 0;
+        while (got < nbytes) {
+            ssize_t r = ::pread(fd, out + got, nbytes - got, offset + static_cast<off_t>(got));
+            if (r <= 0) throw std::runtime_error("pread failed for " + ctx);
+            got += static_cast<size_t>(r);
+        }
+    }
+
+    size_t open_shard(const std::string& path, std::unordered_map<std::string, TensorMeta>& shard_meta) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) throw std::runtime_error("Failed to open safetensors: " + path);
+
+        struct stat st_buf{};
+        if (::fstat(fd, &st_buf) != 0 || !S_ISREG(st_buf.st_mode) || st_buf.st_size < 8) {
+            ::close(fd);
+            throw std::runtime_error("Invalid safetensors file: " + path);
+        }
+        const size_t file_size = static_cast<size_t>(st_buf.st_size);
+
+        uint64_t hlen = 0;
+        if (::pread(fd, &hlen, 8, 0) != 8) {
+            ::close(fd);
+            throw std::runtime_error("Failed to read safetensors header length: " + path);
+        }
+        if (hlen == 0 || hlen > kMaxHeaderBytes || hlen > file_size - 8) {
+            ::close(fd);
+            throw std::runtime_error("Invalid safetensors header length in " + path);
+        }
+
+        const size_t data_base = 8 + static_cast<size_t>(hlen);
+        const size_t data_size = file_size - data_base;
+
+        void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped == MAP_FAILED) {
+            mapped = nullptr;
+        }
+
+        std::string hbuf;
+        try {
+            if (mapped != nullptr) {
+                hbuf.assign(static_cast<const char*>(mapped) + 8, static_cast<size_t>(hlen));
+            } else {
+                hbuf.resize(static_cast<size_t>(hlen));
+                pread_exact(fd, hbuf.data(), static_cast<size_t>(hlen), 8, path);
+            }
+            auto hdr = json::parse(hbuf);
+            if (!hdr.is_object()) {
+                throw std::runtime_error("Safetensors header is not a JSON object: " + path);
+            }
+
+            const size_t shard_idx = shards_.size();
+            for (const auto& kv : hdr.obj) {
+                if (kv.first == "__metadata__") continue;
+                const auto& entry = kv.second;
+                if (!entry.is_object() || !entry.contains("dtype") || !entry.contains("shape") ||
+                    !entry.contains("data_offsets")) {
+                    throw std::runtime_error("Malformed tensor entry '" + kv.first + "' in " + path);
+                }
+                const auto& shape_v = entry["shape"];
+                const auto& offs_v = entry["data_offsets"];
+                if (!shape_v.is_array() || !offs_v.is_array() || offs_v.arr.size() != 2) {
+                    throw std::runtime_error("Malformed shape/data_offsets for '" + kv.first + "' in " + path);
+                }
+                int64_t s0_i = offs_v.arr[0].as_i64(-1);
+                int64_t s1_i = offs_v.arr[1].as_i64(-1);
+                if (s0_i < 0 || s1_i < 0 || s1_i < s0_i) {
+                    throw std::runtime_error("Invalid data_offsets for '" + kv.first + "' in " + path);
+                }
+                const size_t s0 = static_cast<size_t>(s0_i);
+                const size_t s1 = static_cast<size_t>(s1_i);
+                if (s1 > data_size) {
+                    throw std::runtime_error("Tensor '" + kv.first + "' exceeds file size in " + path);
+                }
+
+                TensorMeta m;
+                m.dtype = entry["dtype"].as_str();
+                m.offset = s0;
+                m.nbytes = s1 - s0;
+                m.shard_idx = shard_idx;
+
+                size_t numel = 1;
+                for (const auto& sv : shape_v.arr) {
+                    int64_t d = sv.as_i64(-1);
+                    if (d < 0) {
+                        throw std::runtime_error("Negative shape dimension for '" + kv.first + "' in " + path);
+                    }
+                    m.shape.push_back(d);
+                    if (d == 0) {
+                        numel = 0;
+                    } else if (numel > std::numeric_limits<size_t>::max() / static_cast<size_t>(d)) {
+                        throw std::runtime_error("Shape overflow for '" + kv.first + "' in " + path);
+                    } else {
+                        numel *= static_cast<size_t>(d);
+                    }
+                }
+                const size_t elem_sz = dtype_itemsize(m.dtype);
+                if (elem_sz == 0) {
+                    throw std::runtime_error("Unsupported safetensors dtype '" + m.dtype + "' for '" + kv.first + "' in " + path);
+                }
+                if (numel > std::numeric_limits<size_t>::max() / elem_sz || numel * elem_sz != m.nbytes) {
+                    throw std::runtime_error("Tensor byte size mismatch for '" + kv.first + "' in " + path);
+                }
+                shard_meta.emplace(kv.first, std::move(m));
+            }
+
+            Shard sh;
+            sh.fd = fd;
+            sh.mapped = mapped;
+            sh.file_size = file_size;
+            sh.data_base = data_base;
+            sh.path = path;
+            shards_.push_back(std::move(sh));
+            return shard_idx;
+        } catch (...) {
+            if (mapped != nullptr) ::munmap(mapped, file_size);
+            ::close(fd);
+            throw;
+        }
+    }
+
 public:
     SafetensorsFile() = default;
-    ~SafetensorsFile() {
-#if defined(WARPGRID_ROCM)
-        for (void* p : gpu_allocs_) (void)hipFree(p);
-#elif !defined(WARPGRID_METAL)
-        for (void* p : gpu_allocs_) cudaFree(p);
-#endif
-        if (fd_ >= 0) close(fd_);
-    }
+    ~SafetensorsFile() { close_all(); }
     SafetensorsFile(const SafetensorsFile&) = delete;
     SafetensorsFile& operator=(const SafetensorsFile&) = delete;
 
+    SafetensorsFile(SafetensorsFile&& other) noexcept
+        : shards_(std::move(other.shards_)),
+          meta_(std::move(other.meta_))
+#ifndef WARPGRID_METAL
+          ,
+          gpu_allocs_(std::move(other.gpu_allocs_)),
+          gpu_ptrs_(std::move(other.gpu_ptrs_))
+#endif
+    {
+        other.shards_.clear();
+        other.meta_.clear();
+#ifndef WARPGRID_METAL
+        other.gpu_allocs_.clear();
+        other.gpu_ptrs_.clear();
+#endif
+    }
+
+    SafetensorsFile& operator=(SafetensorsFile&& other) noexcept {
+        if (this != &other) {
+            close_all();
+            shards_ = std::move(other.shards_);
+            meta_ = std::move(other.meta_);
+#ifndef WARPGRID_METAL
+            gpu_allocs_ = std::move(other.gpu_allocs_);
+            gpu_ptrs_ = std::move(other.gpu_ptrs_);
+            other.gpu_allocs_.clear();
+            other.gpu_ptrs_.clear();
+#endif
+            other.shards_.clear();
+            other.meta_.clear();
+        }
+        return *this;
+    }
+
+    void close_all() noexcept {
+#if defined(WARPGRID_ROCM)
+        for (void* p : gpu_allocs_) (void)hipFree(p);
+        gpu_allocs_.clear();
+        gpu_ptrs_.clear();
+#elif !defined(WARPGRID_METAL)
+        for (void* p : gpu_allocs_) cudaFree(p);
+        gpu_allocs_.clear();
+        gpu_ptrs_.clear();
+#endif
+        for (auto& sh : shards_) {
+            if (sh.mapped != nullptr && sh.file_size > 0) {
+                ::munmap(sh.mapped, sh.file_size);
+            }
+            if (sh.fd >= 0) {
+                ::close(sh.fd);
+            }
+        }
+        shards_.clear();
+        meta_.clear();
+    }
+
     void open(const std::string& path) {
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) throw std::runtime_error("Failed to open safetensors: " + path);
-        uint64_t hlen = 0;
-        if (::pread(fd_, &hlen, 8, 0) != 8) throw std::runtime_error("Failed to read safetensors header length");
-        std::string hbuf(hlen, '\0');
-        size_t got = 0;
-        while (got < hlen) {
-            ssize_t r = ::pread(fd_, &hbuf[got], hlen - got, 8 + got);
-            if (r <= 0) throw std::runtime_error("Failed to read safetensors header");
-            got += (size_t)r;
+        struct stat st_buf{};
+        if (::stat(path.c_str(), &st_buf) == 0 && S_ISDIR(st_buf.st_mode)) {
+            open_dir(path);
+            return;
         }
-        data_base_ = 8 + hlen;
-        auto hdr = json::parse(hbuf);
-        for (const auto& kv : hdr.obj) {
-            if (kv.first == "__metadata__") continue;
-            TensorMeta m;
-            m.dtype = kv.second["dtype"].as_str();
-            for (const auto& s : kv.second["shape"].arr) m.shape.push_back(s.as_i64());
-            size_t s0 = (size_t)kv.second["data_offsets"].arr[0].as_i64();
-            size_t s1 = (size_t)kv.second["data_offsets"].arr[1].as_i64();
-            m.offset = s0;
-            m.nbytes = s1 - s0;
-            meta_.emplace(kv.first, std::move(m));
+        close_all();
+        try {
+            std::unordered_map<std::string, TensorMeta> shard_meta;
+            open_shard(path, shard_meta);
+            meta_ = std::move(shard_meta);
+        } catch (...) {
+            close_all();
+            throw;
         }
+    }
+
+    void open_dir(const std::string& model_dir) {
+        close_all();
+        namespace fs = std::filesystem;
+        const fs::path dir_path(model_dir);
+        const fs::path index_path = dir_path / "model.safetensors.index.json";
+
+        std::error_code ec;
+        if (fs::is_regular_file(index_path, ec)) {
+            try {
+                std::ifstream f(index_path);
+                if (!f) throw std::runtime_error("Failed to open safetensors index: " + index_path.string());
+                std::stringstream ss;
+                ss << f.rdbuf();
+                auto root = json::parse(ss.str());
+                if (!root.is_object() || !root.contains("weight_map") || !root["weight_map"].is_object()) {
+                    throw std::runtime_error("Invalid model.safetensors.index.json (missing weight_map): " + index_path.string());
+                }
+                const auto& wmap = root["weight_map"].obj;
+                if (wmap.empty()) {
+                    throw std::runtime_error("Empty weight_map in " + index_path.string());
+                }
+
+                const fs::path base_canon = fs::weakly_canonical(dir_path, ec);
+                if (ec) {
+                    throw std::runtime_error("Cannot resolve model directory: " + model_dir);
+                }
+
+                // Group tensors by validated shard path so each shard is opened/mmapped once.
+                // Validate lexical path traversal and parent-directory canonical containment,
+                // while allowing standard leaf-file symlinks (e.g., Hugging Face Hub snapshots
+                // linking into sibling ../../blobs/<sha256>).
+                std::unordered_map<std::string, std::vector<std::string>> shard_tensors;
+                for (const auto& kv : wmap) {
+                    const std::string& tname = kv.first;
+                    const std::string& rel = kv.second.as_str();
+                    validate_shard_relpath(rel);
+                    fs::path rel_path(rel);
+                    fs::path fname = rel_path.filename();
+                    if (fname.empty() || fname == "." || fname == "..") {
+                        throw std::runtime_error("Invalid shard filename in safetensors index: " + rel);
+                    }
+                    fs::path full = dir_path / rel_path;
+                    fs::path parent_canon = fs::weakly_canonical(full.parent_path(), ec);
+                    if (ec || !is_dir_within_or_equal(base_canon, parent_canon)) {
+                        throw std::runtime_error("Shard path escapes model directory: " + rel);
+                    }
+                    fs::path validated_path = parent_canon / fname;
+                    shard_tensors[validated_path.string()].push_back(tname);
+                }
+
+                for (const auto& skv : shard_tensors) {
+                    std::unordered_map<std::string, TensorMeta> shard_meta;
+                    open_shard(skv.first, shard_meta);
+                    for (const std::string& tname : skv.second) {
+                        auto it = shard_meta.find(tname);
+                        if (it == shard_meta.end()) {
+                            throw std::runtime_error("Tensor '" + tname + "' listed in index but missing from shard " + skv.first);
+                        }
+                        meta_.emplace(tname, std::move(it->second));
+                    }
+                }
+                return;
+            } catch (...) {
+                close_all();
+                throw;
+            }
+        }
+
+        // Single-file fallbacks (100% backward compatible with single-file checkpoints).
+        const fs::path single_01 = dir_path / "model-00001-of-00001.safetensors";
+        if (fs::is_regular_file(single_01, ec)) {
+            open(single_01.string());
+            return;
+        }
+        const fs::path single_plain = dir_path / "model.safetensors";
+        if (fs::is_regular_file(single_plain, ec)) {
+            open(single_plain.string());
+            return;
+        }
+        throw std::runtime_error("No safetensors checkpoint found in directory: " + model_dir);
     }
 
     bool has(const std::string& name) const { return meta_.count(name) > 0; }
@@ -76,6 +382,24 @@ public:
         auto it = meta_.find(name);
         if (it == meta_.end()) throw std::runtime_error("Missing tensor: " + name);
         return it->second;
+    }
+    const TensorMeta& get(const std::string& name) const { return info(name); }
+
+    size_t shard_count() const { return shards_.size(); }
+    const std::unordered_map<std::string, TensorMeta>& tensors() const { return meta_; }
+
+    size_t total_file_bytes() const {
+        size_t total = 0;
+        for (const auto& sh : shards_) total += sh.file_size;
+        return total;
+    }
+
+    // Zero-copy pointer into mmap'd shard (returns nullptr if mmap was unavailable).
+    const uint8_t* tensor_ptr(const std::string& name) const {
+        const auto& m = info(name);
+        const auto& sh = shards_.at(m.shard_idx);
+        if (sh.mapped == nullptr) return nullptr;
+        return static_cast<const uint8_t*>(sh.mapped) + sh.data_base + m.offset;
     }
 
 #if defined(WARPGRID_ROCM)
@@ -91,14 +415,14 @@ public:
         gpu_allocs_.push_back(d_ptr);
         gpu_ptrs_[name] = d_ptr;
 
-        if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
-        size_t got = 0;
-        while (got < m.nbytes) {
-            ssize_t r = ::pread(fd_, host_scratch.data() + got, m.nbytes - got, (off_t)(data_base_ + m.offset + got));
-            if (r <= 0) throw std::runtime_error("pread failed for " + name);
-            got += (size_t)r;
+        const uint8_t* mapped_ptr = tensor_ptr(name);
+        if (mapped_ptr != nullptr) {
+            err = hipMemcpy(d_ptr, mapped_ptr, m.nbytes, hipMemcpyHostToDevice);
+        } else {
+            if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
+            read_into(name, host_scratch.data(), m.nbytes);
+            err = hipMemcpy(d_ptr, host_scratch.data(), m.nbytes, hipMemcpyHostToDevice);
         }
-        err = hipMemcpy(d_ptr, host_scratch.data(), m.nbytes, hipMemcpyHostToDevice);
         if (err != hipSuccess) {
             throw std::runtime_error("hipMemcpy failed for " + name + ": " + hipGetErrorString(err));
         }
@@ -117,14 +441,14 @@ public:
         gpu_allocs_.push_back(d_ptr);
         gpu_ptrs_[name] = d_ptr;
 
-        if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
-        size_t got = 0;
-        while (got < m.nbytes) {
-            ssize_t r = ::pread(fd_, host_scratch.data() + got, m.nbytes - got, (off_t)(data_base_ + m.offset + got));
-            if (r <= 0) throw std::runtime_error("pread failed for " + name);
-            got += (size_t)r;
+        const uint8_t* mapped_ptr = tensor_ptr(name);
+        if (mapped_ptr != nullptr) {
+            err = cudaMemcpy(d_ptr, mapped_ptr, m.nbytes, cudaMemcpyHostToDevice);
+        } else {
+            if (host_scratch.size() < m.nbytes) host_scratch.resize(m.nbytes);
+            read_into(name, host_scratch.data(), m.nbytes);
+            err = cudaMemcpy(d_ptr, host_scratch.data(), m.nbytes, cudaMemcpyHostToDevice);
         }
-        err = cudaMemcpy(d_ptr, host_scratch.data(), m.nbytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) {
             throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
         }
@@ -132,18 +456,26 @@ public:
     }
 #endif
 
+    void read_slice(const std::string& name, size_t byte_offset, void* dst, size_t nbytes) const {
+        const auto& m = info(name);
+        if (byte_offset > m.nbytes || nbytes > m.nbytes - byte_offset) {
+            throw std::runtime_error("Slice out of bounds for " + name);
+        }
+        if (nbytes == 0) return;
+        const auto& sh = shards_.at(m.shard_idx);
+        if (sh.mapped != nullptr) {
+            std::memcpy(dst, static_cast<const uint8_t*>(sh.mapped) + sh.data_base + m.offset + byte_offset, nbytes);
+        } else {
+            pread_exact(sh.fd, dst, nbytes, static_cast<off_t>(sh.data_base + m.offset + byte_offset), name);
+        }
+    }
+
     void read_into(const std::string& name, void* dst, size_t dst_bytes) const {
         const auto& m = info(name);
         if (dst_bytes < m.nbytes) {
             throw std::runtime_error("Destination buffer too small for " + name);
         }
-        uint8_t* out = static_cast<uint8_t*>(dst);
-        size_t got = 0;
-        while (got < m.nbytes) {
-            ssize_t r = ::pread(fd_, out + got, m.nbytes - got, (off_t)(data_base_ + m.offset + got));
-            if (r <= 0) throw std::runtime_error("pread failed for " + name);
-            got += (size_t)r;
-        }
+        read_slice(name, 0, dst, m.nbytes);
     }
 
     void load_to_host(const std::string& name, std::vector<uint8_t>& out) const {

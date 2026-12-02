@@ -857,7 +857,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     max_batch_tokens = std::max(max_chunk, max_slots * 8);
 
     cfg = InklingConfig::load(model_dir + "/config.json");
-    st.open(model_dir + "/model-00001-of-00001.safetensors");
+    st.open_dir(model_dir);
 
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));

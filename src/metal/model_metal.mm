@@ -3883,7 +3883,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         max_batch_tokens = std::max(max_chunk, max_slots);
 
         cfg = InklingConfig::load(model_dir + "/config.json");
-        st.open(model_dir + "/model-00001-of-00001.safetensors");
+        st.open_dir(model_dir);
 
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) throw std::runtime_error("No Apple Metal device available");
@@ -3904,10 +3904,10 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
             int kv_dim_est = cfg.num_key_value_heads * cfg.head_dim;
             double phys_ram_gib = (double)[[NSProcessInfo processInfo] physicalMemory] / (1024.0 * 1024.0 * 1024.0);
-            struct stat st_buf{};
             double file_gib = 18.0;
-            if (::stat((model_dir + "/model-00001-of-00001.safetensors").c_str(), &st_buf) == 0 && st_buf.st_size > 0) {
-                file_gib = (double)st_buf.st_size / (1024.0 * 1024.0 * 1024.0);
+            size_t total_st_bytes = st.total_file_bytes();
+            if (total_st_bytes > 0) {
+                file_gib = (double)total_st_bytes / (1024.0 * 1024.0 * 1024.0);
             }
             // On low_mem (< 24 GiB ws) GPUs, BF16 dense copies and unembed_w are released after FP8 quantization,
             // and for single-slot 16 GB setups we skip the duplicate local-SWA prefix snapshot pool (~240 MiB saved).
