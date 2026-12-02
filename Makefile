@@ -109,7 +109,9 @@ ARCH ?= sm_121a
 ARCH_NUM := $(patsubst sm_%,%,$(ARCH))
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
 CXXFLAGS := -O3 -std=c++20 -Xcompiler -pthread -Xcompiler -Wall -Xcompiler -Wno-unused-function -lineinfo
-LDFLAGS := -lcublas -lcublasLt -lpthread -ldl
+CUDA_LIB_DIR ?=
+CUDA_LIB_FLAGS := $(if $(CUDA_LIB_DIR),-L$(CUDA_LIB_DIR) -Xlinker -rpath -Xlinker $(CUDA_LIB_DIR),)
+LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
 
 SRCS := src/main.cpp src/model.cu src/kernels.cu src/dspark.cu src/vision.cu
 

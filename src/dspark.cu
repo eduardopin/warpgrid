@@ -2292,6 +2292,13 @@ void DSparkDrafter::load_dflash2(
         dst_s = (uint8_t*)alloc_gpu((size_t)N * (size_t)(K >> 4));
         launch_quantize_bf16_to_nvfp4(src, dst_w, dst_s, N, K, stream);
     };
+    int cuda_dev = 0;
+    int cc_major = 0;
+    CHECK_CUDA(cudaGetDevice(&cuda_dev));
+    CHECK_CUDA(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev));
+    const bool has_blackwell_tc = (cc_major >= 10);
+    if (!has_blackwell_tc) use_nvfp4 = false;
+
     auto qmxfp8 = [&](const __nv_bfloat16* src, uint8_t*& dst_w, uint8_t*& dst_s, int N, int K) {
         dst_w = (uint8_t*)alloc_gpu((size_t)N * (size_t)K);
         dst_s = (uint8_t*)alloc_gpu((size_t)N * (size_t)(K >> 5));
@@ -2346,7 +2353,7 @@ void DSparkDrafter::load_dflash2(
             qfp4(lw.up_proj, lw.up_fp4, lw.up_fp4_sc, df2_inter, hidden_size);
             qfp4(lw.down_proj, lw.down_fp4, lw.down_fp4_sc, hidden_size, df2_inter);
         }
-        if (!use_nvfp4 && (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
+        if (has_blackwell_tc && !use_nvfp4 && (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
             qmxfp8(lw.q_proj, lw.q_mxfp8, lw.q_mxfp8_sc, q_dim, hidden_size);
             qmxfp8(lw.k_proj, lw.k_mxfp8, lw.k_mxfp8_sc, kv_dim, hidden_size);
             qmxfp8(lw.v_proj, lw.v_mxfp8, lw.v_mxfp8_sc, kv_dim, hidden_size);
@@ -2394,7 +2401,7 @@ void DSparkDrafter::load_dflash2(
     qfp8(draft_unembed_src, d_pruned_unembed_fp8, d_pruned_unembed_sc, draft_vocab_size, hidden_size);
     if (use_nvfp4) {
         qfp4(draft_unembed_src, d_pruned_unembed_fp4, d_pruned_unembed_fp4_sc, draft_vocab_size, hidden_size);
-    } else if ((hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
+    } else if (has_blackwell_tc && (hidden_size % 128) == 0 && (q_dim % 128) == 0 && (kv_dim % 128) == 0 && (df2_inter % 128) == 0) {
         CHECK_CUBLAS(cublasLtCreate(&cublas_lt));
         CHECK_CUBLAS(cublasLtMatmulDescCreate(&df2_mxfp8_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;

@@ -19,6 +19,52 @@
 
 static int g_passed = 0;
 static int g_failed = 0;
+static int g_skipped = 0;
+
+static bool test_device_is_blackwell() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            cached = (maj >= 10) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached != 0;
+}
+
+static bool test_device_has_fp8_tc() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            cached = (maj > 8 || (maj == 8 && min >= 9)) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached != 0;
+}
+
+static void run_blackwell_test(const char* name, void (*fn)()) {
+    if (!test_device_is_blackwell()) {
+        ++g_skipped;
+        printf("[SKIP] %s (requires sm_100+ Blackwell)\n", name);
+        return;
+    }
+    int before = g_failed;
+    fn();
+    if (g_failed == before) {
+        ++g_passed;
+        printf("[PASS] %s\n", name);
+    } else {
+        printf("[FAIL] %s\n", name);
+    }
+}
 
 #define EXPECT_TRUE(cond) do { \
     if (!(cond)) { \
@@ -4565,20 +4611,28 @@ static void test_spark_last2_cells_kernels() {
 
         ink::launch_dflash2_block_attn(
             dq, dk, dv, dkc, dvc, dout_ref, anchor, nullptr, blk, cap, win, n_heads, n_kv, hd, st, dsplit);
-        ink::launch_dflash2_block_attn_fp8_tc(
-            dq, dk, dv, dkc_fp8, dvc_fp8, dkc_sc, dvc_sc, dout_fp8,
-            anchor, nullptr, nullptr, blk, 1, cap, win, n_heads, n_kv, hd, dsplit, st);
         CHECK_CUDA_TEST(cudaStreamSynchronize(st));
 
         std::vector<__nv_bfloat16> href_1((size_t)blk * n_heads * hd), hgot_1((size_t)blk * n_heads * hd);
         CHECK_CUDA_TEST(cudaMemcpy(href_1.data(), dout_ref, href_1.size() * 2, cudaMemcpyDeviceToHost));
-        CHECK_CUDA_TEST(cudaMemcpy(hgot_1.data(), dout_fp8, hgot_1.size() * 2, cudaMemcpyDeviceToHost));
-        double dot1 = 0.0, nr1 = 0.0, ng1 = 0.0;
+        double nr1 = 0.0;
         for (size_t i = 0; i < href_1.size(); ++i) {
-            double a = __bfloat162float(href_1[i]), b = __bfloat162float(hgot_1[i]);
-            dot1 += a * b; nr1 += a * a; ng1 += b * b;
+            double a = __bfloat162float(href_1[i]);
+            nr1 += a * a;
         }
-        EXPECT_TRUE(dot1 / (std::sqrt(nr1) * std::sqrt(ng1) + 1e-12) > 0.995);
+        if (test_device_has_fp8_tc()) {
+            ink::launch_dflash2_block_attn_fp8_tc(
+                dq, dk, dv, dkc_fp8, dvc_fp8, dkc_sc, dvc_sc, dout_fp8,
+                anchor, nullptr, nullptr, blk, 1, cap, win, n_heads, n_kv, hd, dsplit, st);
+            CHECK_CUDA_TEST(cudaStreamSynchronize(st));
+            CHECK_CUDA_TEST(cudaMemcpy(hgot_1.data(), dout_fp8, hgot_1.size() * 2, cudaMemcpyDeviceToHost));
+            double dot1 = 0.0, ng1 = 0.0;
+            for (size_t i = 0; i < href_1.size(); ++i) {
+                double a = __bfloat162float(href_1[i]), b = __bfloat162float(hgot_1[i]);
+                dot1 += a * b; ng1 += b * b;
+            }
+            EXPECT_TRUE(dot1 / (std::sqrt(nr1) * std::sqrt(ng1) + 1e-12) > 0.995);
+        }
 
         ink::launch_dflash2_block_attn_bf16_tc(
             dq, dk, dv, dkc, dvc, dout_fp8,
@@ -4592,9 +4646,6 @@ static void test_spark_last2_cells_kernels() {
         }
         EXPECT_TRUE(dot1_bf / (std::sqrt(nr1) * std::sqrt(ng1_bf) + 1e-12) > 0.9999);
 
-        ink::launch_dflash2_block_attn_fp8_tc(
-            dq, dk, dv, dkc_fp8, dvc_fp8, dkc_sc, dvc_sc, dout_fp8,
-            0, dslots, danchors, blk, B_seq, cap, win, n_heads, n_kv, hd, dsplit, st);
         for (int b = 0; b < B_seq; ++b) {
             ink::launch_dflash2_block_attn(
                 dq + (size_t)b * blk * n_heads * hd,
@@ -4609,13 +4660,24 @@ static void test_spark_last2_cells_kernels() {
 
         std::vector<__nv_bfloat16> href_b(hq.size()), hgot_b(hq.size());
         CHECK_CUDA_TEST(cudaMemcpy(href_b.data(), dout_ref, href_b.size() * 2, cudaMemcpyDeviceToHost));
-        CHECK_CUDA_TEST(cudaMemcpy(hgot_b.data(), dout_fp8, hgot_b.size() * 2, cudaMemcpyDeviceToHost));
-        double dotb = 0.0, nrb = 0.0, ngb = 0.0;
+        double nrb = 0.0;
         for (size_t i = 0; i < href_b.size(); ++i) {
-            double a = __bfloat162float(href_b[i]), b = __bfloat162float(hgot_b[i]);
-            dotb += a * b; nrb += a * a; ngb += b * b;
+            double a = __bfloat162float(href_b[i]);
+            nrb += a * a;
         }
-        EXPECT_TRUE(dotb / (std::sqrt(nrb) * std::sqrt(ngb) + 1e-12) > 0.995);
+        if (test_device_has_fp8_tc()) {
+            ink::launch_dflash2_block_attn_fp8_tc(
+                dq, dk, dv, dkc_fp8, dvc_fp8, dkc_sc, dvc_sc, dout_fp8,
+                0, dslots, danchors, blk, B_seq, cap, win, n_heads, n_kv, hd, dsplit, st);
+            CHECK_CUDA_TEST(cudaStreamSynchronize(st));
+            CHECK_CUDA_TEST(cudaMemcpy(hgot_b.data(), dout_fp8, hgot_b.size() * 2, cudaMemcpyDeviceToHost));
+            double dotb = 0.0, ngb = 0.0;
+            for (size_t i = 0; i < href_b.size(); ++i) {
+                double a = __bfloat162float(href_b[i]), b = __bfloat162float(hgot_b[i]);
+                dotb += a * b; ngb += b * b;
+            }
+            EXPECT_TRUE(dotb / (std::sqrt(nrb) * std::sqrt(ngb) + 1e-12) > 0.995);
+        }
 
         ink::launch_dflash2_block_attn_bf16_tc(
             dq, dk, dv, dkc, dvc, dout_fp8,
@@ -5249,7 +5311,7 @@ static void test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head() {
         CHECK_CUDA_TEST(cudaFree(d_q));
     }
 
-    {
+    if (test_device_is_blackwell()) {
         for (int T : {8, 64, 192}) {
             const int D = 512;
             const int inter = 384;
@@ -5402,15 +5464,15 @@ int main() {
     run_test("test_spark_attn_prefill_inline_rel_parity", test_spark_attn_prefill_inline_rel_parity);
     run_test("test_sampled_verify_extract_and_tp2_parity", test_sampled_verify_extract_and_tp2_parity);
     run_test("test_blackwell_fa2_prefill_parity", test_blackwell_fa2_prefill_parity);
-    run_test("test_blackwell_mxfp8_quant_and_matmul_parity", test_blackwell_mxfp8_quant_and_matmul_parity);
+    run_blackwell_test("test_blackwell_mxfp8_quant_and_matmul_parity", test_blackwell_mxfp8_quant_and_matmul_parity);
     run_test("test_blackwell_fused_loop_ctrl_and_multiq_attn_res_parity", test_blackwell_fused_loop_ctrl_and_multiq_attn_res_parity);
-    run_test("test_blackwell_moe_nvfp4_tc_prefill_parity", test_blackwell_moe_nvfp4_tc_prefill_parity);
-    run_test("test_blackwell_moe_mxfp8_tc_prefill_parity", test_blackwell_moe_mxfp8_tc_prefill_parity);
-    run_test("test_blackwell_fused_mxfp8_epilogue_parity", test_blackwell_fused_mxfp8_epilogue_parity);
+    run_blackwell_test("test_blackwell_moe_nvfp4_tc_prefill_parity", test_blackwell_moe_nvfp4_tc_prefill_parity);
+    run_blackwell_test("test_blackwell_moe_mxfp8_tc_prefill_parity", test_blackwell_moe_mxfp8_tc_prefill_parity);
+    run_blackwell_test("test_blackwell_fused_mxfp8_epilogue_parity", test_blackwell_fused_mxfp8_epilogue_parity);
     run_test("test_sampled_verify_topk_and_block_verify_cuda", test_sampled_verify_topk_and_block_verify_cuda);
     run_test("test_dflash2_topk16_full_vocab_200k", test_dflash2_topk16_full_vocab_200k);
     run_test("test_batched_conv_state_rollback_kernel", test_batched_conv_state_rollback_kernel);
-    run_test("test_blackwell_moe_nvfp4_tc_bm16_parity", test_blackwell_moe_nvfp4_tc_bm16_parity);
+    run_blackwell_test("test_blackwell_moe_nvfp4_tc_bm16_parity", test_blackwell_moe_nvfp4_tc_bm16_parity);
     run_test("test_bf16x_lm_head_cuda_parity", test_bf16x_lm_head_cuda_parity);
     run_test("test_dflash2_keyed_select_and_preconf_cuda", test_dflash2_keyed_select_and_preconf_cuda);
     run_test("test_gpu_block_verify_kernel_cuda", test_gpu_block_verify_kernel_cuda);
@@ -5426,6 +5488,6 @@ int main() {
     run_test("test_sampled_verify_extract_sparse_dry_fp32_bf16_tp2", test_sampled_verify_extract_sparse_dry_fp32_bf16_tp2);
     run_test("test_batched_fp8_attn_overlay_and_nvfp4_grid_parity", test_batched_fp8_attn_overlay_and_nvfp4_grid_parity);
     run_test("test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head", test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head);
-    printf("CUDA DFlash2 tests: %d passed, %d failed\n", g_passed, g_failed);
+    printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

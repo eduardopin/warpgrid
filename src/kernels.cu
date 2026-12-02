@@ -56,8 +56,34 @@ __device__ __forceinline__ float block_reduce_sum(float v) {
     return v;
 }
 
-// Hardware Blackwell PTX: unpack 1 byte (2 x E2M1) -> float2
+static bool device_has_fp8_tc() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            cached = (maj > 8 || (maj == 8 && min >= 9)) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached != 0;
+}
+
+__device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t n) {
+    uint32_t sign = (n & 8u) << 28;
+    uint32_t mag3 = n & 7u;
+    uint32_t e = mag3 >> 1;
+    uint32_t m = mag3 & 1u;
+    uint32_t bits = (e == 0u) ? (m ? 0x3F000000u : 0u)
+                              : (((e + 126u) << 23) | (m << 22));
+    return __uint_as_float(sign | bits);
+}
+
+// Hardware Blackwell PTX (sm_100+) or portable bit-exact ALU unpack (sm_80..sm_89): 1 byte (2 x E2M1) -> float2
 __device__ __forceinline__ float2 e2m1x2_to_f32x2(uint32_t byte_val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint32_t h2;
     asm("{\n\t"
         ".reg .b8 b;\n\t"
@@ -66,6 +92,10 @@ __device__ __forceinline__ float2 e2m1x2_to_f32x2(uint32_t byte_val) {
         "}"
         : "=r"(h2) : "r"(byte_val));
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+    return make_float2(e2m1_nibble_to_f32(byte_val & 0xFu),
+                       e2m1_nibble_to_f32((byte_val >> 4) & 0xFu));
+#endif
 }
 
 // Fast E4M3FN byte -> float via hardware __nv_cvt_fp8_to_halfraw
@@ -1560,6 +1590,7 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 __device__ __forceinline__ void mma_m16n8k32_e4m3(
     float* d, const uint32_t* a, const uint32_t* b, const float* c)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
@@ -1567,6 +1598,10 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]),
           "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+#else
+    (void)d; (void)a; (void)b; (void)c;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ float fast_tanhf(float x) {
@@ -7812,7 +7847,7 @@ void launch_attention(
     int qrgs_stride,
     uint8_t* out_fp8, uint8_t* out_scale_swiz)
 {
-    if (T >= 1 && T <= 10 && head_dim == 128 && n_heads == n_kv_heads * 3 &&
+    if (device_has_fp8_tc() && T >= 1 && T <= 10 && head_dim == 128 && n_heads == n_kv_heads * 3 &&
         k_cache_fp8 != nullptr && v_cache_fp8 != nullptr &&
         split_scratch != nullptr && qrgs_stride == 0 &&
         (is_local || block_table != nullptr)) {
@@ -11002,8 +11037,17 @@ __global__ void quantize_bf16_to_mxfp8_rowwise_kernel(
 }
 
 __device__ __forceinline__ void red_global_add_v4_bf16x2(__nv_bfloat16* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};"
                  :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(ptr);
+    uint32_t words[4] = {v.x, v.y, v.z, v.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        atomicAdd(p2 + i, *reinterpret_cast<const __nv_bfloat162*>(&words[i]));
+    }
+#endif
 }
 
 template <int TID_A, int TID_B>
@@ -11013,6 +11057,7 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
@@ -11022,6 +11067,12 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
           "r"(b0), "r"(b1),
           "r"(sfa), "h"((uint16_t)0), "h"((uint16_t)TID_A),
           "r"(sfb), "h"((uint16_t)0), "h"((uint16_t)TID_B));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
+    __trap();
+#endif
 }
 
 template <int BYTE_ID, int TID_A, int TID_B>
@@ -11031,6 +11082,7 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb)
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
@@ -11040,6 +11092,12 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
           "r"(b0), "r"(b1),
           "r"(sfa), "h"((uint16_t)BYTE_ID), "h"((uint16_t)TID_A),
           "r"(sfb), "h"((uint16_t)BYTE_ID), "h"((uint16_t)TID_B));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
+    __trap();
+#endif
 }
 
 template <int BM>
@@ -15448,7 +15506,7 @@ void launch_attention_batch_verify(
 {
     if (head_dim == 128 && n_heads == n_kv_heads * 3 && B * L <= kSampledVerifyMaxRows && L <= 8 && split_scratch != nullptr) {
         static const bool disable_fp8_tc = (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
-        if (!disable_fp8_tc && !is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr && block_tables != nullptr) {
+        if (device_has_fp8_tc() && !disable_fp8_tc && !is_local && k_cache_fp8_pool != nullptr && v_cache_fp8_pool != nullptr && block_tables != nullptr) {
             set_attn_fp8_tc_carveout();
             int nblocks = max(1, n_kv_heads * B);
             int num_splits = max(1, min(12, (144 + nblocks - 1) / nblocks));

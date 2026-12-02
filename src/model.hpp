@@ -322,6 +322,10 @@ public:
     bool dense_nvfp4 = false;
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
+    bool has_blackwell_tc = false;
+    bool has_fp8_tc = false;
+    int gpu_cc_major = 0;
+    int gpu_cc_minor = 0;
     double kv_budget_gb = 0.0;
     bool profile_stages = false;
 

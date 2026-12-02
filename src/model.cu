@@ -90,49 +90,70 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     }
     st.open(model_dir + "/model-00001-of-00001.safetensors");
 
+    int cuda_dev = 0;
+    CHECK_CUDA(cudaGetDevice(&cuda_dev));
+    CHECK_CUDA(cudaDeviceGetAttribute(&gpu_cc_major, cudaDevAttrComputeCapabilityMajor, cuda_dev));
+    CHECK_CUDA(cudaDeviceGetAttribute(&gpu_cc_minor, cudaDevAttrComputeCapabilityMinor, cuda_dev));
+    has_blackwell_tc = (gpu_cc_major >= 10);
+    has_fp8_tc = (gpu_cc_major > 8) || (gpu_cc_major == 8 && gpu_cc_minor >= 9);
+    if (!has_blackwell_tc) {
+        if (head_nvfp4 || draft_nvfp4 || dense_nvfp4 || moe_nvfp4) {
+            fprintf(stderr, "[warpgrid] GPU sm_%d%d lacks Blackwell FP4/MXFP8 Tensor Cores; disabling NVFP4 fast paths\n",
+                    gpu_cc_major, gpu_cc_minor);
+        }
+        head_nvfp4 = false;
+        draft_nvfp4 = false;
+        dense_nvfp4 = false;
+        moe_nvfp4 = false;
+    }
+
     CHECK_CUDA(cudaStreamCreate(&stream));
     CHECK_CUBLAS(cublasCreate(&cublas));
     CHECK_CUBLAS(cublasSetStream(cublas, stream));
-    CHECK_CUBLAS(cublasLtCreate(&cublas_lt));
-    CHECK_CUBLAS(cublasLtMatmulDescCreate(&fp4_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    {
-        cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
-        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+    if (has_blackwell_tc) {
+        CHECK_CUBLAS(cublasLtCreate(&cublas_lt));
+        CHECK_CUBLAS(cublasLtMatmulDescCreate(&fp4_op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        {
+            cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+            cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(fp4_op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+        }
+        CHECK_CUBLAS(cublasLtMatmulDescCreate(&dense_mxfp8_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        {
+            cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+            cublasLtMatmulMatrixScale_t sm8 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)));
+        }
+        d_lt_workspace = alloc_gpu(lt_workspace_bytes);
     }
-    CHECK_CUBLAS(cublasLtMatmulDescCreate(&dense_mxfp8_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-    {
-        cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
-        cublasLtMatmulMatrixScale_t sm8 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(dense_mxfp8_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)));
-    }
-    d_lt_workspace = alloc_gpu(lt_workspace_bytes);
     CHECK_CUDA(cudaEventCreateWithFlags(&moe_start_ev, cudaEventDisableTiming));
     for (int s = 0; s < kMoeStreams; ++s) {
         CHECK_CUDA(cudaStreamCreateWithFlags(&moe_streams[s], cudaStreamNonBlocking));
         CHECK_CUDA(cudaEventCreateWithFlags(&moe_done_ev[s], cudaEventDisableTiming));
         CHECK_CUBLAS(cublasCreate(&moe_cublas[s]));
         CHECK_CUBLAS(cublasSetStream(moe_cublas[s], moe_streams[s]));
-        CHECK_CUBLAS(cublasLtMatmulDescCreate(&moe_fp4_desc[s], CUBLAS_COMPUTE_32F, CUDA_R_32F));
-        cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
-        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
-        CHECK_CUBLAS(cublasLtMatmulDescCreate(&moe_mxfp8_desc[s], CUBLAS_COMPUTE_32F, CUDA_R_32F));
-        cublasLtMatmulMatrixScale_t sm8 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)));
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)));
-        d_moe_lt_ws[s] = alloc_gpu(moe_lt_ws_bytes);
+        if (has_blackwell_tc) {
+            CHECK_CUBLAS(cublasLtMatmulDescCreate(&moe_fp4_desc[s], CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
+            cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_fp4_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm)));
+            CHECK_CUBLAS(cublasLtMatmulDescCreate(&moe_mxfp8_desc[s], CUBLAS_COMPUTE_32F, CUDA_R_32F));
+            cublasLtMatmulMatrixScale_t sm8 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm8, sizeof(sm8)));
+            CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(moe_mxfp8_desc[s], CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm8, sizeof(sm8)));
+            d_moe_lt_ws[s] = alloc_gpu(moe_lt_ws_bytes);
+        }
     }
 
     std::vector<uint8_t> scratch;
@@ -311,7 +332,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             }
 
             lw.qrgs_pad = ((qrgs_dim + 127) / 128) * 128;
-            if ((D % 128) == 0 && (kv_dim % 128) == 0 && (q_dim % 128) == 0) {
+            if (has_blackwell_tc && (D % 128) == 0 && (kv_dim % 128) == 0 && (q_dim % 128) == 0) {
                 lw.w_qrgs_mxfp8 = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * D);
                 lw.w_qrgs_mxfp8_sc = (uint8_t*)alloc_gpu((size_t)lw.qrgs_pad * (D / 32));
                 launch_quantize_bf16_to_mxfp8(lw.w_qrgs, lw.w_qrgs_mxfp8, lw.w_qrgs_mxfp8_sc, qrgs_dim, lw.qrgs_pad, D, stream);
@@ -509,12 +530,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
             int inter = tp.inter_local;
-            size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
-            size_t s2_bytes  = (size_t)E * D * (inter / 16);
-            lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
-            lw.w2_scale_swiz  = (uint8_t*)alloc_gpu(s2_bytes);
-            launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
-            launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
+            if (has_blackwell_tc) {
+                size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
+                size_t s2_bytes  = (size_t)E * D * (inter / 16);
+                lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
+                lw.w2_scale_swiz  = (uint8_t*)alloc_gpu(s2_bytes);
+                launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
+                launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
+            }
 
             std::vector<float> h_a13(E), h_a2(E);
             float h_d13 = 1.0f, h_d2 = 1.0f;
@@ -572,12 +595,14 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             CHECK_CUDA(cudaMemcpy(lw.w13_denom, &h_denom, sizeof(float), cudaMemcpyHostToDevice));
             CHECK_CUDA(cudaMemcpy(lw.w2_amax, h_ones.data(), (size_t)E * sizeof(float), cudaMemcpyHostToDevice));
             CHECK_CUDA(cudaMemcpy(lw.w2_denom, &h_denom, sizeof(float), cudaMemcpyHostToDevice));
-            size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
-            size_t s2_bytes  = (size_t)E * D * (inter / 16);
-            lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
-            lw.w2_scale_swiz  = (uint8_t*)alloc_gpu(s2_bytes);
-            launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
-            launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
+            if (has_blackwell_tc) {
+                size_t s13_bytes = (size_t)E * (2 * inter) * (D / 16);
+                size_t s2_bytes  = (size_t)E * D * (inter / 16);
+                lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
+                lw.w2_scale_swiz  = (uint8_t*)alloc_gpu(s2_bytes);
+                launch_swizzle_nvfp4_scales(lw.w13_scale, lw.w13_scale_swiz, E, 2 * inter, D / 16, stream);
+                launch_swizzle_nvfp4_scales(lw.w2_scale,  lw.w2_scale_swiz,  E, D, inter / 16, stream);
+            }
             lw.h_w13_gscale.assign(E, 1.0f / 128.0f);
             lw.h_w2_gscale.assign(E, 1.0f / 128.0f);
             lw.is_mxfp8 = false;
@@ -585,7 +610,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             int E = cfg.n_routed_experts;
             int D = cfg.hidden_size;
             int inter = tp.inter_local;
-            if (((2 * inter) % 128 == 0) && (D % 128 == 0) && ((D / 32) % 4 == 0) && ((inter / 32) % 4 == 0)) {
+            if (has_blackwell_tc && ((2 * inter) % 128 == 0) && (D % 128 == 0) && ((D / 32) % 4 == 0) && ((inter / 32) % 4 == 0)) {
                 size_t s13_bytes = (size_t)E * (2 * inter) * (D / 32);
                 size_t s2_bytes  = (size_t)E * D * (inter / 32);
                 lw.w13_scale_swiz = (uint8_t*)alloc_gpu(s13_bytes);
@@ -1252,7 +1277,7 @@ void Inkling2Model::run_moe_grouped_prefill(
 
     static const bool disable_fused_tc = (getenv("WARPGRID_MOE_NO_FUSED_TC") != nullptr && atoi(getenv("WARPGRID_MOE_NO_FUSED_TC")) != 0);
     static const int bm16_min_t = (getenv("WARPGRID_MOE_BM16_MIN_T") != nullptr) ? atoi(getenv("WARPGRID_MOE_BM16_MIN_T")) : 16;
-    if (!disable_fused_tc && T >= bm16_min_t && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
+    if (has_blackwell_tc && !disable_fused_tc && T >= bm16_min_t && E <= 128 && (D % 128) == 0 && (inter % 64) == 0) {
         uint8_t* act_q = reinterpret_cast<uint8_t*>(d_moe_act_bf16);
         uint8_t* act_sc = act_q + (size_t)T * K * inter;
         if (lw.is_mxfp8) {
@@ -1337,7 +1362,7 @@ void Inkling2Model::run_moe_grouped_prefill(
         const int32_t* idx_e = d_exp_tok_idx + off;
         const float* wt_e = d_exp_gammas + off;
 
-        if (!lw.is_mxfp8 && M >= 16) {
+        if (has_blackwell_tc && !lw.is_mxfp8 && M >= 16) {
             int M_pad = ((M + 15) / 16) * 16;
             const uint8_t* w13_e = lw.w13_weight + (size_t)e * (2 * inter) * (D / 2);
             const uint8_t* s13_e = lw.w13_scale_swiz + (size_t)e * (2 * inter) * (D / 16);
@@ -1352,7 +1377,7 @@ void Inkling2Model::run_moe_grouped_prefill(
             launch_scatter_add_bf16_to_fp32(d_exp_down_s[s], idx_e, d_moe_out_fp32, M, D, st_e);
             continue;
         }
-        if (lw.is_mxfp8 && lw.w13_scale_swiz && lw.w2_scale_swiz && M >= 16) {
+        if (has_blackwell_tc && lw.is_mxfp8 && lw.w13_scale_swiz && lw.w2_scale_swiz && M >= 16) {
             int M_pad = ((M + 15) / 16) * 16;
             const uint8_t* w13_e = lw.w13_weight + (size_t)e * (2 * inter) * D;
             const uint8_t* s13_e = lw.w13_scale_swiz + (size_t)e * (2 * inter) * (D / 32);
