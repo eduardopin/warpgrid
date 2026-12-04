@@ -22,25 +22,6 @@
 #include <utility>
 #include <vector>
 
-// Hint transparent huge pages (2 MiB) for a large weight region: it only sets a VMA flag (no I/O, no
-// extra load time) and cuts 4 KiB TLB misses when the CPU tier streams experts from mmap/RAM.
-// Best effort: regions < 2 MiB are skipped and errors (THP disabled, non-Linux) are ignored.
-inline void warpgrid_advise_hugepage(const void* addr, size_t len) noexcept {
-#if defined(MADV_HUGEPAGE)
-    constexpr size_t kHugeBytes = static_cast<size_t>(2) << 20;
-    if (addr == nullptr || len < kHugeBytes) return;
-    const long pg = ::sysconf(_SC_PAGESIZE);
-    const uintptr_t page = (pg > 0) ? static_cast<uintptr_t>(pg) : static_cast<uintptr_t>(4096);
-    const uintptr_t start = (reinterpret_cast<uintptr_t>(addr) + page - 1) & ~(page - 1);
-    const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + len) & ~(page - 1);
-    if (end <= start || end - start < kHugeBytes) return;
-    (void)::madvise(reinterpret_cast<void*>(start), end - start, MADV_HUGEPAGE);
-#else
-    (void)addr;
-    (void)len;
-#endif
-}
-
 struct TensorMeta {
     std::string dtype;
     std::vector<int64_t> shape;
@@ -152,8 +133,6 @@ class SafetensorsFile {
         void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (mapped == MAP_FAILED) {
             mapped = nullptr;
-        } else {
-            warpgrid_advise_hugepage(mapped, file_size);
         }
 
         std::string hbuf;

@@ -789,7 +789,6 @@ public:
                     ram_pool_pinned_ = nullptr;
                     cudaGetLastError();
                     ram_pool_.resize(total_ram_bytes);
-                    warpgrid_advise_hugepage(ram_pool_.data(), ram_pool_.size());  // pageable fallback: THP
                 } else {
                     int device = 0;
                     int can_map = 0;

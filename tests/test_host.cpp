@@ -2082,15 +2082,6 @@ static void test_calibration_median_rejects_spike() {
     EXPECT_TRUE(ink::calibration_median(nullptr, 0) == 0.0);
 }
 
-static void test_advise_hugepage_is_safe() {
-    // Best-effort hint: must never crash or alter data, for small, unaligned and large regions.
-    std::vector<uint8_t> big((4u << 20) + 123, 0x5a);
-    warpgrid_advise_hugepage(big.data() + 1, big.size() - 1);
-    warpgrid_advise_hugepage(big.data(), 4096);
-    warpgrid_advise_hugepage(nullptr, 1u << 30);
-    EXPECT_TRUE(big[0] == 0x5a && big[big.size() / 2] == 0x5a && big.back() == 0x5a);
-}
-
 static void test_paged_kv_block_budgeting() {
     const int max_seq = 262144;
     const int max_blocks_per_seq = (max_seq + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
@@ -6578,7 +6569,6 @@ int main() {
     run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
     run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);
     run_test("test_calibration_median_rejects_spike", test_calibration_median_rejects_spike);
-    run_test("test_advise_hugepage_is_safe", test_advise_hugepage_is_safe);
     run_test("test_paged_kv_block_budgeting", test_paged_kv_block_budgeting);
     run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
     run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);

@@ -1424,11 +1424,6 @@ public:
         void* m = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed: " + path);
-#ifdef MADV_HUGEPAGE
-        // Advisory only (fewer TLB misses on the weight stream where the kernel/FS supports file THP); the
-        // mapping stays lazy (no MAP_POPULATE / prefetch), so load time is unchanged. Failure is ignored.
-        (void)::madvise(m, size_, MADV_HUGEPAGE);
-#endif
         base_ = static_cast<const uint8_t*>(m);
         try {
             parse();
