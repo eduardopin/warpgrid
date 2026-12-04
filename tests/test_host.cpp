@@ -3,6 +3,7 @@
 #include "../src/config.hpp"
 #include "../src/qwen4_config.hpp"
 #include "../src/dashboard_html.hpp"
+#include "../src/cpu_moe.hpp"
 #include "../src/json.hpp"
 #include "../src/prefix_cache.hpp"
 #include "../src/safetensors.hpp"
@@ -3258,6 +3259,90 @@ static void test_utf8_stream_prefix_buffering() {
     EXPECT_TRUE(pending.empty());
 }
 
+static void test_cpu_moe_i16_q3_q2_parity() {
+    auto run_case = [&](int K, bool with_outliers) {
+        const int n_grp = K / 64;
+        std::vector<uint8_t> lo0(K / 4), lo1(K / 4), hi0(K / 8), hi1(K / 8);
+        std::vector<uint16_t> sc0(n_grp), mn0(n_grp), sc1(n_grp), mn1(n_grp);
+        uint32_t state = with_outliers ? 0x9E3779B9u : 0x12345678u;
+        auto next_u32 = [&]() -> uint32_t {
+            state = state * 1664525u + 1013904223u;
+            return state;
+        };
+        auto f32_to_f16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            uint32_t sign = (u >> 16) & 0x8000u;
+            int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = (u >> 13) & 0x3FFu;
+            if (exp <= 0) return static_cast<uint16_t>(sign);
+            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+        };
+        for (auto& b : lo0) b = static_cast<uint8_t>(next_u32() & 0xFFu);
+        for (auto& b : lo1) b = static_cast<uint8_t>(next_u32() & 0xFFu);
+        for (auto& b : hi0) b = static_cast<uint8_t>(next_u32() & 0xFFu);
+        for (auto& b : hi1) b = static_cast<uint8_t>(next_u32() & 0xFFu);
+        for (int g = 0; g < n_grp; ++g) {
+            sc0[g] = f32_to_f16(0.02f + 0.005f * ((g % 4) + 1));
+            mn0[g] = f32_to_f16(-0.15f + 0.03f * (g % 4));
+            sc1[g] = f32_to_f16(0.015f + 0.006f * ((g % 4) + 1));
+            mn1[g] = f32_to_f16(-0.12f + 0.04f * (g % 4));
+        }
+        std::vector<float> x(K), gsum(n_grp, 0.0f);
+        for (int i = 0; i < K; ++i) {
+            float v = static_cast<float>(static_cast<int32_t>(next_u32() & 0xFFFFu) - 32768) / 32768.0f;
+            if (with_outliers && (i % 64) == 7) v = (i & 64) ? 50.0f : -45.0f;
+            x[i] = v;
+            gsum[i >> 6] += v;
+        }
+
+        std::vector<int16_t> xq(K);
+        std::vector<float> xsc(n_grp);
+        ink::cpu_detail::quantize_act_g64_i16(x.data(), K, xq.data(), xsc.data());
+
+        float q3_ref0 = 0.0f, q3_ref1 = 0.0f;
+        ink::cpu_detail::dot_q3_rows2(
+            lo0.data(), hi0.data(), sc0.data(), mn0.data(),
+            lo1.data(), hi1.data(), sc1.data(), mn1.data(),
+            x.data(), gsum.data(), K, q3_ref0, q3_ref1);
+
+        float q2_ref0 = 0.0f, q2_ref1 = 0.0f;
+        ink::cpu_detail::dot_q2_rows2(
+            lo0.data(), sc0.data(), mn0.data(),
+            lo1.data(), sc1.data(), mn1.data(),
+            x.data(), gsum.data(), K, q2_ref0, q2_ref1);
+
+#if defined(__AVX2__)
+        float q3_i16_0 = 0.0f, q3_i16_1 = 0.0f;
+        ink::cpu_detail::dot_q3_rows2_i16(
+            lo0.data(), hi0.data(), sc0.data(), mn0.data(),
+            lo1.data(), hi1.data(), sc1.data(), mn1.data(),
+            xq.data(), xsc.data(), gsum.data(), K, q3_i16_0, q3_i16_1);
+        const float tol = with_outliers ? 5e-3f : 1e-3f;
+        EXPECT_TRUE(std::fabs(q3_ref0 - q3_i16_0) < tol);
+        EXPECT_TRUE(std::fabs(q3_ref1 - q3_i16_1) < tol);
+
+        float q2_i16_0 = 0.0f, q2_i16_1 = 0.0f;
+        ink::cpu_detail::dot_q2_rows2_i16(
+            lo0.data(), sc0.data(), mn0.data(),
+            lo1.data(), sc1.data(), mn1.data(),
+            xq.data(), xsc.data(), gsum.data(), K, q2_i16_0, q2_i16_1);
+        EXPECT_TRUE(std::fabs(q2_ref0 - q2_i16_0) < tol);
+        EXPECT_TRUE(std::fabs(q2_ref1 - q2_i16_1) < tol);
+#endif
+    };
+    run_case(256, false);
+    run_case(2048, false);
+    run_case(2048, true);
+
+    // Verify P-core auto-detection does not produce duplicates or out-of-range IDs
+    auto pcores = ink::cpu_detail::detect_physical_p_cores();
+    for (size_t i = 1; i < pcores.size(); ++i) {
+        EXPECT_TRUE(pcores[i] > pcores[i - 1]);
+    }
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3320,6 +3405,7 @@ int main() {
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
+    run_test("test_cpu_moe_i16_q3_q2_parity", test_cpu_moe_i16_q3_q2_parity);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

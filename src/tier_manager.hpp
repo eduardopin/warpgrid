@@ -732,21 +732,22 @@ public:
         cudaStreamSynchronize(stream);
         double h2d_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
 
-        // Measure CPU 1-expert at M=1 and M=4 (warmed to exclude cold mmap page faults and first thread wakeup!)
+        // Measure CPU 1-expert at M=1 across distinct experts (busting L3 cache to measure true DRAM bandwidth!)
+        // and M=4 (warmed to exclude cold mmap page faults and first thread wakeup).
         std::vector<uint8_t> fb;
-        ExpertWeightView vw = get_cpu_expert_view(0, 0, fb);
-        for (int w = 0; w < 2; ++w) {
-            cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+        const int n_cal = std::min(E_, 16);
+        for (int e = 0; e < n_cal; ++e) {
+            ExpertWeightView vw_w = get_cpu_expert_view(0, e, fb);
+            cpu_exec_->run_single_expert(vw_w, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
         }
-        double m1_samples[5];
-        for (int r = 0; r < 5; ++r) {
-            auto c0 = std::chrono::steady_clock::now();
-            cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
-            m1_samples[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        auto c0 = std::chrono::steady_clock::now();
+        for (int e = 0; e < n_cal; ++e) {
+            ExpertWeightView vw_m = get_cpu_expert_view(0, e, fb);
+            cpu_exec_->run_single_expert(vw_m, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
         }
-        std::sort(m1_samples, m1_samples + 5);
-        double cpu_m1_ms = m1_samples[2];
+        double cpu_m1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count() / (double)n_cal;
 
+        ExpertWeightView vw = get_cpu_expert_view(0, 0, fb);
         double m4_samples[3];
         for (int r = 0; r < 3; ++r) {
             auto c1 = std::chrono::steady_clock::now();

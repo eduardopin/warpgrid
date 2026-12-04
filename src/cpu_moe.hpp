@@ -4,10 +4,20 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -161,7 +171,238 @@ inline float hsum256_ps(__m256 v) {
     s = _mm_add_ss(s, shuf);
     return _mm_cvtss_f32(s);
 }
+
+// Unpack 4 bytes of 2-bit packed codes (16 elements in [0..3]) directly into 16 int16 lanes.
+inline __m256i unpack_16x2b_i16(uint32_t lo32, __m128i shuf4, __m256i mul_sh, __m256i mask3) {
+    __m128i b16 = _mm_shuffle_epi8(_mm_cvtsi32_si128(static_cast<int>(lo32)), shuf4);
+    __m256i v16 = _mm256_cvtepu8_epi16(b16);
+    return _mm256_and_si256(_mm256_srli_epi16(_mm256_mullo_epi16(v16, mul_sh), 6), mask3);
+}
+
+// Unpack 2 bytes of 1-bit high flags (16 elements in {0, 4}) directly into 16 int16 lanes.
+inline __m256i unpack_16x1b_bit4_i16(uint16_t hi16, __m256i bitmask16, __m256i four16) {
+    __m256i v = _mm256_set1_epi16(static_cast<short>(hi16));
+    __m256i hit = _mm256_cmpeq_epi16(_mm256_and_si256(v, bitmask16), bitmask16);
+    return _mm256_and_si256(hit, four16);
+}
+
+// Integer-inner-loop AVX2 VPMADDWD Q3_G64 2-row dot product (ZERO floats inside the 64-elem group!).
+// Uses symmetric per-group-64 INT16 activations xq_i16 in [-32767..32767] with scale x_sc64[g],
+// and exact FP32 x_grp_sum[g] for the min-offset term:
+//   - Max partial = 7 * 32767 * 64 = 14.68M << 2^31 (100% overflow-free in int32)
+//   - 15-bit integer fidelity (~1.5e-5 max err vs FP32, >200x tighter than INT8, zero quality loss)
+//   - Deferred horizontal sum (1x hsum256_ps per row) + cache-line-stride prefetch for dual-channel RAM.
+inline void dot_q3_rows2_i16(
+    const uint8_t* lo0, const uint8_t* hi0, const uint16_t* sc0, const uint16_t* mn0,
+    const uint8_t* lo1, const uint8_t* hi1, const uint16_t* sc1, const uint16_t* mn1,
+    const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
+    float& out0, float& out1)
+{
+    const int n_grp = K >> 6;
+    const __m128i shuf4 = _mm_setr_epi8(0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+    const __m256i mul_sh = _mm256_setr_epi16(64,16,4,1, 64,16,4,1, 64,16,4,1, 64,16,4,1);
+    const __m256i mask3 = _mm256_set1_epi16(3);
+    const __m256i four16 = _mm256_set1_epi16(4);
+    const __m256i bitmask16 = _mm256_setr_epi16(
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, static_cast<short>(32768));
+
+    __m256 vacc0 = _mm256_setzero_ps();
+    __m256 vacc1 = _mm256_setzero_ps();
+    float macc0 = 0.0f, macc1 = 0.0f;
+
+    for (int g = 0; g < n_grp; ++g) {
+        if ((g & 3) == 0 && g + 8 < n_grp) {
+            _mm_prefetch(reinterpret_cast<const char*>(lo0 + (g + 8) * 16), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(lo1 + (g + 8) * 16), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(hi0 + (g + 8) * 8), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(hi1 + (g + 8) * 8), _MM_HINT_T0);
+        }
+        const int16_t* xp = xq + g * 64;
+        const uint8_t* lp0 = lo0 + g * 16;
+        const uint8_t* lp1 = lo1 + g * 16;
+        const uint8_t* hp0 = hi0 + g * 8;
+        const uint8_t* hp1 = hi1 + g * 8;
+
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        for (int q = 0; q < 4; ++q) {
+            uint32_t l0 = 0, l1 = 0;
+            uint16_t h0 = 0, h1 = 0;
+            std::memcpy(&l0, lp0 + q * 4, 4);
+            std::memcpy(&l1, lp1 + q * 4, 4);
+            std::memcpy(&h0, hp0 + q * 2, 2);
+            std::memcpy(&h1, hp1 + q * 2, 2);
+            __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + q * 16));
+            __m256i q0 = _mm256_or_si256(
+                unpack_16x2b_i16(l0, shuf4, mul_sh, mask3),
+                unpack_16x1b_bit4_i16(h0, bitmask16, four16));
+            __m256i q1 = _mm256_or_si256(
+                unpack_16x2b_i16(l1, shuf4, mul_sh, mask3),
+                unpack_16x1b_bit4_i16(h1, bitmask16, four16));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(q0, vx));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(q1, vx));
+        }
+
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(fp16_to_f32(sc1[g]) * xsc), vacc1);
+        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
+        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
+    }
+    out0 = hsum256_ps(vacc0) + macc0;
+    out1 = hsum256_ps(vacc1) + macc1;
+}
+
+// Integer-inner-loop AVX2 VPMADDWD Q2_G64 2-row dot product
+inline void dot_q2_rows2_i16(
+    const uint8_t* lo0, const uint16_t* sc0, const uint16_t* mn0,
+    const uint8_t* lo1, const uint16_t* sc1, const uint16_t* mn1,
+    const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
+    float& out0, float& out1)
+{
+    const int n_grp = K >> 6;
+    const __m128i shuf4 = _mm_setr_epi8(0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+    const __m256i mul_sh = _mm256_setr_epi16(64,16,4,1, 64,16,4,1, 64,16,4,1, 64,16,4,1);
+    const __m256i mask3 = _mm256_set1_epi16(3);
+
+    __m256 vacc0 = _mm256_setzero_ps();
+    __m256 vacc1 = _mm256_setzero_ps();
+    float macc0 = 0.0f, macc1 = 0.0f;
+
+    for (int g = 0; g < n_grp; ++g) {
+        if ((g & 3) == 0 && g + 8 < n_grp) {
+            _mm_prefetch(reinterpret_cast<const char*>(lo0 + (g + 8) * 16), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(lo1 + (g + 8) * 16), _MM_HINT_T0);
+        }
+        const int16_t* xp = xq + g * 64;
+        const uint8_t* lp0 = lo0 + g * 16;
+        const uint8_t* lp1 = lo1 + g * 16;
+
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        for (int q = 0; q < 4; ++q) {
+            uint32_t l0 = 0, l1 = 0;
+            std::memcpy(&l0, lp0 + q * 4, 4);
+            std::memcpy(&l1, lp1 + q * 4, 4);
+            __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + q * 16));
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(unpack_16x2b_i16(l0, shuf4, mul_sh, mask3), vx));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(unpack_16x2b_i16(l1, shuf4, mul_sh, mask3), vx));
+        }
+
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(fp16_to_f32(sc1[g]) * xsc), vacc1);
+        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
+        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
+    }
+    out0 = hsum256_ps(vacc0) + macc0;
+    out1 = hsum256_ps(vacc1) + macc1;
+}
 #endif
+
+// Quantize FP32 activation [K] -> symmetric per-group-64 INT16 [-32767..32767] for VPMADDWD Q3/Q2
+inline void quantize_act_g64_i16(const float* x, int K, int16_t* xq, float* x_sc64) {
+    const int n_grp = K >> 6;
+    for (int g = 0; g < n_grp; ++g) {
+        const float* xp = x + g * 64;
+        float amax = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            float a = std::fabs(xp[i]);
+            if (a > amax) amax = a;
+        }
+        float sc = (amax > 1e-12f) ? (amax / 32767.0f) : 0.0f;
+        float inv = (amax > 1e-12f) ? (32767.0f / amax) : 0.0f;
+        x_sc64[g] = sc;
+        int16_t* qp = xq + g * 64;
+        for (int i = 0; i < 64; ++i) {
+            int q = static_cast<int>(std::lrintf(xp[i] * inv));
+            qp[i] = static_cast<int16_t>(std::clamp(q, -32767, 32767));
+        }
+    }
+}
+
+// Detect P-core topology permitted by the process cpuset (sched_getaffinity) on Linux:
+// - returns physical P-core count (optimal thread count for dual-channel RAM without SMT thrashing)
+// - fills `p_core_cpus` with ALL logical CPUs belonging to those P-cores (including SMT siblings,
+//   excluding lower-clock E-cores) so concurrent main-thread DMA/packing never starves a worker!
+inline int detect_p_core_topology(std::vector<int>& p_core_cpus) {
+    p_core_cpus.clear();
+    int num_phys_p_cores = 0;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    bool have_allowed = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    auto read_int = [](const std::string& p, int def) -> int {
+        std::ifstream f(p);
+        int v = def;
+        if (f >> v) return v;
+        return def;
+    };
+    struct CoreEntry { int cpu_id; int pkg; int core; int max_khz; };
+    std::vector<CoreEntry> all;
+    DIR* dir = opendir("/sys/devices/system/cpu");
+    if (dir) {
+        while (dirent* ent = readdir(dir)) {
+            if (std::strncmp(ent->d_name, "cpu", 3) != 0) continue;
+            char* endp = nullptr;
+            long cid = std::strtol(ent->d_name + 3, &endp, 10);
+            if (!endp || *endp != '\0' || cid < 0 || cid >= CPU_SETSIZE) continue;
+            if (have_allowed && !CPU_ISSET(static_cast<int>(cid), &allowed)) continue;
+            std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name;
+            if (read_int(base + "/online", 1) == 0) continue;
+            int pkg = read_int(base + "/topology/physical_package_id", 0);
+            int core = read_int(base + "/topology/core_id", static_cast<int>(cid));
+            int fmax = read_int(base + "/cpufreq/cpuinfo_max_freq", 0);
+            all.push_back({static_cast<int>(cid), pkg, core, fmax});
+        }
+        closedir(dir);
+    }
+    int global_max = 0;
+    for (const auto& e : all) {
+        if (e.max_khz > global_max) global_max = e.max_khz;
+    }
+    std::map<std::pair<int, int>, bool> phys_seen;
+    for (const auto& e : all) {
+        if (global_max <= 0 || e.max_khz <= 0 || e.max_khz >= (global_max * 9) / 10) {
+            p_core_cpus.push_back(e.cpu_id);
+            phys_seen[std::make_pair(e.pkg, e.core)] = true;
+        }
+    }
+    std::sort(p_core_cpus.begin(), p_core_cpus.end());
+    num_phys_p_cores = static_cast<int>(phys_seen.size());
+#endif
+    return num_phys_p_cores;
+}
+
+inline std::vector<int> detect_physical_p_cores() {
+    std::vector<int> cpus;
+    detect_p_core_topology(cpus);
+    return cpus;
+}
+
+// Bind thread to the full physical P-core set (avoids E-core stragglers while letting the OS
+// scheduler route around temporary contention from main-thread DMA or background tasks).
+inline void pin_thread_to_cpus(const std::vector<int>& cpus) {
+#if defined(__linux__)
+    if (cpus.empty()) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    bool any = false;
+    for (int cid : cpus) {
+        if (cid >= 0 && cid < CPU_SETSIZE) {
+            CPU_SET(cid, &set);
+            any = true;
+        }
+    }
+    if (any) {
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+    }
+#else
+    (void)cpus;
+#endif
+}
 
 // 2-row fused Q3_G64 dot product (shares x loads from L1 & defers hsum to 1x per row!).
 inline void dot_q3_rows2(
@@ -357,6 +598,10 @@ inline void dot_nvfp4_rows2(
     };
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        if ((blk & 7) == 0 && blk + 16 < n_blk) {
+            _mm_prefetch(reinterpret_cast<const char*>(w0 + (blk + 16) * 8), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w1 + (blk + 16) * 8), _MM_HINT_T0);
+        }
         const float* xp = x + blk * 16;
         __m256 x_lo = _mm256_loadu_ps(xp);
         __m256 x_hi = _mm256_loadu_ps(xp + 8);
@@ -470,8 +715,12 @@ class CpuMoeExecutor {
         const ExpertWeightView* w = nullptr;
         const float* x_f32 = nullptr;
         const float* x_gsum = nullptr;
+        const int16_t* x_q16 = nullptr;
+        const float* x_sc = nullptr;
         float* act = nullptr;
         const float* a_gsum = nullptr;
+        const int16_t* a_q16 = nullptr;
+        const float* a_sc = nullptr;
         const int32_t* tok_idx = nullptr;
         const float* gammas = nullptr;
         float* out_fp32 = nullptr;
@@ -484,6 +733,7 @@ class CpuMoeExecutor {
     };
 
     std::vector<std::thread> workers_;
+    std::vector<int> pinned_cpus_;
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
     alignas(64) std::atomic<uint64_t> generation_{0};
@@ -519,8 +769,12 @@ class CpuMoeExecutor {
     // Reusable scratch buffers (zero per-expert heap allocation!)
     std::vector<float> x_f32_buf_;
     std::vector<float> x_gsum_buf_;
+    std::vector<int16_t> x_q16_buf_;
+    std::vector<float> x_sc_buf_;
     std::vector<float> act_buf_;
     std::vector<float> a_gsum_buf_;
+    std::vector<int16_t> a_q16_buf_;
+    std::vector<float> a_sc_buf_;
 
     static void exec_phase_range(const WorkItem& it, int tid, int nthreads) {
         const ExpertWeightView& w = *it.w;
@@ -551,12 +805,30 @@ class CpuMoeExecutor {
                     float ag = 0.0f, au = 0.0f;
                     switch (w.kind) {
                         case MoeQuantKind::Q3_G64:
+#if defined(__AVX2__)
+                            if (it.x_q16 && (D & 63) == 0) {
+                                cpu_detail::dot_q3_rows2_i16(
+                                    w.w13_a + rg * lo_D, w.w13_b + rg * hi_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
+                                    w.w13_a + ru * lo_D, w.w13_b + ru * hi_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
+                                    it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                break;
+                            }
+#endif
                             cpu_detail::dot_q3_rows2(
                                 w.w13_a + rg * lo_D, w.w13_b + rg * hi_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
                                 w.w13_a + ru * lo_D, w.w13_b + ru * hi_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
                                 xm, gsm, D, ag, au);
                             break;
                         case MoeQuantKind::Q2_G64:
+#if defined(__AVX2__)
+                            if (it.x_q16 && (D & 63) == 0) {
+                                cpu_detail::dot_q2_rows2_i16(
+                                    w.w13_a + rg * lo_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
+                                    w.w13_a + ru * lo_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
+                                    it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                break;
+                            }
+#endif
                             cpu_detail::dot_q2_rows2(
                                 w.w13_a + rg * lo_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
                                 w.w13_a + ru * lo_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
@@ -605,12 +877,30 @@ class CpuMoeExecutor {
                     float v0 = 0.0f, v1 = 0.0f;
                     switch (w.kind) {
                         case MoeQuantKind::Q3_G64:
+#if defined(__AVX2__)
+                            if (it.a_q16 && (inter & 63) == 0) {
+                                cpu_detail::dot_q3_rows2_i16(
+                                    w.w2_a + r0 * lo_I, w.w2_b + r0 * hi_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
+                                    w.w2_a + r1 * lo_I, w.w2_b + r1 * hi_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
+                                    it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                break;
+                            }
+#endif
                             cpu_detail::dot_q3_rows2(
                                 w.w2_a + r0 * lo_I, w.w2_b + r0 * hi_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
                                 w.w2_a + r1 * lo_I, w.w2_b + r1 * hi_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
                                 am, gsm, inter, v0, v1);
                             break;
                         case MoeQuantKind::Q2_G64:
+#if defined(__AVX2__)
+                            if (it.a_q16 && (inter & 63) == 0) {
+                                cpu_detail::dot_q2_rows2_i16(
+                                    w.w2_a + r0 * lo_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
+                                    w.w2_a + r1 * lo_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
+                                    it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                break;
+                            }
+#endif
                             cpu_detail::dot_q2_rows2(
                                 w.w2_a + r0 * lo_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
                                 w.w2_a + r1 * lo_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
@@ -662,6 +952,9 @@ class CpuMoeExecutor {
     }
 
     void worker_loop(int tid) {
+        if (!pinned_cpus_.empty()) {
+            cpu_detail::pin_thread_to_cpus(pinned_cpus_);
+        }
         uint64_t my_gen = 0;
         while (true) {
             // Brief spin-wait across consecutive layers (~200-400 us) before falling back to CV sleep
@@ -707,6 +1000,9 @@ class CpuMoeExecutor {
     }
 
     void bg_coord_loop() {
+        if (!pinned_cpus_.empty()) {
+            cpu_detail::pin_thread_to_cpus(pinned_cpus_);
+        }
         uint64_t my_gen = 0;
         while (true) {
             int spins = 0;
@@ -742,10 +1038,14 @@ class CpuMoeExecutor {
 
 public:
     explicit CpuMoeExecutor(int threads = 0) {
+        int phys_p = cpu_detail::detect_p_core_topology(pinned_cpus_);
         if (threads <= 0) {
-            unsigned hw = std::thread::hardware_concurrency();
-            // Favor P-cores on hybrid x86 CPUs (e.g. 6 P-cores on 10C/16T) and leave headroom for main thread PCIe DMA
-            threads = (hw >= 12) ? 6 : std::max<int>(1, (int)hw);
+            if (phys_p > 0) {
+                threads = phys_p;
+            } else {
+                unsigned hw = std::thread::hardware_concurrency();
+                threads = (hw >= 12) ? 6 : std::max<int>(1, (int)hw);
+            }
         }
         num_threads_ = std::max(1, threads);
         if (num_threads_ > 1) {
@@ -805,8 +1105,13 @@ public:
     }
 
     void wait_batch_async() {
+        int spins = 0;
         while (bg_busy_.load(std::memory_order_acquire)) {
-            cpu_detail::cpu_pause();
+            if (++spins < 2000) {
+                cpu_detail::cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
 
@@ -842,12 +1147,30 @@ public:
             }
         }
 
+        const bool use_i16_g64 = (w.kind == MoeQuantKind::Q3_G64 || w.kind == MoeQuantKind::Q2_G64) && ((D & 63) == 0);
+        cur_.x_q16 = nullptr;
+        cur_.x_sc = nullptr;
+        if (use_i16_g64) {
+            x_q16_buf_.resize((size_t)M * D);
+            x_sc_buf_.resize((size_t)M * g_D);
+            for (int m = 0; m < M; ++m) {
+                cpu_detail::quantize_act_g64_i16(
+                    x_f32_buf_.data() + (size_t)m * D, D,
+                    x_q16_buf_.data() + (size_t)m * D,
+                    x_sc_buf_.data() + (size_t)m * g_D);
+            }
+            cur_.x_q16 = x_q16_buf_.data();
+            cur_.x_sc = x_sc_buf_.data();
+        }
+
         act_buf_.resize((size_t)M * inter);
         cur_.w = &w;
         cur_.x_f32 = x_f32_buf_.data();
         cur_.x_gsum = x_gsum_buf_.data();
         cur_.act = act_buf_.data();
         cur_.a_gsum = nullptr;
+        cur_.a_q16 = nullptr;
+        cur_.a_sc = nullptr;
         cur_.tok_idx = tok_idx;
         cur_.gammas = gammas;
         cur_.out_fp32 = out_fp32;
@@ -866,6 +1189,18 @@ public:
             for (int j = 0; j < inter; ++j) gs[j >> 6] += am[j];
         }
         cur_.a_gsum = a_gsum_buf_.data();
+        if ((w.kind == MoeQuantKind::Q3_G64 || w.kind == MoeQuantKind::Q2_G64) && ((inter & 63) == 0)) {
+            a_q16_buf_.resize((size_t)M * inter);
+            a_sc_buf_.resize((size_t)M * g_I);
+            for (int m = 0; m < M; ++m) {
+                cpu_detail::quantize_act_g64_i16(
+                    act_buf_.data() + (size_t)m * inter, inter,
+                    a_q16_buf_.data() + (size_t)m * inter,
+                    a_sc_buf_.data() + (size_t)m * g_I);
+            }
+            cur_.a_q16 = a_q16_buf_.data();
+            cur_.a_sc = a_sc_buf_.data();
+        }
         dispatch_phase(1);
     }
 };
