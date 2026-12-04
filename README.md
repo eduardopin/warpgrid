@@ -232,8 +232,8 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 | `--max-seq-len <int>` | `32768` | Max context length per slot (`139264` for ~136K/slot) |
 | `--max-chunk <int>` | `512` | Max prefill chunk size (`4096` recommended on M5 Max / CUDA; `512` on 16 GB Macs) |
 | `--kv-int4` | `false` | Opt-in [SealKV](https://arxiv.org/abs/2612.02036)-style `INT4 + BMS` (16-token Block-Mean Subtraction) paged global KV cache on Apple Metal (`1.88×` smaller KV, native `--ssd-cache` support) |
-| `--ssd-cache <dir>` | *(off)* | Persistent NVMe `RadixPrefixCache` directory (supports FP8 and `--kv-int4` on Metal, plus CUDA) |
-| `--ssd-cache-gb <float>` | `16` | Max disk quota in GiB for `--ssd-cache` |
+| `--ssd-cache <dir>[,<dir2>,...]` | *(off)* | Persistent NVMe `RadixPrefixCache` directory (supports FP8 and `--kv-int4` on Metal, plus CUDA). A comma-separated list (e.g. `/mnt/nvme0/wg,/mnt/nvme1/wg`) stripes entries ≥ 1 MiB across all dirs with parallel `pread`/`pwrite` and per-stripe checksums |
+| `--ssd-cache-gb <float>` | `16` | Max disk quota in GiB for `--ssd-cache` (total across all stripe dirs) |
 | `--dflash2 <dir>` | *(empty)* | Enable native DFlash 2 drafter (`incoai/Inkling-2-Mini-DFlash2`) |
 | `--draft-k <int>` | `0` | Max speculative draft tokens (`1..7`; `6` on Metal, `7` on CUDA) |
 | `--draft-vocab-file <path>` | *(empty)* | Optional pruned frequency-ranked draft vocab binary (DSpark & CUDA DFlash 2) |
