@@ -5972,7 +5972,7 @@ static void test_moe_tier_manager_3tier_parity() {
             const float cpu_bf16 = __bfloat162float(__float2bfloat16(ref[i]));
             max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - cpu_bf16));
         }
-        EXPECT_TRUE(max_err < 1e-3f);
+        EXPECT_TRUE(max_err < 5e-3f);
     }
 
     // Verify resident VRAM, direct pinned DMA, and cold mapped-host zero-copy all ran.

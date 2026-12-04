@@ -228,13 +228,14 @@ class MoeTierManager {
     std::vector<uint8_t> ram_pool_;
     uint8_t* ram_pool_pinned_ = nullptr;
     uint8_t* ram_pool_dev_ = nullptr;
-    bool enable_uva_zerocopy_ = true;
+    bool enable_uva_zerocopy_ = false;
     std::vector<int> ram_slot_layer_;
     std::vector<int> ram_slot_expert_;
     std::vector<uint64_t> ram_slot_touch_;
     std::vector<int32_t> ram_slot_of_; // [num_layers * E] -> ram slot or -1
     std::vector<cudaEvent_t> ram_slot_done_ev_;
     std::vector<uint8_t> ram_slot_busy_;
+    std::vector<uint8_t> ram_slot_cpu_pin_;
     uint64_t ram_touch_clock_ = 0;
 
     std::unique_ptr<CpuMoeExecutor> cpu_exec_;
@@ -318,6 +319,7 @@ class MoeTierManager {
         int victim = -1;
         uint64_t best_touch = std::numeric_limits<uint64_t>::max();
         for (int i = 0; i < num_ram_slots_; ++i) {
+            if (!ram_slot_cpu_pin_.empty() && ram_slot_cpu_pin_[i]) continue;
             if (ram_slot_layer_[i] < 0) {
                 victim = i;
                 break;
@@ -329,6 +331,7 @@ class MoeTierManager {
         }
         if (victim < 0) {
             for (int i = 0; i < num_ram_slots_; ++i) {
+                if (!ram_slot_cpu_pin_.empty() && ram_slot_cpu_pin_[i]) continue;
                 if (ram_slot_touch_[i] < best_touch) {
                     best_touch = ram_slot_touch_[i];
                     victim = i;
@@ -390,7 +393,8 @@ class MoeTierManager {
     }
 
     // Build zero-copy ExpertWeightView for CpuMoeExecutor (either direct mmap or bounded RAM LRU slot).
-    ExpertWeightView get_cpu_expert_view(int layer, int expert, std::vector<uint8_t>& fallback_buf) {
+    ExpertWeightView get_cpu_expert_view(int layer, int expert, std::vector<uint8_t>& fallback_buf, int* out_ram_slot = nullptr) {
+        if (out_ram_slot) *out_ram_slot = -1;
         const auto& lb = layers_[layer];
         const auto& lo = lb.layout;
         ExpertWeightView vw{};
@@ -417,6 +421,7 @@ class MoeTierManager {
         const uint8_t* blob = nullptr;
         if (bounded_ram_mode_ && num_ram_slots_ > 0) {
             const int rs = ensure_ram_expert(layer, expert);
+            if (out_ram_slot) *out_ram_slot = rs;
             blob = ram_pool_data() + static_cast<size_t>(rs) * slot_stride_;
         } else {
             fallback_buf.resize(lo.total_bytes);
@@ -803,7 +808,12 @@ public:
                 ram_slot_of_.assign((size_t)total_experts, -1);
                 ram_slot_done_ev_.assign((size_t)num_ram_slots_, nullptr);
                 ram_slot_busy_.assign((size_t)num_ram_slots_, 0);
+                ram_slot_cpu_pin_.assign((size_t)num_ram_slots_, 0);
             }
+        }
+        if (const char* env_uva = std::getenv("WARPGRID_UVA_ZEROCOPY")) {
+            if (env_uva[0] == '1') enable_uva_zerocopy_ = true;
+            else if (env_uva[0] == '0') enable_uva_zerocopy_ = false;
         }
 
         cpu_exec_ = std::make_unique<CpuMoeExecutor>(cpu_threads);
@@ -1193,9 +1203,13 @@ public:
         };
 
         // 2. TRUE 3-ENGINE CONCURRENCY: kick off ALL cpu_misses asynchronously on the P-core worker pool
-        //    at t=0 so GPU SM (VRAM hits) + PCIe DMA (ALL stream_misses) + CPU AVX2 run 100% simultaneously!
+        //    at t=0 so GPU SM (VRAM hits) + PCIe DMA (ALL stream_misses) + CPU AVX2 run 100% simultaneously,
+        //    including in bounded Tier-2 RAM LRU mode (pinning CPU-read RAM slots against stream eviction)!
         bool cpu_async_launched = false;
-        if (!cpu_misses.empty() && !bounded_ram_mode_ && layers_[layer].p_w13_a != nullptr && !stream_misses.empty()) {
+        std::vector<int> cpu_pinned_slots;
+        const bool can_async_mmap = (!bounded_ram_mode_ && layers_[layer].p_w13_a != nullptr);
+        const bool can_async_ram = (bounded_ram_mode_ && num_ram_slots_ > (int)(cpu_misses.size() + stream_misses.size() + 2));
+        if (!cpu_misses.empty() && (can_async_mmap || can_async_ram) && !stream_misses.empty()) {
             std::vector<ExpertWeightView> views;
             std::vector<const int32_t*> tptrs;
             std::vector<const float*> gptrs;
@@ -1204,9 +1218,15 @@ public:
             tptrs.reserve(cpu_misses.size());
             gptrs.reserve(cpu_misses.size());
             ms.reserve(cpu_misses.size());
+            cpu_pinned_slots.reserve(cpu_misses.size());
             std::vector<uint8_t> dummy_fb;
             for (const auto& a : cpu_misses) {
-                views.push_back(get_cpu_expert_view(layer, a.e, dummy_fb));
+                int rs = -1;
+                views.push_back(get_cpu_expert_view(layer, a.e, dummy_fb, &rs));
+                if (rs >= 0) {
+                    ram_slot_cpu_pin_[rs] = 1;
+                    cpu_pinned_slots.push_back(rs);
+                }
                 tptrs.push_back(h_packed_tok_ + a.off);
                 gptrs.push_back(h_packed_wt_ + a.off);
                 ms.push_back(a.M);
@@ -1226,6 +1246,7 @@ public:
         if (!cpu_misses.empty()) {
             if (cpu_async_launched) {
                 cpu_exec_->wait_batch_async();
+                for (int rs : cpu_pinned_slots) ram_slot_cpu_pin_[rs] = 0;
             } else {
                 std::memset(h_cpu_out_fp32_, 0, (size_t)T * D_ * sizeof(float));
                 std::vector<uint8_t> fb;
