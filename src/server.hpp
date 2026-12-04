@@ -1809,6 +1809,7 @@ public:
 
     void run() {
         std::signal(SIGPIPE, SIG_IGN);
+        metrics_.set_runtime_profile(collect_runtime_profile(model_)); // once, before serving
         worker_ = std::thread(&OpenAIServer::worker_loop, this);
         int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
         int opt = 1;

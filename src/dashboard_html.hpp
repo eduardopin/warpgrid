@@ -91,6 +91,7 @@ tbody tr:hover{background:#f8fbfa}
 .stat-item{background:var(--surface-alt);border:1px solid var(--border);border-radius:10px;padding:12px}
 .stat-item .k{font-size:12px;color:var(--muted)}
 .stat-item .v{font-size:18px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+.stat-item .v.sm{font-size:14px;overflow-wrap:anywhere}
 .metrics-pre{margin:0;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;max-height:540px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;white-space:pre}
 .form-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .banner{padding:10px 14px;border-radius:10px;background:var(--warn-soft);color:#92400e;font-size:13px;display:none}
@@ -207,6 +208,25 @@ tbody tr:hover{background:#f8fbfa}
         <div class="chart-wrap" id="chart-wrap">
           <svg id="area-chart" viewBox="0 0 900 220" preserveAspectRatio="none" role="img" aria-label="Throughput over the last 30 minutes"></svg>
           <div class="tooltip" id="chart-tip"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card" id="compression-card">
+          <div class="section-head">
+            <h2>Compression &amp; Memory Efficiency</h2>
+            <span class="pill" id="kv-format-badge">KV —</span>
+          </div>
+          <div class="stat-list" id="compression-stats"></div>
+          <div class="kpi-sub" id="host-mem-label">Host RAM available: —</div>
+          <div class="bar-track"><div class="bar-fill" id="host-mem-bar" style="width:0%"></div></div>
+        </div>
+        <div class="card" id="hardware-card">
+          <div class="section-head">
+            <h2>Hardware &amp; Startup Calibration</h2>
+            <span class="mono" id="hardware-node" style="color:var(--muted)">—</span>
+          </div>
+          <div class="stat-list" id="hardware-stats"></div>
         </div>
       </div>
 
@@ -609,6 +629,67 @@ tbody tr:hover{background:#f8fbfa}
     };
   }
 
+  function renderStatList(id, items){
+    const els = items.map(([k, v, small]) => {
+      const item = document.createElement("div");
+      item.className = "stat-item";
+      const kd = document.createElement("div");
+      kd.className = "k";
+      kd.textContent = k;
+      const vd = document.createElement("div");
+      vd.className = small ? "v sm" : "v";
+      vd.textContent = v;
+      item.append(kd, vd);
+      return item;
+    });
+    document.getElementById(id).replaceChildren(...els);
+  }
+
+  function renderRuntimeProfile(okSnaps){
+    const first = okSnaps[0];
+    const d = first ? first.snap.data : {};
+    const p = d.runtime_profile || {};
+    const hm = d.host_memory || {};
+    const lat = d.latency || {};
+    const has = p.available === true;
+    const pos = v => num(v) > 0;
+    document.getElementById("hardware-node").textContent = first ? first.node.name : "—";
+    document.getElementById("kv-format-badge").textContent = "KV " + (p.kv_format || "—");
+
+    const kvMib = num(p.kv_total_mib), kvBpt = num(p.kv_bytes_per_token);
+    const kvFoot = kvMib > 0
+      ? fmtNum(kvMib, 0) + " MiB" + (kvBpt > 0 ? " · " + fmtNum(kvBpt / 1024, 1) + " KB/tok" : "")
+      : "—";
+    renderStatList("compression-stats", [
+      ["KV Compression", pos(p.kv_compression_ratio) ? fmtNum(p.kv_compression_ratio, 2) + "x vs BF16" : "—"],
+      ["KV Footprint", kvFoot, true],
+      ["Weight Format", p.weight_format || "—", true],
+      ["Model Load", pos(p.model_load_s) ? fmtNum(p.model_load_s, 1) + " s" : "—"],
+      ["TTFT p50 / p95", pos(lat.ttft_p50_ms) ? fmtNum(lat.ttft_p50_ms, 0) + " / " + fmtNum(lat.ttft_p95_ms, 0) + " ms" : "—"]
+    ]);
+
+    const memTot = num(hm.total_mib), memAvail = num(hm.available_mib);
+    const memPct = memTot > 0 ? Math.min(100, 100 * memAvail / memTot) : 0;
+    document.getElementById("host-mem-label").textContent = memTot > 0
+      ? "Host RAM available: " + fmtNum(memAvail / 1024, 1) + " / " + fmtNum(memTot / 1024, 1) + " GiB (" + fmtNum(memPct, 0) + "%)"
+      : "Host RAM available: —";
+    document.getElementById("host-mem-bar").style.width = memPct.toFixed(1) + "%";
+
+    const hotPool = pos(p.total_experts)
+      ? fmtNum(p.vram_expert_slots, 0) + " / " + fmtNum(p.total_experts, 0) + " experts"
+      : (has ? (p.hybrid_moe ? "On" : "Off") : "—");
+    renderStatList("hardware-stats", [
+      ["GPU", p.gpu_name || "—", true],
+      ["VRAM", pos(p.vram_total_mib) ? fmtNum(p.vram_total_mib / 1024, 1) + " GiB" + (p.low_mem ? " · low-mem" : "") : "—"],
+      ["CPU ISA / Threads", (p.cpu_isa || "—") + (pos(p.cpu_threads) ? " · " + fmtNum(p.cpu_threads, 0) + " thr" : ""), true],
+      ["Hybrid MoE Hot Pool", hotPool, true],
+      ["H2D per Expert", pos(p.cal_h2d_ms) ? fmtNum(p.cal_h2d_ms, 3) + " ms" : "—"],
+      ["CPU M=1 / M=4", pos(p.cal_cpu_m1_ms) ? fmtNum(p.cal_cpu_m1_ms, 2) + " / " + fmtNum(p.cal_cpu_m4_ms, 2) + " ms" : "—"],
+      ["PCIe Threshold", pos(p.cpu_pcie_threshold) ? "M \u2265 " + fmtNum(p.cpu_pcie_threshold, 0) + " · CPU split " + (p.parallel_cpu_split ? "ON" : "OFF") : "—", true],
+      ["Snapshots / SSD Cache", (pos(p.prefix_snapshots) ? fmtNum(p.prefix_snapshots, 0) : "—") + " · SSD " + (p.ssd_cache_enabled ? "ON (" + fmtNum(p.ssd_cache_dirs, 0) + " dir)" : (has ? "OFF" : "—")), true]
+    ]);
+  }
+
   function renderAll(){
     const activeList = selectedNodeId === "all" ? nodes : nodes.filter(n => n.id === selectedNodeId);
     const okSnaps = activeList.map(n => ({ node: n, snap: lastSnapshots[n.id] })).filter(x => x.snap && x.snap.ok);
@@ -698,6 +779,7 @@ tbody tr:hover{background:#f8fbfa}
     const qState = reqPending > 0 ? ("Queued (" + reqPending + " waiting)") : (reqActive > 0 ? "Active" : "Stable");
     document.getElementById("kpi-queue-sub").innerHTML = '<span class="dot" style="color:' + (reqPending > 0 ? '#f59e0b' : '#10b981') + '"></span><span>' + esc(qState) + '</span>';
     document.getElementById("foot-uptime").textContent = "Uptime: " + fmtUptime(maxUptime);
+    renderRuntimeProfile(okSnaps);
 
     const bucketMap = new Map();
     for (const h of mergedHistory) {

@@ -1,6 +1,6 @@
 UNAME_S := $(shell uname -s)
 TARGET := warpgrid
-COMMON_HDRS := src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/model.hpp src/tokenizer.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+COMMON_HDRS := src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/model.hpp src/tokenizer.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -43,7 +43,7 @@ src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/
 $(TARGET): src/main.o src/metal/model_metal.o
 	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/tp_comm.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR)
@@ -91,7 +91,7 @@ src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
 	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/sampling.hpp
@@ -123,7 +123,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp src/qwen4_config.hpp src/qwen4_model.hpp src/qwen4_kernels.cuh src/qwen4_dflash2.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu src/dspark.hpp src/kernels.cuh src/quant_q3_q2.cuh src/cpu_moe.hpp src/tier_manager.hpp src/vision.hpp $(COMMON_HDRS)

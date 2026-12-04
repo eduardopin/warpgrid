@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3027,6 +3028,286 @@ static void test_dashboard_html_shell_and_zero_cdn() {
     EXPECT_TRUE(html.find("https://fonts.googleapis.") == std::string::npos);
 }
 
+static ink::RuntimeProfile make_test_runtime_profile() {
+    ink::RuntimeProfile p;
+    p.kv_format = "K=Q8_0/V=Q4_1+Sink16 \"x\"\\";
+    p.kv_compression_ratio = 3.76;
+    p.kv_bytes_per_token = 6144.0;
+    p.kv_total_mib = 2048.5;
+    p.weight_format = "Q3_G64";
+    p.model_load_s = 12.5;
+    p.gpu_name = "RTX \"6000\" <b>\n\tPro";
+    p.vram_total_mib = 98304.0;
+    p.low_mem = true;
+    p.hybrid_moe = true;
+    p.vram_expert_slots = 96;
+    p.total_experts = 3072;
+    p.cal_h2d_ms = 0.412;
+    p.cal_cpu_m1_ms = 0.75;
+    p.cal_cpu_m4_ms = 1.9;
+    p.cpu_pcie_threshold = 3;
+    p.parallel_cpu_split = true;
+    p.cpu_threads = 16;
+    p.cpu_isa = "AVX-VNNI";
+    p.prefix_snapshots = 4;
+    p.ssd_cache_enabled = true;
+    p.ssd_cache_dirs = 1;
+    return p;
+}
+
+static void test_runtime_profile_json_and_escaping() {
+    ink::ServerMetrics m("Inkling-2-Mini", "cuda", 2, 4096, false, false);
+    auto before = json::parse(m.format_status_json());
+    EXPECT_TRUE(before["runtime_profile"].is_object());
+    EXPECT_TRUE(!before["runtime_profile"]["available"].as_bool(true));
+    EXPECT_EQ(before["runtime_profile"]["kv_format"].as_str(), std::string(""));
+    EXPECT_EQ(before["runtime_profile"]["kv_compression_ratio"].as_double(-1.0), 0.0);
+
+    const ink::RuntimeProfile p = make_test_runtime_profile();
+    m.set_runtime_profile(p);
+    std::string raw = m.format_status_json();
+    EXPECT_TRUE(raw.find("RTX \\\"6000\\\" <b>\\n\\tPro") != std::string::npos);
+    EXPECT_TRUE(raw.find("Sink16 \\\"x\\\"\\\\") != std::string::npos);
+    EXPECT_TRUE(raw.find('\n') == std::string::npos);
+    auto j = json::parse(raw);
+    const auto& rp = j["runtime_profile"];
+    EXPECT_TRUE(rp["available"].as_bool());
+    EXPECT_EQ(rp["kv_format"].as_str(), p.kv_format);
+    EXPECT_EQ(rp["gpu_name"].as_str(), p.gpu_name);
+    EXPECT_EQ(rp["weight_format"].as_str(), std::string("Q3_G64"));
+    EXPECT_EQ(rp["cpu_isa"].as_str(), std::string("AVX-VNNI"));
+    EXPECT_TRUE(std::abs(rp["kv_compression_ratio"].as_double() - 3.76) < 1e-9);
+    EXPECT_EQ(rp["kv_bytes_per_token"].as_double(), 6144.0);
+    EXPECT_TRUE(std::abs(rp["kv_total_mib"].as_double() - 2048.5) < 1e-9);
+    EXPECT_TRUE(std::abs(rp["model_load_s"].as_double() - 12.5) < 1e-9);
+    EXPECT_EQ(rp["vram_total_mib"].as_double(), 98304.0);
+    EXPECT_TRUE(rp["low_mem"].as_bool());
+    EXPECT_TRUE(rp["hybrid_moe"].as_bool());
+    EXPECT_EQ(rp["vram_expert_slots"].as_int(), 96);
+    EXPECT_EQ(rp["total_experts"].as_int(), 3072);
+    EXPECT_TRUE(std::abs(rp["cal_h2d_ms"].as_double() - 0.412) < 1e-9);
+    EXPECT_TRUE(std::abs(rp["cal_cpu_m1_ms"].as_double() - 0.75) < 1e-9);
+    EXPECT_TRUE(std::abs(rp["cal_cpu_m4_ms"].as_double() - 1.9) < 1e-9);
+    EXPECT_EQ(rp["cpu_pcie_threshold"].as_int(), 3);
+    EXPECT_TRUE(rp["parallel_cpu_split"].as_bool());
+    EXPECT_EQ(rp["cpu_threads"].as_int(), 16);
+    EXPECT_EQ(rp["prefix_snapshots"].as_int(), 4);
+    EXPECT_TRUE(rp["ssd_cache_enabled"].as_bool());
+    EXPECT_EQ(rp["ssd_cache_dirs"].as_int(), 1);
+    EXPECT_TRUE(j["host_memory"].is_object());
+    EXPECT_TRUE(j["latency"]["ttft_p50_ms"].is_number());
+    EXPECT_TRUE(j["latency"]["ttft_p95_ms"].is_number());
+
+    ink::RuntimeProfile bad;
+    bad.kv_compression_ratio = std::nan("");
+    bad.model_load_s = HUGE_VAL;
+    m.set_runtime_profile(bad);
+    auto jb = json::parse(m.format_status_json());
+    EXPECT_EQ(jb["runtime_profile"]["kv_compression_ratio"].as_double(-1.0), 0.0);
+    EXPECT_EQ(jb["runtime_profile"]["model_load_s"].as_double(-1.0), 0.0);
+}
+
+static void test_runtime_profile_prometheus_metrics() {
+    EXPECT_EQ(ink::prom_label_escape("a\"b\\c\nd\te\x01"), std::string("a\\\"b\\\\c\\nde"));
+    ink::ServerMetrics m("Inkling-2-Mini", "cuda", 2, 4096, false, false);
+    std::string prom0 = m.format_prometheus();
+    EXPECT_TRUE(prom0.find("warpgrid_kv_compression_ratio 0.0000") != std::string::npos);
+    EXPECT_TRUE(prom0.find("warpgrid_runtime_info") == std::string::npos);
+
+    m.set_runtime_profile(make_test_runtime_profile());
+    std::string prom = m.format_prometheus();
+    EXPECT_TRUE(prom.find("# TYPE warpgrid_kv_compression_ratio gauge\nwarpgrid_kv_compression_ratio 3.7600\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_kv_bytes_per_token 6144.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_model_load_seconds 12.5000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_calibration_h2d_ms 0.4120\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m1_ms 0.7500\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_calibration_cpu_m4_ms 1.9000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_vram_expert_slots 96.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("# TYPE warpgrid_host_mem_available_bytes gauge\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("# TYPE warpgrid_ttft_ms_p95 gauge\n") != std::string::npos);
+    const std::string info = "warpgrid_runtime_info{kv_format=\"K=Q8_0/V=Q4_1+Sink16 \\\"x\\\"\\\\\","
+                             "weight_format=\"Q3_G64\",gpu_name=\"RTX \\\"6000\\\" <b>\\nPro\",cpu_isa=\"AVX-VNNI\"} 1\n";
+    EXPECT_TRUE(prom.find(info) != std::string::npos);
+    // Every exposition line is a comment or `name[{labels}] value` with no raw control bytes.
+    size_t start = 0;
+    while (start < prom.size()) {
+        size_t nl = prom.find('\n', start);
+        EXPECT_TRUE(nl != std::string::npos);
+        std::string line = prom.substr(start, nl - start);
+        EXPECT_TRUE(!line.empty());
+        EXPECT_TRUE(line.rfind("# ", 0) == 0 || line.rfind("warpgrid_", 0) == 0);
+        for (unsigned char c : line) EXPECT_TRUE(c >= 0x20);
+        start = nl + 1;
+    }
+}
+
+static void test_ttft_percentiles_poll_only() {
+    std::vector<double> empty;
+    EXPECT_EQ(ink::percentile_nearest_rank(empty, 0.5), 0.0);
+    std::vector<double> one{42.0};
+    EXPECT_EQ(ink::percentile_nearest_rank(one, 0.95), 42.0);
+    std::vector<double> v{5.0, 1.0, 4.0, 2.0, 3.0};
+    EXPECT_EQ(ink::percentile_nearest_rank(v, 0.0), 1.0);
+    EXPECT_EQ(ink::percentile_nearest_rank(v, 0.5), 3.0);
+    EXPECT_EQ(ink::percentile_nearest_rank(v, 1.0), 5.0);
+
+    ink::ServerMetrics m("m", "cuda", 2, 4096, false, false);
+    auto j0 = json::parse(m.format_status_json());
+    EXPECT_EQ(j0["latency"]["ttft_p50_ms"].as_double(-1.0), 0.0);
+    EXPECT_EQ(j0["latency"]["ttft_p95_ms"].as_double(-1.0), 0.0);
+    const double ttfts[] = {70.0, 10.0, 100.0, 40.0, 20.0, 90.0, 30.0, 60.0, 80.0, 50.0, 0.0};
+    for (double t : ttfts) {
+        m.on_dequeue();
+        ink::RequestSpan sp;
+        sp.prompt_tokens = 8;
+        sp.completion_tokens = 4;
+        sp.ttft_ms = t;
+        sp.total_ms = t + 40.0;
+        m.on_request_complete(sp, 0, 0, 0);
+    }
+    auto j = json::parse(m.format_status_json());
+    EXPECT_EQ(j["latency"]["ttft_p50_ms"].as_double(), 50.0); // ttft==0 (no first token) is excluded
+    EXPECT_EQ(j["latency"]["ttft_p95_ms"].as_double(), 100.0);
+    std::string prom = m.format_prometheus();
+    EXPECT_TRUE(prom.find("\nwarpgrid_ttft_ms_p50 50.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom.find("\nwarpgrid_ttft_ms_p95 100.0000\n") != std::string::npos);
+
+    // +Inf / NaN TTFT never enter percentiles, the average or the JSON output.
+    const double bad_ttfts[] = {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
+    for (double t : bad_ttfts) {
+        m.on_dequeue();
+        ink::RequestSpan sp;
+        sp.prompt_tokens = 8;
+        sp.completion_tokens = 4;
+        sp.ttft_ms = t;
+        sp.total_ms = 100.0;
+        m.on_request_complete(sp, 0, 0, 0);
+    }
+    std::string js = m.format_status_json();
+    EXPECT_TRUE(js.find(":inf") == std::string::npos && js.find(":-inf") == std::string::npos);
+    EXPECT_TRUE(js.find("nan") == std::string::npos);
+    auto j2 = json::parse(js);
+    EXPECT_EQ(j2["latency"]["ttft_p50_ms"].as_double(), 50.0);
+    EXPECT_EQ(j2["latency"]["ttft_p95_ms"].as_double(), 100.0);
+    EXPECT_EQ(j2["latency"]["ttft_ms_avg"].as_double(), 55.0);
+    std::string prom2 = m.format_prometheus();
+    EXPECT_TRUE(prom2.find("\nwarpgrid_ttft_ms_p95 100.0000\n") != std::string::npos);
+    EXPECT_TRUE(prom2.find(" inf\n") == std::string::npos && prom2.find("nan\n") == std::string::npos);
+}
+
+static void test_host_meminfo_reader() {
+    char path[] = "/tmp/wg_meminfo_XXXXXX";
+    int fd = mkstemp(path);
+    EXPECT_TRUE(fd >= 0);
+    const char* body = "MemTotal:       16777216 kB\nMemFree:         1048576 kB\nMemAvailable:    8388608 kB\nBuffers: 1 kB\n";
+    EXPECT_TRUE(write(fd, body, std::strlen(body)) == (ssize_t)std::strlen(body));
+    close(fd);
+    double tot = -1.0, avail = -1.0;
+    EXPECT_TRUE(ink::parse_meminfo_file(path, tot, avail));
+    EXPECT_EQ(tot, 16384.0);
+    EXPECT_EQ(avail, 8192.0);
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "MemTotal:       16777216 kB\nMemFree: 1 kB\n";
+    }
+    EXPECT_TRUE(!ink::parse_meminfo_file(path, tot, avail));
+    EXPECT_EQ(tot, 0.0); // partial file: no leftover MemTotal
+    EXPECT_EQ(avail, 0.0);
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "MemTotal:       16777216 MB\nMemAvailable:    8388608 kB\n";
+    }
+    tot = avail = -1.0;
+    EXPECT_TRUE(!ink::parse_meminfo_file(path, tot, avail)); // wrong unit
+    EXPECT_EQ(tot, 0.0);
+    EXPECT_EQ(avail, 0.0);
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "MemTotal:       16777216 kB\nMemAvailable:    8388608\n";
+    }
+    tot = avail = -1.0;
+    EXPECT_TRUE(!ink::parse_meminfo_file(path, tot, avail)); // missing unit
+    EXPECT_EQ(tot, 0.0);
+    EXPECT_EQ(avail, 0.0);
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "MemTotal:       16777216 kBx\nMemAvailable:    8388608 kB\n";
+    }
+    EXPECT_TRUE(!ink::parse_meminfo_file(path, tot, avail)); // unit with trailing garbage
+    EXPECT_EQ(tot, 0.0);
+    std::remove(path);
+    EXPECT_TRUE(!ink::parse_meminfo_file("/nonexistent/wg_meminfo", tot, avail));
+    EXPECT_EQ(tot, 0.0);
+    EXPECT_EQ(avail, 0.0);
+
+    double htot = 0.0, havail = 0.0;
+    bool ok = ink::read_host_memory_mib(htot, havail);
+#if defined(__linux__)
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(htot > 0.0);
+    EXPECT_TRUE(havail > 0.0 && havail <= htot);
+    ink::ServerMetrics m("m", "cuda", 1, 1024, false, false);
+    auto j = json::parse(m.format_status_json());
+    EXPECT_TRUE(j["host_memory"]["total_mib"].as_double() > 0.0);
+    EXPECT_TRUE(m.format_prometheus().find("warpgrid_host_mem_available_bytes 0.0000") == std::string::npos);
+#else
+    EXPECT_TRUE(!ok);
+    EXPECT_EQ(htot, 0.0);
+#endif
+}
+
+struct ProfileLessModel {};
+struct ProfiledModel {
+    void fill_runtime_profile(ink::RuntimeProfile& p) const {
+        p.kv_format = "FP8";
+        p.kv_compression_ratio = 1.94;
+        p.cpu_isa = "Custom";
+    }
+};
+
+static void test_collect_runtime_profile_requires_fallback() {
+    const std::string isa = ink::detect_cpu_isa();
+    EXPECT_TRUE(isa == "AVX-512 VNNI" || isa == "AVX-VNNI" || isa == "AVX2" || isa == "SSE4.2" ||
+                isa == "NEON" || isa == "Scalar");
+    ink::RuntimeProfile a = ink::collect_runtime_profile(ProfileLessModel{});
+    EXPECT_EQ(a.kv_format, std::string(""));
+    EXPECT_EQ(a.kv_compression_ratio, 0.0);
+    EXPECT_EQ(a.cpu_isa, isa);
+    ink::RuntimeProfile b = ink::collect_runtime_profile(ProfiledModel{});
+    EXPECT_EQ(b.kv_format, std::string("FP8"));
+    EXPECT_EQ(b.kv_compression_ratio, 1.94);
+    EXPECT_EQ(b.cpu_isa, std::string("Custom"));
+}
+
+static void test_dashboard_runtime_profile_cards_safe_dom() {
+    std::string html(ink::kDashboardHtml);
+    for (const char* id : {"id=\"compression-card\"", "id=\"hardware-card\"", "id=\"compression-stats\"",
+                           "id=\"hardware-stats\"", "id=\"kv-format-badge\"", "id=\"host-mem-bar\"",
+                           "id=\"host-mem-label\"", "id=\"hardware-node\""}) {
+        EXPECT_TRUE(html.find(id) != std::string::npos);
+    }
+    EXPECT_TRUE(html.find("Compression &amp; Memory Efficiency") != std::string::npos);
+    EXPECT_TRUE(html.find("Hardware &amp; Startup Calibration") != std::string::npos);
+    EXPECT_TRUE(html.find("runtime_profile") != std::string::npos);
+    EXPECT_TRUE(html.find("ttft_p95_ms") != std::string::npos);
+    // Zero external assets.
+    EXPECT_TRUE(html.find("cdn.") == std::string::npos);
+    EXPECT_TRUE(html.find("<link") == std::string::npos);
+    EXPECT_TRUE(html.find("<script src") == std::string::npos);
+    EXPECT_TRUE(html.find("@import") == std::string::npos);
+    EXPECT_TRUE(html.find("src=\"http") == std::string::npos);
+    // Profile strings are rendered via textContent only (no innerHTML in the new renderers).
+    size_t a = html.find("function renderStatList(");
+    size_t b = html.find("function renderAll(");
+    EXPECT_TRUE(a != std::string::npos && b != std::string::npos && a < b);
+    std::string renderers = html.substr(a, b - a);
+    EXPECT_TRUE(renderers.find("function renderRuntimeProfile(") != std::string::npos);
+    EXPECT_TRUE(renderers.find("innerHTML") == std::string::npos);
+    EXPECT_TRUE(renderers.find("insertAdjacentHTML") == std::string::npos);
+    EXPECT_TRUE(renderers.find("textContent") != std::string::npos);
+    EXPECT_TRUE(html.find("renderRuntimeProfile(okSnaps);") != std::string::npos);
+}
+
 static void test_dashboard_public_endpoint_policy() {
     EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/dashboard", true));
     EXPECT_TRUE(ink::is_dashboard_public_path("GET", "/", true));
@@ -3320,6 +3601,12 @@ int main() {
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
+    run_test("test_runtime_profile_json_and_escaping", test_runtime_profile_json_and_escaping);
+    run_test("test_runtime_profile_prometheus_metrics", test_runtime_profile_prometheus_metrics);
+    run_test("test_ttft_percentiles_poll_only", test_ttft_percentiles_poll_only);
+    run_test("test_host_meminfo_reader", test_host_meminfo_reader);
+    run_test("test_collect_runtime_profile_requires_fallback", test_collect_runtime_profile_requires_fallback);
+    run_test("test_dashboard_runtime_profile_cards_safe_dom", test_dashboard_runtime_profile_cards_safe_dom);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -1,5 +1,6 @@
 #include "bf16x.hpp"
 #include "model.hpp"
+#include "runtime_profile.hpp"
 #include "kernels.cuh"
 #include "quant_q3_q2.cuh"
 #include <cmath>
@@ -872,7 +873,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     num_snapshots = low_mem ? ((max_slots == 1) ? 1 : std::min(4, max_slots)) : compute_num_snapshots(max_slots);
 
     caches.resize(visits.size());
-    size_t kv_bytes_total = 0;
+    kv_bytes_total = 0;
     size_t fixed_kv_bytes = 0;
     int num_global_visits = 0;
     int n_ds = !dflash2_dir.empty() ? std::min(kMaxDFlash2Slots, max_slots) : std::min(4, max_slots);
@@ -1210,6 +1211,54 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                     static_cast<unsigned long long>(ssd_cache.model_fingerprint()));
         }
     }
+    load_time_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Inkling2Model::fill_runtime_profile(RuntimeProfile& p) const {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    // The paged global KV (the part that grows with context) is always FP8 E4M3 + one FP32 scale per
+    // head and token; local sliding-window visits are FP8 with --local-kv-fp8 (default), else BF16.
+    int n_global = 0;
+    for (const auto& vc : caches) n_global += vc.is_local ? 0 : 1;
+    const double kvh = (double)cfg.num_key_value_heads, hd = (double)cfg.head_dim;
+    const double fp8_tok = 2.0 * kvh * (hd + (double)sizeof(float));
+    const double bf16_tok = 2.0 * kvh * hd * (double)sizeof(__nv_bfloat16);
+    p.kv_format = local_kv_fp8 ? "FP8" : "FP8 (global) + BF16 (SWA)";
+    p.kv_bytes_per_token = (double)n_global * fp8_tok;
+    p.kv_compression_ratio = fp8_tok > 0.0 ? bf16_tok / fp8_tok : 0.0;
+    p.kv_total_mib = (double)kv_bytes_total / kMiB;
+
+    std::string wf;
+    for (const auto& lw : layers) {
+        const char* f = lw.is_q3 ? "Q3_G64" : (lw.is_q2 ? "Q2_G64" : (lw.is_mxfp8 ? "MXFP8" : "NVFP4"));
+        if (wf.find(f) == std::string::npos) wf += (wf.empty() ? "" : "+") + std::string(f);
+    }
+    p.weight_format = wf;
+    p.model_load_s = load_time_s;
+
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        p.gpu_name = prop.name;
+        p.vram_total_mib = (double)prop.totalGlobalMem / kMiB;
+    }
+    p.low_mem = low_mem;
+    p.hybrid_moe = hybrid_moe;
+    if (tier_mgr.active()) {
+        p.vram_expert_slots = tier_mgr.vram_pool_slots();
+        p.total_experts = tier_mgr.total_experts();
+        p.cpu_pcie_threshold = tier_mgr.cpu_pcie_threshold();
+        p.parallel_cpu_split = tier_mgr.auto_cpu_pcie_split();
+        p.cpu_threads = tier_mgr.cpu_threads();
+        if (tier_mgr.cal_cpu_m4_ms() > 0.0) { // only when the startup microbenchmark actually ran
+            p.cal_h2d_ms = tier_mgr.cal_h2d_ms();
+            p.cal_cpu_m1_ms = tier_mgr.cal_cpu_m1_ms();
+            p.cal_cpu_m4_ms = tier_mgr.cal_cpu_m4_ms();
+        }
+    }
+    p.prefix_snapshots = num_snapshots;
+    p.ssd_cache_enabled = ssd_cache.enabled();
+    p.ssd_cache_dirs = ssd_cache.enabled() ? 1 : 0;
 }
 
 uint64_t Inkling2Model::compute_model_fingerprint(const std::string& model_dir) const {

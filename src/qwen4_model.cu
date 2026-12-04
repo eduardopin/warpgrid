@@ -1,4 +1,5 @@
 #include "qwen4_model.hpp"
+#include "runtime_profile.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -569,7 +570,26 @@ void Qwen4Model::load(const std::string& model_dir, int max_seq, int max_chunk, 
 
     Q4_CUDA_CHECK(cudaStreamSynchronize(stream));
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    load_time_s = load_s;
     fprintf(stderr, "[warpgrid-qwen4] Loaded in %.2f s\n", load_s);
+}
+
+void Qwen4Model::fill_runtime_profile(RuntimeProfile& p) const {
+    constexpr double kMiB = 1024.0 * 1024.0;
+    // Dense per-slot BF16 K/V for every full-attention layer (no KV quantization yet).
+    p.kv_format = "BF16";
+    p.kv_compression_ratio = 1.0;
+    p.kv_bytes_per_token = 2.0 * cfg.num_full_layers() * kv_heads_loc * cfg.head_dim * (double)sizeof(__nv_bfloat16);
+    p.kv_total_mib = p.kv_bytes_per_token * (double)max_slots * (double)max_seq_len / kMiB;
+    p.weight_format = !cfg.ple_layer_ids.empty() ? "NVFP4+FP8+BF16" : "NVFP4+BF16"; // FP8 PLE shards + NVFP4 MoE + BF16 dense
+    p.model_load_s = load_time_s;
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        p.gpu_name = prop.name;
+        p.vram_total_mib = (double)prop.totalGlobalMem / kMiB;
+    }
+    p.prefix_snapshots = num_snapshots;
 }
 
 void Qwen4Model::reset_cache(int slot_id) {
