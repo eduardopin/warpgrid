@@ -629,29 +629,37 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
     std::vector<int> cps;
     if (num_snapshots <= 0) return cps;
     int cp_end = compute_prefill_checkpoint_end(prompt_len, cacheable_len, start_pos, has_images);
+    // Candidates in PRIORITY order. Each checkpoint consumes one snapshot slot, so planning more
+    // checkpoints than num_snapshots makes the later saves evict the earlier ones (with 1 snapshot,
+    // cp_end used to evict the shared message-turn boundary). Keep at most num_snapshots:
+    //   1. shared_checkpoint_pos (message-turn boundary, reused across different follow-ups)
+    //   2. cp_prev = cp_end - 64 (lands BEFORE a short trailing question, e.g. NIAH follow-ups)
+    //   3. cp_end  (longest reusable prefix for exact repeats / multi-turn continuations)
+    //   4. cp_wide = cp_end - 512 (only with >= 4 snapshots)
+    // With a single snapshot the shared boundary wins, else cp_end (unchanged legacy behaviour).
+    std::vector<int> cand;
     if (shared_checkpoint_pos > start_pos &&
         shared_checkpoint_pos <= cacheable_len &&
         shared_checkpoint_pos < prompt_len &&
         (shared_checkpoint_pos % kKvBlockSize) == 0) {
-        cps.push_back(shared_checkpoint_pos);
+        cand.push_back(shared_checkpoint_pos);
     }
     if (cp_end > start_pos) {
-        bool single_snap_shared_tail = (num_snapshots == 1 && !cps.empty() &&
-                                        cp_end >= cps[0] && (cp_end - cps[0]) <= 8 * kKvBlockSize);
-        if (!single_snap_shared_tail) {
-            if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
-                int cp_wide = cp_end - 8 * kKvBlockSize;
-                if (cp_wide > start_pos) cps.push_back(cp_wide);
-            }
-            if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
-                int cp_prev = cp_end - kKvBlockSize;
-                if (cp_prev > start_pos) cps.push_back(cp_prev);
-            }
-            cps.push_back(cp_end);
+        if (num_snapshots >= 2 && cp_end > kKvBlockSize) {
+            int cp_prev = cp_end - kKvBlockSize;
+            if (cp_prev > start_pos) cand.push_back(cp_prev);
+        }
+        cand.push_back(cp_end);
+        if (num_snapshots >= 4 && cp_end > 8 * kKvBlockSize) {
+            int cp_wide = cp_end - 8 * kKvBlockSize;
+            if (cp_wide > start_pos) cand.push_back(cp_wide);
         }
     }
+    for (int c : cand) {
+        if (static_cast<int>(cps.size()) >= num_snapshots) break;
+        if (std::find(cps.begin(), cps.end(), c) == cps.end()) cps.push_back(c);
+    }
     std::sort(cps.begin(), cps.end());
-    cps.erase(std::unique(cps.begin(), cps.end()), cps.end());
     return cps;
 }
 
@@ -717,6 +725,40 @@ inline int compute_num_snapshots(int max_slots) {
         return std::min(16, std::max(max_slots, 12));
     }
     return std::max(0, max_slots);
+}
+
+// Prefix-cache boundary snapshot storage plan. Snapshot ids [0, in_vram) live in VRAM; ids
+// [in_vram, total) live in pinned host RAM (copied with cudaMemcpyDefault), so extra boundary
+// snapshots cost zero VRAM. Only the single-slot --low-mem path (6-8 GB GPUs) uses a host tier:
+// it gets 2 snapshots (cp_prev + cp_end) with snapshot 0 in VRAM exactly as before.
+struct SnapshotStoragePlan {
+    int total = 0;
+    int in_vram = 0;
+    int in_host() const { return total - in_vram; }
+};
+
+inline SnapshotStoragePlan plan_snapshot_storage(bool low_mem, int max_slots, bool allow_host_snapshots) {
+    SnapshotStoragePlan p;
+    if (!low_mem) {
+        p.total = p.in_vram = compute_num_snapshots(max_slots);
+    } else if (max_slots == 1) {
+        p.in_vram = 1;
+        p.total = allow_host_snapshots ? 2 : 1;
+    } else {
+        p.total = p.in_vram = std::min(4, std::max(0, max_slots));
+    }
+    return p;
+}
+
+// Base pointer of snapshot `snap_id` in a split VRAM/host snapshot array whose per-snapshot stride
+// is `elems_per_snap` elements. Returns nullptr when the id falls in an unallocated tier.
+template <typename T>
+inline T* split_snapshot_ptr(T* vram_base, T* host_base, int snap_id, int in_vram, size_t elems_per_snap) {
+    if (snap_id < 0) return nullptr;
+    if (snap_id < in_vram) {
+        return vram_base ? vram_base + static_cast<size_t>(snap_id) * elems_per_snap : nullptr;
+    }
+    return host_base ? host_base + static_cast<size_t>(snap_id - in_vram) * elems_per_snap : nullptr;
 }
 
 inline bool use_tensor_core_batch_decode(int batch_size) {

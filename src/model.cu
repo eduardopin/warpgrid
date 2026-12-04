@@ -66,6 +66,7 @@ Inkling2Model::~Inkling2Model() {
     if (h_embed_mapped) cudaFreeHost(h_embed_mapped);
     for (int s = 0; s < kMaxSlotsCap; ++s) free_slot_vision_local(s);
     for (void* p : extra_allocs) cudaFree(p);
+    if (snap_host_arena) cudaFreeHost(snap_host_arena);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
     if (cublas) cublasDestroy(cublas);
     if (stream) cudaStreamDestroy(stream);
@@ -869,7 +870,57 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) visits.push_back({i, 0});
 
     max_blocks_per_seq = (max_seq_len + 63) / 64;
-    num_snapshots = low_mem ? ((max_slots == 1) ? 1 : std::min(4, max_slots)) : compute_num_snapshots(max_slots);
+    {
+        // Single-slot --low-mem gets 2 boundary snapshots (cp_prev + cp_end) so a follow-up whose last
+        // <=64 tokens differ (NIAH question, new user turn) still hits. Snapshot 0 stays in VRAM exactly
+        // as before; snapshot 1 lives in pinned host RAM (~105 MiB for Inkling Q3 at max_chunk=256), so
+        // the VRAM budget and the hybrid expert pool are unchanged. WARPGRID_HOST_SNAPSHOTS=0 disables it.
+        bool allow_host_snaps = true;
+        if (const char* env_hs = std::getenv("WARPGRID_HOST_SNAPSHOTS")) allow_host_snaps = (env_hs[0] != '0');
+        // TP ranks must agree on num_snapshots/snapshots_in_vram: a per-rank cudaHostAlloc failure would
+        // otherwise leave rank 0 with 2 snapshots and another rank with 1. The pinned-host tier is TP=1 only.
+        if (tp_size > 1) allow_host_snaps = false;
+        SnapshotStoragePlan sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps);
+        num_snapshots = sp.total;
+        snapshots_in_vram = sp.in_vram;
+    }
+    const int host_snaps = num_snapshots - snapshots_in_vram;
+    const size_t kSnapHostAlign = 256;
+    auto snap_host_round = [&](size_t b) { return (b + kSnapHostAlign - 1) & ~(kSnapHostAlign - 1); };
+    if (host_snaps > 0) {
+        const size_t kvd = (size_t)cfg.num_key_value_heads * cfg.head_dim;
+        size_t host_bytes = 0;
+        for (size_t v = 0; v < visits.size(); ++v) {
+            if (cfg.is_local(visits[v].first)) {
+                size_t pos = (size_t)host_snaps * (size_t)(cfg.sliding_window_size + max_batch_tokens);
+                if (local_kv_fp8) {
+                    host_bytes += 2 * snap_host_round(pos * kvd);
+                    host_bytes += 2 * snap_host_round(pos * cfg.num_key_value_heads * sizeof(float));
+                } else {
+                    host_bytes += 2 * snap_host_round(pos * kvd * sizeof(__nv_bfloat16));
+                }
+            }
+            host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * kvd * sizeof(__nv_bfloat16));
+            host_bytes += 2 * snap_host_round((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+        }
+        if (cudaHostAlloc(&snap_host_arena, host_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            snap_host_arena = nullptr;
+            fprintf(stderr, "[warpgrid] Note: could not pin %.1f MiB host RAM for prefix snapshot %d; keeping %d snapshot(s)\n",
+                    (double)host_bytes / (1024.0 * 1024.0), snapshots_in_vram, snapshots_in_vram);
+            num_snapshots = snapshots_in_vram;
+        } else {
+            fprintf(stderr, "[warpgrid] Prefix snapshots: %d (VRAM=%d, pinned host=%d, %.1f MiB host RAM, +0 VRAM)\n",
+                    num_snapshots, snapshots_in_vram, host_snaps, (double)host_bytes / (1024.0 * 1024.0));
+        }
+    }
+    size_t snap_host_off = 0;
+    auto carve_snap_host = [&](size_t bytes) -> void* {
+        if (snap_host_arena == nullptr) return nullptr;
+        void* p = static_cast<uint8_t*>(snap_host_arena) + snap_host_off;
+        snap_host_off += snap_host_round(bytes);
+        return p;
+    };
 
     caches.resize(visits.size());
     size_t kv_bytes_total = 0;
@@ -916,7 +967,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
         if (vc.is_local) {
             if (local_kv_fp8) {
-                size_t snap_pos = (size_t)num_snapshots * vc.cap;
+                size_t snap_pos = (size_t)snapshots_in_vram * vc.cap;
                 size_t kv_fp8_sz = snap_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
                 size_t sc_sz = snap_pos * cfg.num_key_value_heads * sizeof(float);
                 vc.local_k_prefill_snap_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
@@ -925,18 +976,38 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
                 vc.local_v_sc_prefill_snap = (float*)alloc_gpu(sc_sz);
                 kv_bytes_total += 2 * kv_fp8_sz + 2 * sc_sz;
                 fixed_kv_bytes += 2 * kv_fp8_sz + 2 * sc_sz;
+                if (snap_host_arena) {
+                    size_t h_pos = (size_t)host_snaps * vc.cap;
+                    size_t h_kv = h_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
+                    size_t h_sc = h_pos * cfg.num_key_value_heads * sizeof(float);
+                    vc.local_k_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
+                    vc.local_v_prefill_snap_fp8_h = (uint8_t*)carve_snap_host(h_kv);
+                    vc.local_k_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
+                    vc.local_v_sc_prefill_snap_h = (float*)carve_snap_host(h_sc);
+                }
             } else {
-                size_t kv_sz = (size_t)num_snapshots * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                size_t kv_sz = (size_t)snapshots_in_vram * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
                 vc.local_k_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
                 vc.local_v_prefill_snap = (__nv_bfloat16*)alloc_gpu(kv_sz);
                 kv_bytes_total += 2 * kv_sz;
                 fixed_kv_bytes += 2 * kv_sz;
+                if (snap_host_arena) {
+                    size_t h_kv = (size_t)host_snaps * vc.cap * cfg.num_key_value_heads * cfg.head_dim * sizeof(__nv_bfloat16);
+                    vc.local_k_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
+                    vc.local_v_prefill_snap_h = (__nv_bfloat16*)carve_snap_host(h_kv);
+                }
             }
         }
-        vc.k_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
-        vc.v_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * kv_dim * sizeof(__nv_bfloat16));
-        vc.attn_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
-        vc.mlp_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)num_snapshots * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+        vc.k_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * kv_dim * sizeof(__nv_bfloat16));
+        vc.v_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * kv_dim * sizeof(__nv_bfloat16));
+        vc.attn_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+        vc.mlp_conv_prefill_snap = (__nv_bfloat16*)alloc_gpu((size_t)snapshots_in_vram * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+        if (snap_host_arena) {
+            vc.k_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
+            vc.v_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * kv_dim * sizeof(__nv_bfloat16));
+            vc.attn_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+            vc.mlp_conv_prefill_snap_h = (__nv_bfloat16*)carve_snap_host((size_t)host_snaps * 3 * cfg.hidden_size * sizeof(__nv_bfloat16));
+        }
     }
 
     size_t free_mem = 0, total_mem = 0;
@@ -1179,7 +1250,29 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         if (tp_size == 1 && unembed_bf16x != nullptr) {
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
-        dspark.alloc_df2_snapshots(num_snapshots);
+        dspark.alloc_df2_snapshots(num_snapshots, snapshots_in_vram);
+        // If the DFlash2 host tier could not be pinned, df2_num_snapshots falls back to the VRAM count.
+        // Shrink the target's snapshot count to match so the server never marks a snapshot id valid for
+        // DFlash2 without drafter storage behind it. df2_num_snapshots == 0 means DFlash2 snapshots were
+        // not allocated at all (not a host-tier failure); keep the target snapshots then. Only reachable
+        // with tp_size == 1 (host tier is disabled for TP>1), so ranks cannot diverge here.
+        if (dspark.df2_num_snapshots > 0 && dspark.df2_num_snapshots < num_snapshots) {
+            fprintf(stderr, "[warpgrid] Note: DFlash2 host snapshot tier unavailable; prefix snapshots %d -> %d\n",
+                    num_snapshots, dspark.df2_num_snapshots);
+            num_snapshots = dspark.df2_num_snapshots;
+            snapshots_in_vram = std::min(snapshots_in_vram, num_snapshots);
+            if (num_snapshots <= snapshots_in_vram && snap_host_arena != nullptr) {
+                for (auto& vc : caches) {
+                    vc.local_k_prefill_snap_fp8_h = vc.local_v_prefill_snap_fp8_h = nullptr;
+                    vc.local_k_sc_prefill_snap_h = vc.local_v_sc_prefill_snap_h = nullptr;
+                    vc.local_k_prefill_snap_h = vc.local_v_prefill_snap_h = nullptr;
+                    vc.k_conv_prefill_snap_h = vc.v_conv_prefill_snap_h = nullptr;
+                    vc.attn_conv_prefill_snap_h = vc.mlp_conv_prefill_snap_h = nullptr;
+                }
+                cudaFreeHost(snap_host_arena);
+                snap_host_arena = nullptr;
+            }
+        }
     } else if (draft_k > 0 && tp_rank == 0) {
         if (low_mem && unembed_w == nullptr) {
             fprintf(stderr, "[warpgrid] Legacy DSpark drafter requires full BF16 unembed; use --dflash2 in --low-mem mode\n");
@@ -1372,40 +1465,30 @@ bool Inkling2Model::export_prefix_to_ssd(
     }
     payload.local_snap_raw.resize(snap_bytes);
     size_t l_off = 0;
+    const int nkv = cfg.num_key_value_heads;
+    auto d2h_snap = [&](const void* src, size_t bytes) {
+        // cudaMemcpyDefault: the snapshot may live in VRAM or in the pinned host tier.
+        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, src, bytes, cudaMemcpyDefault));
+        l_off += bytes;
+    };
     for (const auto& vc : caches) {
         if (vc.is_local) {
+            const size_t kv_elems = (size_t)vc.cap * kv_dim;
+            const size_t sc_elems = (size_t)vc.cap * nkv;
             if (vc.local_k_prefill_snap_fp8 != nullptr) {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
-                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                int64_t so = (int64_t)snap_id * vc.cap * kv_dim;
-                int64_t sco = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_prefill_snap_fp8 + so, one_kv, cudaMemcpyDeviceToHost));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_prefill_snap_fp8 + so, one_kv, cudaMemcpyDeviceToHost));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_sc_prefill_snap + sco, one_sc, cudaMemcpyDeviceToHost));
-                l_off += one_sc;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_sc_prefill_snap + sco, one_sc, cudaMemcpyDeviceToHost));
-                l_off += one_sc;
+                d2h_snap(split_snapshot_ptr(vc.local_k_prefill_snap_fp8, vc.local_k_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                d2h_snap(split_snapshot_ptr(vc.local_v_prefill_snap_fp8, vc.local_v_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                d2h_snap(split_snapshot_ptr(vc.local_k_sc_prefill_snap, vc.local_k_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
+                d2h_snap(split_snapshot_ptr(vc.local_v_sc_prefill_snap, vc.local_v_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
             } else {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-                int64_t so = (int64_t)snap_id * vc.cap * kv_dim;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_k_prefill_snap + so, one_kv, cudaMemcpyDeviceToHost));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.local_v_prefill_snap + so, one_kv, cudaMemcpyDeviceToHost));
-                l_off += one_kv;
+                d2h_snap(split_snapshot_ptr(vc.local_k_prefill_snap, vc.local_k_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
+                d2h_snap(split_snapshot_ptr(vc.local_v_prefill_snap, vc.local_v_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
             }
         }
-        int64_t ko = (int64_t)snap_id * 3 * kv_dim;
-        int64_t doff = (int64_t)snap_id * 3 * D;
-        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.k_conv_prefill_snap + ko, conv_kv_bytes, cudaMemcpyDeviceToHost));
-        l_off += conv_kv_bytes;
-        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.v_conv_prefill_snap + ko, conv_kv_bytes, cudaMemcpyDeviceToHost));
-        l_off += conv_kv_bytes;
-        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.attn_conv_prefill_snap + doff, conv_d_bytes, cudaMemcpyDeviceToHost));
-        l_off += conv_d_bytes;
-        CHECK_CUDA(cudaMemcpy(payload.local_snap_raw.data() + l_off, vc.mlp_conv_prefill_snap + doff, conv_d_bytes, cudaMemcpyDeviceToHost));
-        l_off += conv_d_bytes;
+        d2h_snap(split_snapshot_ptr(vc.k_conv_prefill_snap, vc.k_conv_prefill_snap_h, snap_id, snapshots_in_vram, (size_t)3 * kv_dim), conv_kv_bytes);
+        d2h_snap(split_snapshot_ptr(vc.v_conv_prefill_snap, vc.v_conv_prefill_snap_h, snap_id, snapshots_in_vram, (size_t)3 * kv_dim), conv_kv_bytes);
+        d2h_snap(split_snapshot_ptr(vc.attn_conv_prefill_snap, vc.attn_conv_prefill_snap_h, snap_id, snapshots_in_vram, (size_t)3 * D), conv_d_bytes);
+        d2h_snap(split_snapshot_ptr(vc.mlp_conv_prefill_snap, vc.mlp_conv_prefill_snap_h, snap_id, snapshots_in_vram, (size_t)3 * D), conv_d_bytes);
     }
 
     return ssd_cache.save(std::move(payload));
@@ -1494,40 +1577,30 @@ bool Inkling2Model::import_prefix_from_ssd(
     }
 
     size_t l_off = 0;
+    const int nkv = cfg.num_key_value_heads;
+    auto h2d_snap = [&](void* dst, size_t bytes) {
+        // cudaMemcpyDefault: the snapshot may live in VRAM or in the pinned host tier.
+        CHECK_CUDA(cudaMemcpyAsync(dst, payload.local_snap_raw.data() + l_off, bytes, cudaMemcpyDefault, stream));
+        l_off += bytes;
+    };
     for (auto& vc : caches) {
         if (vc.is_local) {
+            const size_t kv_elems = (size_t)vc.cap * kv_dim;
+            const size_t sc_elems = (size_t)vc.cap * nkv;
             if (vc.local_k_prefill_snap_fp8 != nullptr) {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
-                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                int64_t so = (int64_t)sid * vc.cap * kv_dim;
-                int64_t sco = (int64_t)sid * vc.cap * cfg.num_key_value_heads;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap_fp8 + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap_fp8 + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_sc_prefill_snap + sco, payload.local_snap_raw.data() + l_off, one_sc, cudaMemcpyHostToDevice, stream));
-                l_off += one_sc;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_sc_prefill_snap + sco, payload.local_snap_raw.data() + l_off, one_sc, cudaMemcpyHostToDevice, stream));
-                l_off += one_sc;
+                h2d_snap(split_snapshot_ptr(vc.local_k_prefill_snap_fp8, vc.local_k_prefill_snap_fp8_h, sid, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                h2d_snap(split_snapshot_ptr(vc.local_v_prefill_snap_fp8, vc.local_v_prefill_snap_fp8_h, sid, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                h2d_snap(split_snapshot_ptr(vc.local_k_sc_prefill_snap, vc.local_k_sc_prefill_snap_h, sid, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
+                h2d_snap(split_snapshot_ptr(vc.local_v_sc_prefill_snap, vc.local_v_sc_prefill_snap_h, sid, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
             } else {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-                int64_t so = (int64_t)sid * vc.cap * kv_dim;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
-                l_off += one_kv;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap + so, payload.local_snap_raw.data() + l_off, one_kv, cudaMemcpyHostToDevice, stream));
-                l_off += one_kv;
+                h2d_snap(split_snapshot_ptr(vc.local_k_prefill_snap, vc.local_k_prefill_snap_h, sid, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
+                h2d_snap(split_snapshot_ptr(vc.local_v_prefill_snap, vc.local_v_prefill_snap_h, sid, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
             }
         }
-        int64_t ko = (int64_t)sid * 3 * kv_dim;
-        int64_t doff = (int64_t)sid * 3 * D;
-        CHECK_CUDA(cudaMemcpyAsync(vc.k_conv_prefill_snap + ko, payload.local_snap_raw.data() + l_off, conv_kv_bytes, cudaMemcpyHostToDevice, stream));
-        l_off += conv_kv_bytes;
-        CHECK_CUDA(cudaMemcpyAsync(vc.v_conv_prefill_snap + ko, payload.local_snap_raw.data() + l_off, conv_kv_bytes, cudaMemcpyHostToDevice, stream));
-        l_off += conv_kv_bytes;
-        CHECK_CUDA(cudaMemcpyAsync(vc.attn_conv_prefill_snap + doff, payload.local_snap_raw.data() + l_off, conv_d_bytes, cudaMemcpyHostToDevice, stream));
-        l_off += conv_d_bytes;
-        CHECK_CUDA(cudaMemcpyAsync(vc.mlp_conv_prefill_snap + doff, payload.local_snap_raw.data() + l_off, conv_d_bytes, cudaMemcpyHostToDevice, stream));
-        l_off += conv_d_bytes;
+        h2d_snap(split_snapshot_ptr(vc.k_conv_prefill_snap, vc.k_conv_prefill_snap_h, sid, snapshots_in_vram, (size_t)3 * kv_dim), conv_kv_bytes);
+        h2d_snap(split_snapshot_ptr(vc.v_conv_prefill_snap, vc.v_conv_prefill_snap_h, sid, snapshots_in_vram, (size_t)3 * kv_dim), conv_kv_bytes);
+        h2d_snap(split_snapshot_ptr(vc.attn_conv_prefill_snap, vc.attn_conv_prefill_snap_h, sid, snapshots_in_vram, (size_t)3 * D), conv_d_bytes);
+        h2d_snap(split_snapshot_ptr(vc.mlp_conv_prefill_snap, vc.mlp_conv_prefill_snap_h, sid, snapshots_in_vram, (size_t)3 * D), conv_d_bytes);
     }
     CHECK_CUDA(cudaStreamSynchronize(stream));
 
@@ -1566,35 +1639,31 @@ void Inkling2Model::save_boundary_snapshot(int slot_id, int snap_id) {
     }
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
+    const int nkv = cfg.num_key_value_heads;
+    // cudaMemcpyDefault: snapshot ids >= snapshots_in_vram live in pinned host RAM (async DMA on `stream`).
+    auto cp = [&](void* dst, const void* src, size_t bytes) {
+        CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream));
+    };
     for (auto& vc : caches) {
         if (vc.is_local) {
+            const size_t kv_elems = (size_t)vc.cap * kv_dim;
+            const size_t sc_elems = (size_t)vc.cap * nkv;
             if (vc.k_cache_fp8) {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
-                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                int64_t src_off = (int64_t)slot_id * vc.cap * kv_dim;
-                int64_t dst_off = (int64_t)snap_id * vc.cap * kv_dim;
-                int64_t sc_src = (int64_t)slot_id * vc.cap * cfg.num_key_value_heads;
-                int64_t sc_dst = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap_fp8 + dst_off, vc.k_cache_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap_fp8 + dst_off, vc.v_cache_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_sc_prefill_snap + sc_dst, vc.k_scale_fp8 + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_sc_prefill_snap + sc_dst, vc.v_scale_fp8 + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+                cp(split_snapshot_ptr(vc.local_k_prefill_snap_fp8, vc.local_k_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), vc.k_cache_fp8 + (int64_t)slot_id * kv_elems, kv_elems * sizeof(uint8_t));
+                cp(split_snapshot_ptr(vc.local_v_prefill_snap_fp8, vc.local_v_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), vc.v_cache_fp8 + (int64_t)slot_id * kv_elems, kv_elems * sizeof(uint8_t));
+                cp(split_snapshot_ptr(vc.local_k_sc_prefill_snap, vc.local_k_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), vc.k_scale_fp8 + (int64_t)slot_id * sc_elems, sc_elems * sizeof(float));
+                cp(split_snapshot_ptr(vc.local_v_sc_prefill_snap, vc.local_v_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), vc.v_scale_fp8 + (int64_t)slot_id * sc_elems, sc_elems * sizeof(float));
             } else {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-                int64_t src_off = (int64_t)slot_id * vc.cap * kv_dim;
-                int64_t dst_off = (int64_t)snap_id * vc.cap * kv_dim;
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_k_prefill_snap + dst_off, vc.k_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.local_v_prefill_snap + dst_off, vc.v_cache + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                cp(split_snapshot_ptr(vc.local_k_prefill_snap, vc.local_k_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), vc.k_cache + (int64_t)slot_id * kv_elems, kv_elems * sizeof(__nv_bfloat16));
+                cp(split_snapshot_ptr(vc.local_v_prefill_snap, vc.local_v_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), vc.v_cache + (int64_t)slot_id * kv_elems, kv_elems * sizeof(__nv_bfloat16));
             }
         }
-        int64_t k_src = (int64_t)slot_id * 3 * kv_dim;
-        int64_t k_dst = (int64_t)snap_id * 3 * kv_dim;
-        int64_t d_src = (int64_t)slot_id * 3 * D;
-        int64_t d_dst = (int64_t)snap_id * 3 * D;
-        CHECK_CUDA(cudaMemcpyAsync(vc.k_conv_prefill_snap + k_dst, vc.k_conv_state + k_src, 3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.v_conv_prefill_snap + k_dst, vc.v_conv_state + k_src, 3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.attn_conv_prefill_snap + d_dst, vc.attn_conv_state + d_src, 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.mlp_conv_prefill_snap + d_dst, vc.mlp_conv_state + d_src, 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+        const size_t ck = (size_t)3 * kv_dim;
+        const size_t cd = (size_t)3 * D;
+        cp(split_snapshot_ptr(vc.k_conv_prefill_snap, vc.k_conv_prefill_snap_h, snap_id, snapshots_in_vram, ck), vc.k_conv_state + (int64_t)slot_id * ck, ck * sizeof(__nv_bfloat16));
+        cp(split_snapshot_ptr(vc.v_conv_prefill_snap, vc.v_conv_prefill_snap_h, snap_id, snapshots_in_vram, ck), vc.v_conv_state + (int64_t)slot_id * ck, ck * sizeof(__nv_bfloat16));
+        cp(split_snapshot_ptr(vc.attn_conv_prefill_snap, vc.attn_conv_prefill_snap_h, snap_id, snapshots_in_vram, cd), vc.attn_conv_state + (int64_t)slot_id * cd, cd * sizeof(__nv_bfloat16));
+        cp(split_snapshot_ptr(vc.mlp_conv_prefill_snap, vc.mlp_conv_prefill_snap_h, snap_id, snapshots_in_vram, cd), vc.mlp_conv_state + (int64_t)slot_id * cd, cd * sizeof(__nv_bfloat16));
     }
     dspark.save_df2_snapshot(slot_id, snap_id, stream);
 }
@@ -1610,35 +1679,31 @@ void Inkling2Model::restore_boundary_snapshot(int slot_id, int snap_id) {
     }
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
+    const int nkv = cfg.num_key_value_heads;
+    // cudaMemcpyDefault: snapshot ids >= snapshots_in_vram live in pinned host RAM (async DMA on `stream`).
+    auto cp = [&](void* dst, const void* src, size_t bytes) {
+        CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream));
+    };
     for (auto& vc : caches) {
         if (vc.is_local) {
+            const size_t kv_elems = (size_t)vc.cap * kv_dim;
+            const size_t sc_elems = (size_t)vc.cap * nkv;
             if (vc.k_cache_fp8) {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(uint8_t);
-                size_t one_sc = (size_t)vc.cap * cfg.num_key_value_heads * sizeof(float);
-                int64_t src_off = (int64_t)snap_id * vc.cap * kv_dim;
-                int64_t dst_off = (int64_t)slot_id * vc.cap * kv_dim;
-                int64_t sc_src = (int64_t)snap_id * vc.cap * cfg.num_key_value_heads;
-                int64_t sc_dst = (int64_t)slot_id * vc.cap * cfg.num_key_value_heads;
-                CHECK_CUDA(cudaMemcpyAsync(vc.k_cache_fp8 + dst_off, vc.local_k_prefill_snap_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.v_cache_fp8 + dst_off, vc.local_v_prefill_snap_fp8 + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.k_scale_fp8 + sc_dst, vc.local_k_sc_prefill_snap + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.v_scale_fp8 + sc_dst, vc.local_v_sc_prefill_snap + sc_src, one_sc, cudaMemcpyDeviceToDevice, stream));
+                cp(vc.k_cache_fp8 + (int64_t)slot_id * kv_elems, split_snapshot_ptr(vc.local_k_prefill_snap_fp8, vc.local_k_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                cp(vc.v_cache_fp8 + (int64_t)slot_id * kv_elems, split_snapshot_ptr(vc.local_v_prefill_snap_fp8, vc.local_v_prefill_snap_fp8_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(uint8_t));
+                cp(vc.k_scale_fp8 + (int64_t)slot_id * sc_elems, split_snapshot_ptr(vc.local_k_sc_prefill_snap, vc.local_k_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
+                cp(vc.v_scale_fp8 + (int64_t)slot_id * sc_elems, split_snapshot_ptr(vc.local_v_sc_prefill_snap, vc.local_v_sc_prefill_snap_h, snap_id, snapshots_in_vram, sc_elems), sc_elems * sizeof(float));
             } else {
-                size_t one_kv = (size_t)vc.cap * kv_dim * sizeof(__nv_bfloat16);
-                int64_t src_off = (int64_t)snap_id * vc.cap * kv_dim;
-                int64_t dst_off = (int64_t)slot_id * vc.cap * kv_dim;
-                CHECK_CUDA(cudaMemcpyAsync(vc.k_cache + dst_off, vc.local_k_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
-                CHECK_CUDA(cudaMemcpyAsync(vc.v_cache + dst_off, vc.local_v_prefill_snap + src_off, one_kv, cudaMemcpyDeviceToDevice, stream));
+                cp(vc.k_cache + (int64_t)slot_id * kv_elems, split_snapshot_ptr(vc.local_k_prefill_snap, vc.local_k_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
+                cp(vc.v_cache + (int64_t)slot_id * kv_elems, split_snapshot_ptr(vc.local_v_prefill_snap, vc.local_v_prefill_snap_h, snap_id, snapshots_in_vram, kv_elems), kv_elems * sizeof(__nv_bfloat16));
             }
         }
-        int64_t k_src = (int64_t)snap_id * 3 * kv_dim;
-        int64_t k_dst = (int64_t)slot_id * 3 * kv_dim;
-        int64_t d_src = (int64_t)snap_id * 3 * D;
-        int64_t d_dst = (int64_t)slot_id * 3 * D;
-        CHECK_CUDA(cudaMemcpyAsync(vc.k_conv_state + k_dst, vc.k_conv_prefill_snap + k_src, 3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.v_conv_state + k_dst, vc.v_conv_prefill_snap + k_src, 3 * kv_dim * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.attn_conv_state + d_dst, vc.attn_conv_prefill_snap + d_src, 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
-        CHECK_CUDA(cudaMemcpyAsync(vc.mlp_conv_state + d_dst, vc.mlp_conv_prefill_snap + d_src, 3 * D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
+        const size_t ck = (size_t)3 * kv_dim;
+        const size_t cd = (size_t)3 * D;
+        cp(vc.k_conv_state + (int64_t)slot_id * ck, split_snapshot_ptr(vc.k_conv_prefill_snap, vc.k_conv_prefill_snap_h, snap_id, snapshots_in_vram, ck), ck * sizeof(__nv_bfloat16));
+        cp(vc.v_conv_state + (int64_t)slot_id * ck, split_snapshot_ptr(vc.v_conv_prefill_snap, vc.v_conv_prefill_snap_h, snap_id, snapshots_in_vram, ck), ck * sizeof(__nv_bfloat16));
+        cp(vc.attn_conv_state + (int64_t)slot_id * cd, split_snapshot_ptr(vc.attn_conv_prefill_snap, vc.attn_conv_prefill_snap_h, snap_id, snapshots_in_vram, cd), cd * sizeof(__nv_bfloat16));
+        cp(vc.mlp_conv_state + (int64_t)slot_id * cd, split_snapshot_ptr(vc.mlp_conv_prefill_snap, vc.mlp_conv_prefill_snap_h, snap_id, snapshots_in_vram, cd), cd * sizeof(__nv_bfloat16));
     }
     dspark.restore_df2_snapshot(slot_id, snap_id, stream);
 }

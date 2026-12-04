@@ -272,6 +272,15 @@ public:
     float* df2_k_sc_snap[5] = {};
     float* df2_v_sc_snap[5] = {};
     int df2_num_snapshots = 0;
+    // Snapshot ids >= df2_snaps_in_vram live in a pinned host-RAM arena (zero extra VRAM).
+    int df2_snaps_in_vram = 0;
+    void* df2_snap_host_arena = nullptr;
+    __nv_bfloat16* df2_k_snap_h[5] = {};
+    __nv_bfloat16* df2_v_snap_h[5] = {};
+    uint8_t* df2_k_snap_fp8_h[5] = {};
+    uint8_t* df2_v_snap_fp8_h[5] = {};
+    float* df2_k_sc_snap_h[5] = {};
+    float* df2_v_sc_snap_h[5] = {};
 
     __nv_bfloat16* df2_ctx_cat = nullptr;
     __nv_bfloat16* df2_ctx_fc = nullptr;
@@ -329,7 +338,7 @@ public:
                       const SafetensorsFile* target_st = nullptr,
                       bool low_mem = false);
 
-    void alloc_df2_snapshots(int num_snaps);
+    void alloc_df2_snapshots(int num_snaps, int num_vram_snaps = -1);
     void save_df2_snapshot(int slot_id, int snap_id, cudaStream_t s);
     void restore_df2_snapshot(int slot_id, int snap_id, cudaStream_t s);
 

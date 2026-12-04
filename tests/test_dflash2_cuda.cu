@@ -5451,6 +5451,116 @@ static void test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head() {
     CHECK_CUDA_TEST(cudaStreamDestroy(st));
 }
 
+// H2 (E1 cross-review): a zero weight code against a huge finite BF16 activation (2^126) must give
+// exactly 0 * x == 0. The old biased (q + 8) * x - 8 * x fold overflowed to inf there.
+static void test_q3_q2_huge_finite_bf16_zero_code_no_overflow() {
+    const int D = 64, inter = 64;
+    const float gate_cap = 4.0f, up_cap = 25.0f;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> xdist(-0.6f, 0.6f);
+    std::uniform_real_distribution<float> sdist(0.01f, 0.08f);
+    std::uniform_real_distribution<float> mdist(-0.25f, 0.05f);
+
+    std::vector<__nv_bfloat16> h_x(D);
+    for (auto& v : h_x) v = __float2bfloat16(xdist(rng));
+    h_x[0] = __float2bfloat16(std::ldexp(1.0f, 126)); // finite BF16, exact
+    std::vector<uint16_t> h_x_u16(D);
+    std::memcpy(h_x_u16.data(), h_x.data(), D * sizeof(uint16_t));
+
+    // Random codes everywhere except column 0 of every w13 row (code 0). w13 min = 0 so the exact
+    // reference stays finite; w2 is fully random.
+    std::vector<uint8_t> w13_lo((size_t)(2 * inter) * (D / 4)), w13_hi((size_t)(2 * inter) * (D / 8));
+    std::vector<__half> w13_sc((size_t)(2 * inter) * (D / 64)), w13_mn((size_t)(2 * inter) * (D / 64));
+    std::vector<uint8_t> w2_lo((size_t)D * (inter / 4)), w2_hi((size_t)D * (inter / 8));
+    std::vector<__half> w2_sc((size_t)D * (inter / 64)), w2_mn((size_t)D * (inter / 64));
+    for (auto& b : w13_lo) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w13_hi) b = (uint8_t)(rng() & 0xFF);
+    for (int r = 0; r < 2 * inter; ++r) {
+        w13_lo[(size_t)r * (D / 4)] &= 0xFCu;
+        w13_hi[(size_t)r * (D / 8)] &= 0xFEu;
+    }
+    for (auto& v : w13_sc) v = __float2half(sdist(rng));
+    for (auto& v : w13_mn) v = __float2half(0.0f);
+    for (auto& b : w2_lo) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w2_hi) b = (uint8_t)(rng() & 0xFF);
+    for (auto& v : w2_sc) v = __float2half(sdist(rng));
+    for (auto& v : w2_mn) v = __float2half(mdist(rng));
+
+    __nv_bfloat16* d_x = nullptr;
+    int32_t* d_tok = nullptr;
+    float *d_gam = nullptr, *d_act = nullptr, *d_out = nullptr;
+    uint8_t *d_w13_lo = nullptr, *d_w13_hi = nullptr, *d_w2_lo = nullptr, *d_w2_hi = nullptr;
+    __half *d_w13_sc = nullptr, *d_w13_mn = nullptr, *d_w2_sc = nullptr, *d_w2_mn = nullptr;
+    CHECK_CUDA_TEST(cudaMalloc(&d_x, D * sizeof(__nv_bfloat16)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_tok, sizeof(int32_t)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_gam, sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_act, inter * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_out, D * sizeof(float)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13_lo, w13_lo.size()));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13_hi, w13_hi.size()));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13_sc, w13_sc.size() * sizeof(__half)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w13_mn, w13_mn.size() * sizeof(__half)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2_lo, w2_lo.size()));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2_hi, w2_hi.size()));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2_sc, w2_sc.size() * sizeof(__half)));
+    CHECK_CUDA_TEST(cudaMalloc(&d_w2_mn, w2_mn.size() * sizeof(__half)));
+    const int32_t tok = 0;
+    const float gam = 0.75f;
+    CHECK_CUDA_TEST(cudaMemcpy(d_x, h_x.data(), D * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_tok, &tok, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_gam, &gam, sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w13_lo, w13_lo.data(), w13_lo.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w13_hi, w13_hi.data(), w13_hi.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w13_sc, w13_sc.data(), w13_sc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w13_mn, w13_mn.data(), w13_mn.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w2_lo, w2_lo.data(), w2_lo.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w2_hi, w2_hi.data(), w2_hi.size(), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w2_sc, w2_sc.data(), w2_sc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(d_w2_mn, w2_mn.data(), w2_mn.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+    ink::CpuMoeExecutor cpu_exec(2);
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool q3 = (pass == 0);
+        ink::ExpertWeightView vw{};
+        vw.kind = q3 ? ink::MoeQuantKind::Q3_G64 : ink::MoeQuantKind::Q2_G64;
+        vw.w13_a = w13_lo.data();
+        vw.w13_b = q3 ? w13_hi.data() : nullptr;
+        vw.w13_sc_f16 = reinterpret_cast<const uint16_t*>(w13_sc.data());
+        vw.w13_mn_f16 = reinterpret_cast<const uint16_t*>(w13_mn.data());
+        vw.w2_a = w2_lo.data();
+        vw.w2_b = q3 ? w2_hi.data() : nullptr;
+        vw.w2_sc_f16 = reinterpret_cast<const uint16_t*>(w2_sc.data());
+        vw.w2_mn_f16 = reinterpret_cast<const uint16_t*>(w2_mn.data());
+        std::vector<float> cpu_out(D, 0.0f);
+        cpu_exec.run_single_expert(vw, h_x_u16.data(), &tok, &gam, cpu_out.data(), 1, D, inter, gate_cap, up_cap);
+
+        CHECK_CUDA_TEST(cudaMemset(d_out, 0, D * sizeof(float)));
+        if (q3) {
+            ink::launch_moe_single_expert_q3(d_x, d_tok, d_gam, d_w13_lo, d_w13_hi, d_w13_sc, d_w13_mn,
+                                             d_w2_lo, d_w2_hi, d_w2_sc, d_w2_mn, d_act, d_out,
+                                             1, D, inter, gate_cap, up_cap, 0);
+        } else {
+            ink::launch_moe_single_expert_q2(d_x, d_tok, d_gam, d_w13_lo, d_w13_sc, d_w13_mn,
+                                             d_w2_lo, d_w2_sc, d_w2_mn, d_act, d_out,
+                                             1, D, inter, gate_cap, up_cap, 0);
+        }
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<float> gpu_out(D);
+        CHECK_CUDA_TEST(cudaMemcpy(gpu_out.data(), d_out, D * sizeof(float), cudaMemcpyDeviceToHost));
+        bool all_finite = true;
+        float max_err = 0.0f;
+        for (int i = 0; i < D; ++i) {
+            all_finite = all_finite && std::isfinite(gpu_out[i]) && std::isfinite(cpu_out[i]);
+            max_err = std::max(max_err, std::fabs(gpu_out[i] - cpu_out[i]));
+        }
+        EXPECT_TRUE(all_finite);
+        EXPECT_TRUE(max_err < 1e-3f);
+    }
+    cudaFree(d_x); cudaFree(d_tok); cudaFree(d_gam); cudaFree(d_act); cudaFree(d_out);
+    cudaFree(d_w13_lo); cudaFree(d_w13_hi); cudaFree(d_w13_sc); cudaFree(d_w13_mn);
+    cudaFree(d_w2_lo); cudaFree(d_w2_hi); cudaFree(d_w2_sc); cudaFree(d_w2_mn);
+}
+
 static void test_q3_q2_and_single_expert_cuda_vs_cpu_golden() {
     const int T = 3, D = 256, inter = 128, E = 4, K = 2;
     const float gate_cap = 4.0f, up_cap = 25.0f;
@@ -5682,6 +5792,31 @@ static void test_q3_q2_and_single_expert_cuda_vs_cpu_golden() {
     cudaFree(d_w2_lo); cudaFree(d_w2_hi); cudaFree(d_w2_sc); cudaFree(d_w2_mn);
 }
 
+static void test_tier_lfu_aged_lru_phase_change() {
+    const int slots = 2;
+    EXPECT_TRUE(ink::TierLfuAgedLruPolicy::decay_period(slots) == 256u);
+
+    std::vector<uint32_t> hits = {64u, 8u};
+    std::vector<uint64_t> scores = {64u, 8u};
+    std::vector<uint64_t> last_steps = {250u, 255u};
+    auto select = [&](uint64_t candidate_score, uint64_t now) {
+        return ink::TierLfuAgedLruPolicy::select_slot(
+            slots, candidate_score, now,
+            [](int) { return true; },
+            [&](int s) { return scores[(size_t)s]; },
+            [&](int s) { return last_steps[(size_t)s]; });
+    };
+
+    // A new phase cannot immediately displace the still-frequent old working set.
+    EXPECT_TRUE(select(4u, 256u) == -1);
+
+    // After periodic aging, the once-hot but now-old entry becomes the eviction victim.
+    for (int i = 0; i < 6; ++i) ink::TierLfuAgedLruPolicy::decay(hits);
+    for (int i = 0; i < slots; ++i) scores[(size_t)i] = std::max<uint64_t>(1u, hits[(size_t)i]);
+    EXPECT_TRUE(hits[0] == 1u && hits[1] == 0u);
+    EXPECT_TRUE(select(4u, 6u * 256u) == 0);
+}
+
 static void test_moe_tier_manager_3tier_parity() {
     // Build a synthetic 2-layer Q3_G64 safetensors checkpoint on disk and run MoeTierManager
     // exercising ALL 3 tiers: VRAM slot hits + overlapped CPU AVX2 misses + async PCIe streaming + bounded RAM LRU!
@@ -5752,16 +5887,20 @@ static void test_moe_tier_manager_3tier_parity() {
     cublasCreate(&cublas);
     cublasSetStream(cublas, stream);
 
-    // Constrain VRAM pool via vram_budget_gb so only a subset of experts fit in VRAM,
-    // and set cpu_max_m_override = 1 so M=1 runs on CPU AVX2 and M>=2 streams over PCIe!
+    // Constrain VRAM so only a subset fits, bound RAM to force Tier-3 paging, and stream
+    // every miss so the test covers both pinned DMA and mapped-host UVA for cold M=1.
     size_t free_m = 0, total_m = 0;
     CHECK_CUDA_TEST(cudaMemGetInfo(&free_m, &total_m));
     double used_gb = (double)(total_m - free_m) / (1024.0 * 1024.0 * 1024.0);
     // Allow ~2 experts in VRAM pool (each synthetic expert is ~44 KB)
     ink::MoeTierManager tm;
+    tm.set_uva_zerocopy(true);
     tm.register_layers(&st, num_layers, E, D, inter, K, T, gate_cap, up_cap, 1, 2, 3);
-    tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 1, stream); // forces VRAM + CPU + PCIe + bounded RAM LRU!
+    tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 0, stream);
     EXPECT_TRUE(tm.active());
+    EXPECT_TRUE(tm.bounded_ram_mode());
+    EXPECT_TRUE(tm.ram_pool_is_pinned());
+    EXPECT_TRUE(tm.uva_zerocopy_available());
 
     std::vector<__nv_bfloat16> h_x((size_t)T * D);
     for (auto& v : h_x) v = __float2bfloat16(xdist(rng));
@@ -5829,14 +5968,17 @@ static void test_moe_tier_manager_3tier_parity() {
         }
         float max_err = 0.0f;
         for (int i = 0; i < T * D; ++i) {
-            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - ref[i]));
+            const float cpu_bf16 = __bfloat162float(__float2bfloat16(ref[i]));
+            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - cpu_bf16));
         }
-        EXPECT_TRUE(max_err < 0.05f);
+        EXPECT_TRUE(max_err < 5e-3f);
     }
 
-    // Verify all 3 execution paths were exercised (VRAM hits or misses across CPU + PCIe)
+    // Verify resident VRAM, direct pinned DMA, and cold mapped-host zero-copy all ran.
     EXPECT_TRUE(tm.stats().total_expert_calls == 8);
-    EXPECT_TRUE(tm.stats().cpu_executions >= 1 || tm.stats().pcie_streams >= 1);
+    EXPECT_TRUE(tm.stats().vram_hits >= 1);
+    EXPECT_TRUE(tm.stats().ram_pinned_dmas >= 1);
+    EXPECT_TRUE(tm.stats().ram_uva_zerocopy >= 1);
 
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_ids); cudaFree(d_wts);
     cudaFree(d_etok); cudaFree(d_egam); cudaFree(d_act); cudaFree(d_of32);
@@ -6077,6 +6219,8 @@ int main() {
     run_test("test_batched_fp8_attn_overlay_and_nvfp4_grid_parity", test_batched_fp8_attn_overlay_and_nvfp4_grid_parity);
     run_test("test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head", test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head);
     run_test("test_q3_q2_and_single_expert_cuda_vs_cpu_golden", test_q3_q2_and_single_expert_cuda_vs_cpu_golden);
+    run_test("test_tier_lfu_aged_lru_phase_change", test_tier_lfu_aged_lru_phase_change);
+    run_test("test_q3_q2_huge_finite_bf16_zero_code_no_overflow", test_q3_q2_huge_finite_bf16_zero_code_no_overflow);
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
     run_test("test_shared_prefix_cascade_attention_parity", test_shared_prefix_cascade_attention_parity);
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);

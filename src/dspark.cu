@@ -1821,6 +1821,7 @@ DSparkDrafter::~DSparkDrafter() {
     if (df2_mxfp8_desc) cublasLtMatmulDescDestroy(df2_mxfp8_desc);
     if (cublas_lt) cublasLtDestroy(cublas_lt);
     for (void* p : allocs) cudaFree(p);
+    if (df2_snap_host_arena) cudaFreeHost(df2_snap_host_arena);
 }
 
 void* DSparkDrafter::alloc_gpu(size_t bytes) {
@@ -3175,22 +3176,52 @@ void DSparkDrafter::draft_tokens(
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
-void DSparkDrafter::alloc_df2_snapshots(int num_snaps) {
+void DSparkDrafter::alloc_df2_snapshots(int num_snaps, int num_vram_snaps) {
     if (!df2_mode || num_snaps <= 0 || df2_kv_cap <= 0) return;
-    df2_num_snapshots = num_snaps;
+    if (num_vram_snaps < 0 || num_vram_snaps > num_snaps) num_vram_snaps = num_snaps;
+    const int host_snaps = num_snaps - num_vram_snaps;
     int kv_dim = df2_kv_heads * df2_head_dim;
+    const size_t kAlign = 256;
+    auto round_up = [&](size_t b) { return (b + kAlign - 1) & ~(kAlign - 1); };
+    const size_t one_kv = df2_kv_fp8 ? (size_t)df2_kv_cap * kv_dim
+                                     : (size_t)df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
+    const size_t one_sc = df2_kv_fp8 ? (size_t)df2_kv_cap * df2_kv_heads * sizeof(float) : 0;
+    if (host_snaps > 0) {
+        size_t host_bytes = (size_t)df2_num_layers *
+            (2 * round_up((size_t)host_snaps * one_kv) + 2 * round_up((size_t)host_snaps * one_sc));
+        if (cudaHostAlloc(&df2_snap_host_arena, host_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            df2_snap_host_arena = nullptr;
+            num_snaps = num_vram_snaps;  // host tier unavailable: snapshot ids >= this are skipped
+        }
+    }
+    df2_num_snapshots = num_snaps;
+    df2_snaps_in_vram = num_vram_snaps;
+    size_t host_off = 0;
+    auto carve = [&](size_t bytes) -> void* {
+        if (!df2_snap_host_arena || bytes == 0) return nullptr;
+        void* p = static_cast<uint8_t*>(df2_snap_host_arena) + host_off;
+        host_off += round_up(bytes);
+        return p;
+    };
     for (int i = 0; i < df2_num_layers; ++i) {
         if (df2_kv_fp8) {
-            size_t sz_fp8 = (size_t)num_snaps * df2_kv_cap * kv_dim;
-            size_t sz_sc = (size_t)num_snaps * df2_kv_cap * df2_kv_heads * sizeof(float);
+            size_t sz_fp8 = (size_t)num_vram_snaps * one_kv;
+            size_t sz_sc = (size_t)num_vram_snaps * one_sc;
             df2_k_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
             df2_v_snap_fp8[i] = (uint8_t*)alloc_gpu(sz_fp8);
             df2_k_sc_snap[i] = (float*)alloc_gpu(sz_sc);
             df2_v_sc_snap[i] = (float*)alloc_gpu(sz_sc);
+            df2_k_snap_fp8_h[i] = (uint8_t*)carve((size_t)host_snaps * one_kv);
+            df2_v_snap_fp8_h[i] = (uint8_t*)carve((size_t)host_snaps * one_kv);
+            df2_k_sc_snap_h[i] = (float*)carve((size_t)host_snaps * one_sc);
+            df2_v_sc_snap_h[i] = (float*)carve((size_t)host_snaps * one_sc);
         } else {
-            size_t sz = (size_t)num_snaps * df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
+            size_t sz = (size_t)num_vram_snaps * one_kv;
             df2_k_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
             df2_v_snap[i] = (__nv_bfloat16*)alloc_gpu(sz);
+            df2_k_snap_h[i] = (__nv_bfloat16*)carve((size_t)host_snaps * one_kv);
+            df2_v_snap_h[i] = (__nv_bfloat16*)carve((size_t)host_snaps * one_kv);
         }
     }
 }
@@ -3199,29 +3230,34 @@ void DSparkDrafter::save_df2_snapshot(int slot_id, int snap_id, cudaStream_t s) 
     if (!df2_mode || df2_num_snapshots <= 0) return;
     if (slot_id < 0 || slot_id >= max_dspark_slots || snap_id < 0 || snap_id >= df2_num_snapshots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
+    const int nv = df2_snaps_in_vram;
+    // cudaMemcpyDefault: snapshot ids >= df2_snaps_in_vram live in pinned host RAM.
     if (df2_kv_fp8) {
         size_t one_fp8 = (size_t)df2_kv_cap * kv_dim;
-        size_t one_sc = (size_t)df2_kv_cap * df2_kv_heads * sizeof(float);
+        size_t one_sc_el = (size_t)df2_kv_cap * df2_kv_heads;
         int64_t src_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
-        int64_t dst_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
         int64_t src_sc = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
-        int64_t dst_sc = (int64_t)snap_id * df2_kv_cap * df2_kv_heads;
         for (int i = 0; i < df2_num_layers; ++i) {
-            if (!df2_k_snap_fp8[i] || !df2_v_snap_fp8[i]) continue;
-            CHECK_CUDA(cudaMemcpyAsync(df2_k_snap_fp8[i] + dst_off, df2_k_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_v_snap_fp8[i] + dst_off, df2_v_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_k_sc_snap[i] + dst_sc, df2_k_sc[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_v_sc_snap[i] + dst_sc, df2_v_sc[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+            uint8_t* kd = split_snapshot_ptr(df2_k_snap_fp8[i], df2_k_snap_fp8_h[i], snap_id, nv, one_fp8);
+            uint8_t* vd = split_snapshot_ptr(df2_v_snap_fp8[i], df2_v_snap_fp8_h[i], snap_id, nv, one_fp8);
+            float* ksd = split_snapshot_ptr(df2_k_sc_snap[i], df2_k_sc_snap_h[i], snap_id, nv, one_sc_el);
+            float* vsd = split_snapshot_ptr(df2_v_sc_snap[i], df2_v_sc_snap_h[i], snap_id, nv, one_sc_el);
+            if (!kd || !vd || !ksd || !vsd) continue;
+            CHECK_CUDA(cudaMemcpyAsync(kd, df2_k_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(vd, df2_v_cache_fp8[i] + src_off, one_fp8, cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(ksd, df2_k_sc[i] + src_sc, one_sc_el * sizeof(float), cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(vsd, df2_v_sc[i] + src_sc, one_sc_el * sizeof(float), cudaMemcpyDefault, s));
         }
         return;
     }
-    size_t one_df2 = (size_t)df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
+    size_t one_el = (size_t)df2_kv_cap * kv_dim;
     int64_t src_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
-    int64_t dst_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
     for (int i = 0; i < df2_num_layers; ++i) {
-        if (!df2_k_snap[i] || !df2_v_snap[i]) continue;
-        CHECK_CUDA(cudaMemcpyAsync(df2_k_snap[i] + dst_off, df2_k_cache[i] + src_off, one_df2, cudaMemcpyDeviceToDevice, s));
-        CHECK_CUDA(cudaMemcpyAsync(df2_v_snap[i] + dst_off, df2_v_cache[i] + src_off, one_df2, cudaMemcpyDeviceToDevice, s));
+        __nv_bfloat16* kd = split_snapshot_ptr(df2_k_snap[i], df2_k_snap_h[i], snap_id, nv, one_el);
+        __nv_bfloat16* vd = split_snapshot_ptr(df2_v_snap[i], df2_v_snap_h[i], snap_id, nv, one_el);
+        if (!kd || !vd) continue;
+        CHECK_CUDA(cudaMemcpyAsync(kd, df2_k_cache[i] + src_off, one_el * sizeof(__nv_bfloat16), cudaMemcpyDefault, s));
+        CHECK_CUDA(cudaMemcpyAsync(vd, df2_v_cache[i] + src_off, one_el * sizeof(__nv_bfloat16), cudaMemcpyDefault, s));
     }
 }
 
@@ -3229,29 +3265,33 @@ void DSparkDrafter::restore_df2_snapshot(int slot_id, int snap_id, cudaStream_t 
     if (!df2_mode || df2_num_snapshots <= 0) return;
     if (slot_id < 0 || slot_id >= max_dspark_slots || snap_id < 0 || snap_id >= df2_num_snapshots) return;
     int kv_dim = df2_kv_heads * df2_head_dim;
+    const int nv = df2_snaps_in_vram;
     if (df2_kv_fp8) {
         size_t one_fp8 = (size_t)df2_kv_cap * kv_dim;
-        size_t one_sc = (size_t)df2_kv_cap * df2_kv_heads * sizeof(float);
-        int64_t src_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
+        size_t one_sc_el = (size_t)df2_kv_cap * df2_kv_heads;
         int64_t dst_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
-        int64_t src_sc = (int64_t)snap_id * df2_kv_cap * df2_kv_heads;
         int64_t dst_sc = (int64_t)slot_id * df2_kv_cap * df2_kv_heads;
         for (int i = 0; i < df2_num_layers; ++i) {
-            if (!df2_k_snap_fp8[i] || !df2_v_snap_fp8[i]) continue;
-            CHECK_CUDA(cudaMemcpyAsync(df2_k_cache_fp8[i] + dst_off, df2_k_snap_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_v_cache_fp8[i] + dst_off, df2_v_snap_fp8[i] + src_off, one_fp8, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_k_sc[i] + dst_sc, df2_k_sc_snap[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
-            CHECK_CUDA(cudaMemcpyAsync(df2_v_sc[i] + dst_sc, df2_v_sc_snap[i] + src_sc, one_sc, cudaMemcpyDeviceToDevice, s));
+            const uint8_t* ks = split_snapshot_ptr(df2_k_snap_fp8[i], df2_k_snap_fp8_h[i], snap_id, nv, one_fp8);
+            const uint8_t* vs = split_snapshot_ptr(df2_v_snap_fp8[i], df2_v_snap_fp8_h[i], snap_id, nv, one_fp8);
+            const float* kss = split_snapshot_ptr(df2_k_sc_snap[i], df2_k_sc_snap_h[i], snap_id, nv, one_sc_el);
+            const float* vss = split_snapshot_ptr(df2_v_sc_snap[i], df2_v_sc_snap_h[i], snap_id, nv, one_sc_el);
+            if (!ks || !vs || !kss || !vss) continue;
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_cache_fp8[i] + dst_off, ks, one_fp8, cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_cache_fp8[i] + dst_off, vs, one_fp8, cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_k_sc[i] + dst_sc, kss, one_sc_el * sizeof(float), cudaMemcpyDefault, s));
+            CHECK_CUDA(cudaMemcpyAsync(df2_v_sc[i] + dst_sc, vss, one_sc_el * sizeof(float), cudaMemcpyDefault, s));
         }
         return;
     }
-    size_t one_df2 = (size_t)df2_kv_cap * kv_dim * sizeof(__nv_bfloat16);
-    int64_t src_off = (int64_t)snap_id * df2_kv_cap * kv_dim;
+    size_t one_el = (size_t)df2_kv_cap * kv_dim;
     int64_t dst_off = (int64_t)slot_id * df2_kv_cap * kv_dim;
     for (int i = 0; i < df2_num_layers; ++i) {
-        if (!df2_k_snap[i] || !df2_v_snap[i]) continue;
-        CHECK_CUDA(cudaMemcpyAsync(df2_k_cache[i] + dst_off, df2_k_snap[i] + src_off, one_df2, cudaMemcpyDeviceToDevice, s));
-        CHECK_CUDA(cudaMemcpyAsync(df2_v_cache[i] + dst_off, df2_v_snap[i] + src_off, one_df2, cudaMemcpyDeviceToDevice, s));
+        const __nv_bfloat16* ks = split_snapshot_ptr(df2_k_snap[i], df2_k_snap_h[i], snap_id, nv, one_el);
+        const __nv_bfloat16* vs = split_snapshot_ptr(df2_v_snap[i], df2_v_snap_h[i], snap_id, nv, one_el);
+        if (!ks || !vs) continue;
+        CHECK_CUDA(cudaMemcpyAsync(df2_k_cache[i] + dst_off, ks, one_el * sizeof(__nv_bfloat16), cudaMemcpyDefault, s));
+        CHECK_CUDA(cudaMemcpyAsync(df2_v_cache[i] + dst_off, vs, one_el * sizeof(__nv_bfloat16), cudaMemcpyDefault, s));
     }
 }
 
