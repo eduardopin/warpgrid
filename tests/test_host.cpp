@@ -3073,11 +3073,12 @@ static void test_ssd_striped_eviction_respects_total_quota() {
         }
         EXPECT_TRUE(total <= max_bytes);
         for (const auto& kv : per_hash) EXPECT_EQ(kv.second, 4); // never a partially evicted entry
-        // 2 x ~4.2 MiB fit in 10 MiB: eviction drops only the LRU entry, never the two newest.
+        // 2 x ~4.2 MiB fit in 10 MiB: eviction drops the oldest entry, never the two newest
+        // (LRU vs FIFO is covered by test_ssd_eviction_is_lru_not_fifo).
         EXPECT_EQ(per_hash.size(), (size_t)std::min(i + 1, 2));
-        ink::SsdKvPayload g;
-        EXPECT_TRUE(s.load_longest_match(ssd_query(ps[(size_t)i]), g));
+        ink::SsdKvPayload g; // read older first: each load is an LRU touch, the newest stays most recently used
         if (i > 0) EXPECT_TRUE(s.load_longest_match(ssd_query(ps[(size_t)i - 1]), g));
+        EXPECT_TRUE(s.load_longest_match(ssd_query(ps[(size_t)i]), g));
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     ink::SsdKvPayload got;
@@ -3085,6 +3086,235 @@ static void test_ssd_striped_eviction_respects_total_quota() {
     EXPECT_TRUE(s.load_longest_match(ssd_query(ps[4]), got));  // newest kept
     EXPECT_TRUE(ssd_payload_equal(got, ps[4]));
     fs::remove_all(base, ec);
+}
+
+// Shared by the E4 regression tests below: N stripe dirs under a fresh base dir.
+static std::string ssd_make_dirs(const std::string& tag, int n, std::vector<std::string>& d) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string base = (fs::temp_directory_path() / (tag + std::to_string((int)getpid()))).string();
+    fs::remove_all(base, ec);
+    d.clear();
+    std::string spec;
+    for (int i = 0; i < n; ++i) {
+        d.push_back(base + "/nvme" + std::to_string(i));
+        spec += (i ? "," : "") + d.back();
+    }
+    return spec;
+}
+
+static std::filesystem::path ssd_find_stripe(const std::vector<std::string>& d, int i) {
+    for (const auto& dir : d) {
+        auto f = ssd_files_with(dir, "." + std::to_string(i) + ".wgks");
+        if (!f.empty()) return f[0];
+    }
+    return {};
+}
+
+// A tiny forged stripe 0 must be a clean miss: declared sizes never drive an allocation, only the bytes that
+// really exist on disk do. Also: a header whose own checksum is wrong is rejected even if the data checksum
+// over it was recomputed to match.
+static void test_ssd_striped_forged_header_never_allocates_declared_size() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::string> d;
+    const std::string spec = ssd_make_dirs("wg_e4_forge_", 4, d);
+    SsdTmpDirGuard guard{fs::path(d[0]).parent_path().string()};
+    const uint64_t fp = 0xF0F6EDULL;
+    ink::SsdPrefixCacheStore s;
+    s.init(spec, fp, 2147483648.0); // 2^31 GiB quota: the quota cap cannot save us, only real sizes can
+    ink::SsdKvPayload p = make_ssd_payload(2, 900000, 2048, 512, 3);
+    EXPECT_TRUE(s.save(p));
+    const auto q = ssd_query(p);
+    const fs::path s0 = ssd_find_stripe(d, 0);
+    EXPECT_TRUE(!s0.empty());
+    std::vector<uint8_t> raw((size_t)fs::file_size(s0, ec));
+    {
+        std::ifstream in(s0, std::ios::binary);
+        in.read(reinterpret_cast<char*>(raw.data()), (std::streamsize)raw.size());
+    }
+    auto rewrite = [&](const ink::SsdStripeHeader& sh, const uint8_t* body, size_t n) {
+        std::ofstream o(s0, std::ios::binary | std::ios::trunc);
+        o.write(reinterpret_cast<const char*>(&sh), sizeof(sh));
+        o.write(reinterpret_cast<const char*>(body), (std::streamsize)n);
+    };
+    auto reseal = [&](ink::SsdStripeHeader sh) { // recompute the data checksum over header + data
+        uint64_t c = ink::fnv1a_64_update(14695981039346656037ULL, &sh, offsetof(ink::SsdStripeHeader, stripe_checksum));
+        sh.stripe_checksum = ink::fnv1a_64_update(c, raw.data() + sizeof(sh), raw.size() - sizeof(sh));
+        rewrite(sh, raw.data() + sizeof(sh), raw.size() - sizeof(sh));
+    };
+    ink::SsdStripeHeader sh;
+    std::memcpy(&sh, raw.data(), sizeof(sh));
+    ink::SsdKvPayload got;
+    reseal(sh); // control: an honest reseal still hits
+    EXPECT_TRUE(s.load_longest_match(q, got));
+    sh.header_checksum ^= 1;
+    reseal(sh);
+    EXPECT_TRUE(!s.load_longest_match(q, got));
+
+    // Forged stripe 0: valid header and header checksum, claims a 1 EiB entry, holds 184 bytes.
+    const uint64_t h = ink::SsdPrefixCacheStore::hash_prefix_tokens(p.tokens, 2);
+    ink::SsdKvEntryHeader eh{};
+    eh.model_fingerprint = fp;
+    eh.prefix_hash = h;
+    eh.num_blocks = 2;
+    eh.global_kv_bytes = 1ull << 60;
+    ink::SsdStripeHeader f{};
+    f.num_stripes = 1;
+    f.num_dirs = 4;
+    f.model_fingerprint = fp;
+    f.prefix_hash = h;
+    f.write_nonce = 1;
+    f.total_bytes = sizeof(eh) + 2ull * ink::kKvBlockSize * sizeof(int64_t) + eh.global_kv_bytes;
+    f.stripe_bytes = f.total_bytes;
+    f.header_checksum = ink::fnv1a_64_update(14695981039346656037ULL, &f, offsetof(ink::SsdStripeHeader, header_checksum));
+    rewrite(f, reinterpret_cast<const uint8_t*>(&eh), sizeof(eh));
+    bool threw = false, hit = true;
+    try {
+        hit = s.load_longest_match(q, got);
+    } catch (...) {
+        threw = true; // std::bad_alloc / length_error from sizing buffers off the forged header
+    }
+    EXPECT_TRUE(!threw);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(s.save(p)); // and the cache recovers on the next save
+    EXPECT_TRUE(s.load_longest_match(q, got));
+    EXPECT_TRUE(ssd_payload_equal(got, p));
+}
+
+// Saves of one prefix from many threads (or processes) must never interleave their stripe renames.
+static void test_ssd_striped_concurrent_same_key_saves_serialize() {
+    namespace fs = std::filesystem;
+    std::vector<std::string> d;
+    const std::string spec = ssd_make_dirs("wg_e4_race_", 8, d);
+    SsdTmpDirGuard guard{fs::path(d[0]).parent_path().string()};
+    ink::SsdPrefixCacheStore s;
+    s.init(spec, 0x5E7A11ULL, 1.0);
+    s.set_min_stripe_bytes(4096); // ~61 KiB entries -> 8 stripes of 8 KiB: a long rename sequence to interleave
+    EXPECT_EQ(s.num_stripes(), 8);
+
+    // (a) The commit waits for the cross-process lock another holder (here: this test) owns.
+    {
+        ink::SsdKvPayload p = make_ssd_payload(2, 300000, 60000, 1000, 1);
+        const int lfd = ::open((d[0] + "/.wg-commit.lock").c_str(), O_RDWR | O_CREAT, 0600);
+        EXPECT_TRUE(lfd >= 0);
+        if (::flock(lfd, LOCK_EX) != 0) {
+            ::close(lfd);
+            EXPECT_TRUE(false);
+        }
+        std::atomic<int> done{0};
+        std::atomic<bool> res{false};
+        std::thread t([&] { res = s.save(p); done = 1; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const bool waited = done.load() == 0;
+        ::close(lfd); // releases the lock
+        t.join();
+        EXPECT_TRUE(waited);
+        EXPECT_TRUE(res.load());
+        ink::SsdKvPayload got;
+        EXPECT_TRUE(s.load_longest_match(ssd_query(p), got));
+        EXPECT_TRUE(ssd_payload_equal(got, p));
+    }
+
+    // (b) Stress: 8 writers race on one prefix with different contents; the survivor is always one whole save.
+    constexpr int kWriters = 8;
+    std::vector<ink::SsdKvPayload> v;
+    for (int w = 0; w < kWriters; ++w) v.push_back(make_ssd_payload(2, 400000, 60000, 777, 1000u + (uint32_t)w));
+    const auto q = ssd_query(v[0]);
+    int bad_rounds = 0, failed_saves = 0;
+    for (int round = 0; round < 40; ++round) {
+        std::atomic<int> ready{0};
+        std::atomic<int> fails{0};
+        std::vector<std::thread> ts;
+        for (int w = 0; w < kWriters; ++w) {
+            ts.emplace_back([&, w] {
+                ready.fetch_add(1);
+                while (ready.load() < kWriters) std::this_thread::yield();
+                if (!s.save(v[(size_t)w])) fails.fetch_add(1);
+            });
+        }
+        for (auto& t : ts) t.join();
+        failed_saves += fails.load();
+        ink::SsdKvPayload got;
+        bool match = false;
+        if (s.load_longest_match(q, got)) {
+            for (const auto& c : v) match = match || ssd_payload_equal(got, c);
+        }
+        if (!match) ++bad_rounds;
+    }
+    EXPECT_EQ(failed_saves, 0);
+    EXPECT_EQ(bad_rounds, 0);
+    size_t stripes = 0;
+    for (const auto& dir : d) {
+        stripes += ssd_files_with(dir, ".wgks").size();
+        EXPECT_EQ(ssd_files_with(dir, ".tmp.").size(), 0u);
+    }
+    EXPECT_EQ(stripes, 8u + 8u); // entry (a) + the raced entry, 8 stripes each
+}
+
+// Eviction must be LRU: a read promotes an entry over newer but unread ones (legacy single dir and striped).
+static void test_ssd_eviction_is_lru_not_fifo() {
+    namespace fs = std::filesystem;
+    for (int ndirs : {4, 1}) {
+        std::vector<std::string> d;
+        const std::string spec = ssd_make_dirs("wg_e4_lru" + std::to_string(ndirs) + "_", ndirs, d);
+        SsdTmpDirGuard guard{fs::path(d[0]).parent_path().string()};
+        ink::SsdPrefixCacheStore s;
+        s.init(spec, 0x1A0ULL, 3.5 / 1024.0); // 3 entries (~1 MiB each) fit, 4 do not
+        EXPECT_EQ(s.num_stripes(), ndirs);
+        std::vector<ink::SsdKvPayload> e;
+        for (int i = 0; i < 4; ++i) e.push_back(make_ssd_payload(2, 600000 + i * 1000, 1u << 20, 1000, 70u + (uint32_t)i));
+        auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(30)); };
+        ink::SsdKvPayload got;
+        for (int i = 0; i < 3; ++i) { // A (oldest), B, C
+            EXPECT_TRUE(s.save(e[(size_t)i]));
+            pause();
+        }
+        EXPECT_TRUE(s.load_longest_match(ssd_query(e[0]), got)); // read A: now most recently used
+        pause();
+        EXPECT_TRUE(s.save(e[3])); // D overflows the quota: evicts exactly one entry
+        EXPECT_TRUE(!s.load_longest_match(ssd_query(e[1]), got)); // B (LRU) evicted
+        EXPECT_TRUE(s.load_longest_match(ssd_query(e[0]), got));  // A survived: FIFO would have dropped it
+        EXPECT_TRUE(ssd_payload_equal(got, e[0]));
+        EXPECT_TRUE(s.load_longest_match(ssd_query(e[2]), got));
+        EXPECT_TRUE(s.load_longest_match(ssd_query(e[3]), got));
+    }
+}
+
+// A rename failure while overwriting an existing entry must leave zero stripes of that prefix: neither the
+// new ones already renamed nor the old ones not yet replaced.
+static void test_ssd_striped_failed_overwrite_leaves_no_stale_stripes() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<std::string> d;
+    const std::string spec = ssd_make_dirs("wg_e4_overw_", 4, d);
+    SsdTmpDirGuard guard{fs::path(d[0]).parent_path().string()};
+    ink::SsdPrefixCacheStore s;
+    s.init(spec, 0x0BE7ULL, 1.0);
+    ink::SsdKvPayload p1 = make_ssd_payload(4, 7000, 5u << 20, 300000, 11);
+    ink::SsdKvPayload p2 = make_ssd_payload(4, 7000, 5u << 20, 300000, 12); // same prefix, new contents
+    const auto q = ssd_query(p1);
+    EXPECT_TRUE(s.save(p1));
+    size_t before = 0;
+    for (const auto& dir : d) before += ssd_files_with(dir, ".wgks").size();
+    EXPECT_EQ(before, 4u);
+    // Stripe 2 of the old entry becomes a directory: renames 0 and 1 of the overwrite succeed, 2 fails,
+    // old stripe 3 is still on disk.
+    const fs::path blocked = ssd_find_stripe(d, 2);
+    EXPECT_TRUE(!blocked.empty());
+    fs::remove(blocked, ec);
+    fs::create_directory(blocked, ec);
+    EXPECT_TRUE(!s.save(p2));
+    for (const auto& dir : d) {
+        for (const auto& f : ssd_files_with(dir, ".wgks")) EXPECT_TRUE(f == blocked);
+        EXPECT_EQ(ssd_files_with(dir, ".tmp.").size(), 0u);
+    }
+    ink::SsdKvPayload got;
+    EXPECT_TRUE(!s.load_longest_match(q, got));
+    fs::remove(blocked, ec);
+    EXPECT_TRUE(s.save(p2));
+    EXPECT_TRUE(s.load_longest_match(q, got));
+    EXPECT_TRUE(ssd_payload_equal(got, p2));
 }
 
 static void test_metal_smallbox_memory_planner_and_lru() {
@@ -3651,6 +3881,10 @@ int main() {
     run_test("test_ssd_striped_4dir_roundtrip_and_distribution", test_ssd_striped_4dir_roundtrip_and_distribution);
     run_test("test_ssd_striped_corruption_missing_and_atomic_failure", test_ssd_striped_corruption_missing_and_atomic_failure);
     run_test("test_ssd_striped_eviction_respects_total_quota", test_ssd_striped_eviction_respects_total_quota);
+    run_test("test_ssd_striped_forged_header_never_allocates_declared_size", test_ssd_striped_forged_header_never_allocates_declared_size);
+    run_test("test_ssd_striped_concurrent_same_key_saves_serialize", test_ssd_striped_concurrent_same_key_saves_serialize);
+    run_test("test_ssd_eviction_is_lru_not_fifo", test_ssd_eviction_is_lru_not_fifo);
+    run_test("test_ssd_striped_failed_overwrite_leaves_no_stale_stripes", test_ssd_striped_failed_overwrite_leaves_no_stale_stripes);
     run_test("test_metal_smallbox_memory_planner_and_lru", test_metal_smallbox_memory_planner_and_lru);
     run_test("test_metal_ssd_prefix_cache_bf16_roundtrip", test_metal_ssd_prefix_cache_bf16_roundtrip);
     run_test("test_dashboard_telemetry_kv_history_and_recent_requests", test_dashboard_telemetry_kv_history_and_recent_requests);

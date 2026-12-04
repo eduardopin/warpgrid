@@ -17,6 +17,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -178,13 +179,16 @@ inline uint64_t compute_ssd_payload_checksum(const SsdKvPayload& p) {
 // they still spread across disks by hash. All K stripes are written/read concurrently (one thread per
 // stripe, pread/pwrite straight from/into the payload vectors, no staging copy).
 // Integrity: every stripe carries its own header (magic, fingerprint, prefix hash, per-save nonce,
-// offset/length) and a 64-bit FNV-1a checksum over that header and its data. Any missing, truncated,
-// corrupted or mixed-save stripe makes the load a clean miss.
+// offset/length, header checksum) and a 64-bit FNV-1a checksum over that header and its data. Any missing,
+// truncated, corrupted or mixed-save stripe makes the load a clean miss. Every stripe header and actual file
+// size is checked before a single payload byte is allocated, so a forged header cannot size a buffer.
+// Commits (stripe renames + stale-stripe cleanup + eviction) are serialized across threads and processes by
+// flock() on "<dir0>/.wg-commit.lock"; the stripe data itself is still written in parallel, outside the lock.
 static constexpr size_t kSsdMaxStripeDirs = 64;
 
 struct SsdStripeHeader {
     char magic[8] = {'W', 'G', 'K', 'S', '0', '0', '0', '1'};
-    uint32_t version = 1;
+    uint32_t version = 2;
     uint32_t stripe_index = 0;
     uint32_t num_stripes = 0;
     uint32_t num_dirs = 0;
@@ -194,6 +198,7 @@ struct SsdStripeHeader {
     uint64_t total_bytes = 0;   // serialized entry stream size (sum of all stripe_bytes)
     uint64_t stripe_offset = 0; // offset of this stripe inside the entry stream
     uint64_t stripe_bytes = 0;
+    uint64_t header_checksum = 0; // FNV-1a over header bytes before this field (checked before allocating)
     uint64_t stripe_checksum = 0; // FNV-1a over header bytes before this field + stripe data
 };
 
@@ -334,6 +339,28 @@ class SsdPrefixCacheStore {
     static uint64_t stripe_header_checksum(const SsdStripeHeader& sh) {
         return fnv1a_64_update(14695981039346656037ULL, &sh, offsetof(SsdStripeHeader, stripe_checksum));
     }
+
+    static uint64_t stripe_header_only_checksum(const SsdStripeHeader& sh) {
+        return fnv1a_64_update(14695981039346656037ULL, &sh, offsetof(SsdStripeHeader, header_checksum));
+    }
+
+    // Exclusive flock() on "<dir>/.wg-commit.lock". flock() locks belong to the open file description, so every
+    // holder's own open() contends with every other one: threads of this process and other processes alike.
+    class CommitLock {
+        int fd_ = -1;
+    public:
+        explicit CommitLock(const std::string& dir) {
+            fd_ = ::open((dir + "/.wg-commit.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd_ < 0) return;
+            int r;
+            do { r = ::flock(fd_, LOCK_EX); } while (r != 0 && errno == EINTR);
+            if (r != 0) { ::close(fd_); fd_ = -1; }
+        }
+        ~CommitLock() { if (fd_ >= 0) ::close(fd_); } // close() releases the lock
+        CommitLock(const CommitLock&) = delete;
+        CommitLock& operator=(const CommitLock&) = delete;
+        bool held() const { return fd_ >= 0; }
+    };
 
     static uint64_t make_write_nonce() {
         static std::atomic<uint64_t> seq{0};
@@ -669,6 +696,7 @@ private:
             sh.total_bytes = total;
             sh.stripe_offset = i * unit;
             sh.stripe_bytes = std::min(unit, total - sh.stripe_offset);
+            sh.header_checksum = stripe_header_only_checksum(sh);
             uint64_t csum = stripe_header_checksum(sh);
             int fd = ::open(tmps[i].c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (fd < 0) return;
@@ -696,24 +724,39 @@ private:
         write_one(0);
         for (auto& t : workers) t.join();
 
-        auto cleanup = [&](uint64_t renamed) {
-            std::error_code ec;
-            for (uint64_t i = 0; i < k; ++i) fs::remove(i < renamed ? finals[i] : tmps[i], ec);
+        auto remove_tmps = [&] {
+            for (const auto& t : tmps) {
+                std::error_code ec;
+                fs::remove(t, ec);
+            }
         };
         for (uint64_t i = 0; i < k; ++i) {
             if (!ok[i]) {
-                cleanup(0);
+                remove_tmps(); // nothing renamed yet: an older entry of this prefix stays intact
                 return false;
             }
+        }
+        // Commit under the store-wide lock so two saves of the same prefix (any thread or process) never
+        // interleave their renames into a mixed-nonce, permanently unloadable entry.
+        const CommitLock lock(dirs_[0]);
+        if (!lock.held()) {
+            remove_tmps();
+            return false;
         }
         for (uint64_t i = 0; i < k; ++i) {
             std::error_code ec;
             fs::rename(tmps[i], finals[i], ec);
             if (ec) {
-                cleanup(i);
+                // Partial commit: drop every stripe index of this prefix (just renamed, older or stale) and
+                // the remaining temps, so no half entry, orphan stripe or quota drift is left behind.
+                // unlink() never removes a directory squatting on a stripe path.
+                for (uint64_t j = 0; j < dirs_.size(); ++j) ::unlink(stripe_path(h, j).c_str());
+                remove_tmps();
                 return false;
             }
         }
+        // Drop higher-index stripes left by an older, larger save of the same prefix (keeps quota exact).
+        for (uint64_t i = k; i < dirs_.size(); ++i) ::unlink(stripe_path(h, i).c_str());
         // Fsync each stripe's parent directory so the renamed entries are durable across power loss.
         std::vector<char> synced(dirs_.size(), 0);
         bool durable = true;
@@ -728,11 +771,6 @@ private:
                 ::close(dfd);
             }
         }
-        // Drop higher-index stripes left by an older, larger save of the same prefix (keeps quota exact).
-        for (uint64_t i = k; i < dirs_.size(); ++i) {
-            std::error_code ec;
-            fs::remove(stripe_path(h, i), ec);
-        }
         if (!durable) return false;
         enforce_quota();
         tel_->saves.fetch_add(1, std::memory_order_relaxed);
@@ -741,27 +779,59 @@ private:
     }
 
     // Parallel striped load. Returns true only if every stripe is present, belongs to the same save,
-    // and passes its checksum; otherwise a clean miss (out untouched).
+    // and passes its checksum; otherwise a clean miss (out untouched). A hit refreshes the entry's mtime
+    // so quota eviction is LRU, not FIFO.
     bool load_striped(uint64_t h, const std::vector<int64_t>& prompt_tokens, int expected_blocks,
                       SsdKvPayload& out) const {
         const uint64_t n_dirs = dirs_.size();
-        auto header_ok = [&](const SsdStripeHeader& sh, uint64_t i) {
-            return std::memcmp(sh.magic, "WGKS0001", 8) == 0 && sh.version == 1 && sh.stripe_index == i &&
+        std::vector<int> fds; // fds[i] = stripe i, kept open from validation through reading
+        struct FdGuard {
+            std::vector<int>& v;
+            ~FdGuard() { for (int fd : v) ::close(fd); }
+        } fd_guard{fds};
+        std::vector<SsdStripeHeader> hdrs;
+        // Opens stripe i (must be the next one) and validates its header and actual on-disk size.
+        auto open_stripe = [&](uint64_t i) {
+            const int fd = ::open(stripe_path(h, i).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) return false;
+            fds.push_back(fd);
+            hdrs.emplace_back();
+            SsdStripeHeader& sh = hdrs.back();
+            struct stat st{};
+            return ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size >= sizeof(sh) &&
+                   pread_all(fd, reinterpret_cast<uint8_t*>(&sh), sizeof(sh), 0) &&
+                   std::memcmp(sh.magic, "WGKS0001", 8) == 0 && sh.version == 2 &&
+                   sh.header_checksum == stripe_header_only_checksum(sh) && sh.stripe_index == i &&
                    sh.num_dirs == n_dirs && sh.num_stripes >= 1 && sh.num_stripes <= n_dirs &&
-                   sh.model_fingerprint == model_fingerprint_ && sh.prefix_hash == h;
+                   sh.model_fingerprint == model_fingerprint_ && sh.prefix_hash == h &&
+                   (uint64_t)st.st_size - sizeof(sh) == sh.stripe_bytes;
         };
 
-        // Phase 1: stripe 0 header + entry header -> layout and allocation sizes.
-        SsdStripeHeader sh0{};
-        SsdKvEntryHeader eh{};
-        {
-            int fd = ::open(stripe_path(h, 0).c_str(), O_RDONLY | O_NOFOLLOW);
-            if (fd < 0) return false;
-            bool good = pread_all(fd, reinterpret_cast<uint8_t*>(&sh0), sizeof(sh0), 0) &&
-                        pread_all(fd, reinterpret_cast<uint8_t*>(&eh), sizeof(eh), sizeof(sh0));
-            ::close(fd);
-            if (!good || !header_ok(sh0, 0) || sh0.stripe_offset != 0) return false;
+        // Phase 1: every stripe header + real file size, then the entry header. Nothing is allocated from a
+        // declared size until the stripes on disk add up to exactly that size.
+        if (!open_stripe(0)) return false;
+        const SsdStripeHeader sh0 = hdrs[0];
+        const uint64_t k = sh0.num_stripes;
+        const uint64_t unit = sh0.stripe_bytes;
+        const uint64_t total = sh0.total_bytes;
+        if (sh0.stripe_offset != 0 || unit < sizeof(SsdKvEntryHeader) || unit > total) return false;
+        if (k == 1 ? unit != total : ((k - 1) * unit >= total || k * unit < total)) return false;
+        uint64_t on_disk = unit;
+        for (uint64_t i = 1; i < k; ++i) {
+            const uint64_t off = i * unit;
+            const uint64_t len = std::min(unit, total - off);
+            if (!open_stripe(i)) return false;
+            const SsdStripeHeader& sh = hdrs.back();
+            if (sh.num_stripes != k || sh.write_nonce != sh0.write_nonce || sh.total_bytes != total ||
+                sh.stripe_offset != off || sh.stripe_bytes != len) {
+                return false;
+            }
+            on_disk += len;
         }
+        if (on_disk != total) return false;
+
+        SsdKvEntryHeader eh{};
+        if (!pread_all(fds[0], reinterpret_cast<uint8_t*>(&eh), sizeof(eh), sizeof(SsdStripeHeader))) return false;
         if (std::memcmp(eh.magic, "WGKV0001", 8) != 0 || eh.version != 1 ||
             eh.kv_block_size != (uint32_t)kKvBlockSize || eh.model_fingerprint != model_fingerprint_ ||
             eh.prefix_hash != h || (int)eh.num_blocks != expected_blocks) {
@@ -771,13 +841,11 @@ private:
         const uint64_t hard_cap = (max_bytes_ > 0) ? (uint64_t)max_bytes_ : (16ULL << 30);
         const uint64_t ntok = (uint64_t)eh.num_blocks * (uint64_t)kKvBlockSize;
         const uint64_t tok_bytes = ntok * sizeof(int64_t);
-        if (tok_bytes > hard_cap || eh.global_kv_bytes > hard_cap || eh.local_snap_bytes > hard_cap) return false;
-        const uint64_t total = sizeof(SsdKvEntryHeader) + tok_bytes + eh.global_kv_bytes + eh.local_snap_bytes;
-        if (total > hard_cap || total != sh0.total_bytes) return false;
-        const uint64_t k = sh0.num_stripes;
-        const uint64_t unit = sh0.stripe_bytes;
-        if (unit < sizeof(SsdKvEntryHeader) || unit > total) return false;
-        if (k == 1 ? unit != total : ((k - 1) * unit >= total || k * unit < total)) return false;
+        if (tok_bytes > total || eh.global_kv_bytes > total || eh.local_snap_bytes > total) return false;
+        if (total > hard_cap ||
+            total != sizeof(SsdKvEntryHeader) + tok_bytes + eh.global_kv_bytes + eh.local_snap_bytes) {
+            return false;
+        }
 
         SsdKvPayload tmp;
         tmp.hdr = eh;
@@ -789,24 +857,14 @@ private:
         // Phase 2: read all K stripes concurrently straight into the payload vectors.
         std::vector<char> ok((size_t)k, 0);
         auto read_one = [&](uint64_t i) {
-            const uint64_t off = i * unit;
-            const uint64_t len = std::min(unit, total - off);
-            int fd = ::open(stripe_path(h, i).c_str(), O_RDONLY | O_NOFOLLOW);
-            if (fd < 0) return;
-            struct stat st{};
-            SsdStripeHeader sh{};
-            bool good = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-                        (uint64_t)st.st_size == sizeof(SsdStripeHeader) + len &&
-                        pread_all(fd, reinterpret_cast<uint8_t*>(&sh), sizeof(sh), 0) && header_ok(sh, i) &&
-                        sh.num_stripes == k && sh.write_nonce == sh0.write_nonce && sh.total_bytes == total &&
-                        sh.stripe_offset == off && sh.stripe_bytes == len;
+            const SsdStripeHeader& sh = hdrs[i];
             uint64_t csum = stripe_header_checksum(sh);
-            good = good && for_range(segs, off, len, [&](uint8_t* p, uint64_t n, uint64_t rel) {
-                if (!pread_all(fd, p, n, sizeof(SsdStripeHeader) + rel)) return false;
+            const bool good = for_range(segs, sh.stripe_offset, sh.stripe_bytes,
+                                        [&](uint8_t* p, uint64_t n, uint64_t rel) {
+                if (!pread_all(fds[i], p, n, sizeof(SsdStripeHeader) + rel)) return false;
                 csum = fnv1a_64_update(csum, p, (size_t)n);
                 return true;
             });
-            ::close(fd);
             ok[i] = (good && csum == sh.stripe_checksum) ? 1 : 0;
         };
         std::vector<std::thread> workers;
@@ -828,8 +886,9 @@ private:
         // Verify exact token identity (guards against any 64-bit hash collision).
         if (std::memcmp(tmp.tokens.data(), prompt_tokens.data(), (size_t)tok_bytes) != 0) return false;
         for (uint64_t i = 0; i < k; ++i) {
-            count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + std::min(unit, total - i * unit));
+            count_io(false, stripe_dir_index(h, i), sizeof(SsdStripeHeader) + hdrs[i].stripe_bytes);
         }
+        ::futimens(fds[0], nullptr); // LRU touch (best effort): eviction ranks a group by its newest mtime
         out = std::move(tmp);
         return true;
     }
@@ -907,6 +966,7 @@ private:
             return false;
         }
         count_io(false, 0, file_size);
+        ::utimensat(AT_FDCWD, path.c_str(), nullptr, 0); // LRU touch (best effort) so eviction is not FIFO
         out = std::move(tmp);
         return true;
     }
