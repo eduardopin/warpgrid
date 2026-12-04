@@ -883,6 +883,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         // the VRAM budget and the hybrid expert pool are unchanged. WARPGRID_HOST_SNAPSHOTS=0 disables it.
         bool allow_host_snaps = true;
         if (const char* env_hs = std::getenv("WARPGRID_HOST_SNAPSHOTS")) allow_host_snaps = (env_hs[0] != '0');
+        // TP ranks must agree on num_snapshots/snapshots_in_vram: a per-rank cudaHostAlloc failure would
+        // otherwise leave rank 0 with 2 snapshots and another rank with 1. The pinned-host tier is TP=1 only.
+        if (tp_size > 1) allow_host_snaps = false;
         SnapshotStoragePlan sp = plan_snapshot_storage(low_mem, max_slots, allow_host_snaps);
         num_snapshots = sp.total;
         snapshots_in_vram = sp.in_vram;
@@ -1275,6 +1278,28 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
             dspark.target_unembed_bf16x = unembed_bf16x;
         }
         dspark.alloc_df2_snapshots(num_snapshots, snapshots_in_vram);
+        // If the DFlash2 host tier could not be pinned, df2_num_snapshots falls back to the VRAM count.
+        // Shrink the target's snapshot count to match so the server never marks a snapshot id valid for
+        // DFlash2 without drafter storage behind it. df2_num_snapshots == 0 means DFlash2 snapshots were
+        // not allocated at all (not a host-tier failure); keep the target snapshots then. Only reachable
+        // with tp_size == 1 (host tier is disabled for TP>1), so ranks cannot diverge here.
+        if (dspark.df2_num_snapshots > 0 && dspark.df2_num_snapshots < num_snapshots) {
+            fprintf(stderr, "[warpgrid] Note: DFlash2 host snapshot tier unavailable; prefix snapshots %d -> %d\n",
+                    num_snapshots, dspark.df2_num_snapshots);
+            num_snapshots = dspark.df2_num_snapshots;
+            snapshots_in_vram = std::min(snapshots_in_vram, num_snapshots);
+            if (num_snapshots <= snapshots_in_vram && snap_host_arena != nullptr) {
+                for (auto& vc : caches) {
+                    vc.local_k_prefill_snap_fp8_h = vc.local_v_prefill_snap_fp8_h = nullptr;
+                    vc.local_k_sc_prefill_snap_h = vc.local_v_sc_prefill_snap_h = nullptr;
+                    vc.local_k_prefill_snap_h = vc.local_v_prefill_snap_h = nullptr;
+                    vc.k_conv_prefill_snap_h = vc.v_conv_prefill_snap_h = nullptr;
+                    vc.attn_conv_prefill_snap_h = vc.mlp_conv_prefill_snap_h = nullptr;
+                }
+                cudaFreeHost(snap_host_arena);
+                snap_host_arena = nullptr;
+            }
+        }
     } else if (draft_k > 0 && tp_rank == 0) {
         if (low_mem && unembed_w == nullptr) {
             fprintf(stderr, "[warpgrid] Legacy DSpark drafter requires full BF16 unembed; use --dflash2 in --low-mem mode\n");

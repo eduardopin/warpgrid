@@ -892,6 +892,10 @@ public:
         constexpr int kM1PerSample = 3;
         int n_cal = std::min(E_, 16);
         if (bounded_ram_mode_ && num_ram_slots_ > 0) n_cal = std::min(n_cal, num_ram_slots_);  // no LRU slot reuse
+        // No zero-copy view (no mmap tensor_ptr and no RAM-LRU slot): each expert view would need its own
+        // packed copy (total_bytes each), a 16x temporary RAM spike. Calibrate on one reused buffer instead.
+        const bool view_needs_copy = bounded_ram_mode_ ? (num_ram_slots_ <= 0) : (layers_[0].p_w13_a == nullptr);
+        if (view_needs_copy) n_cal = std::min(n_cal, 1);
         std::vector<std::vector<uint8_t>> fbs((size_t)n_cal);  // one buffer per expert: views must not alias
         std::vector<ExpertWeightView> cal_views((size_t)n_cal);
         for (int e = 0; e < n_cal; ++e) cal_views[(size_t)e] = get_cpu_expert_view(0, e, fbs[(size_t)e]);
