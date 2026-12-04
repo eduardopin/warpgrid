@@ -319,9 +319,9 @@ int main(int argc, char** argv) {
         model.moe_nvfp4 = moe_nvfp4;
         model.local_kv_fp8 = local_kv_fp8;
         model.kv_int4 = kv_int4;
-#if !defined(WARPGRID_METAL)
+#if defined(WARPGRID_ROCM)
         if (kv_int4) {
-            fprintf(stderr, "[warpgrid] Note: --kv-int4 is currently supported on the Metal backend; falling back to FP8 KV\n");
+            fprintf(stderr, "[warpgrid] Note: --kv-int4 is not yet supported on ROCm; falling back to FP8 KV\n");
             model.kv_int4 = false;
         }
 #endif

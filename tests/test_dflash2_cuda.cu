@@ -3,6 +3,7 @@
 #include "../src/dspark.hpp"
 #include "../src/kernels.cuh"
 #include "../src/quant_q3_q2.cuh"
+#include "../src/sealkv.cuh"
 #include "../src/tier_manager.hpp"
 #include "../src/tp_comm.hpp"
 #include "../src/vision.hpp"
@@ -6034,6 +6035,437 @@ static void test_shared_prefix_cascade_attention_parity() {
     cudaFree(d_bt); cudaFree(d_spages); cudaFree(d_split);
 }
 
+// ---------------------------------------------------------------------------
+// SealKV INT4+BMS (--kv-int4) parity: prep (lead + seal16 + tail, unsealed
+// decode/verify, batched, batch-verify) + attention (tiled prefill, split-K
+// decode/verify, batched, batch-verify) against an FP32 reference computed on
+// the unquantized (clipped K / RMS-normalised V) cache.
+// ---------------------------------------------------------------------------
+namespace sealkv_test {
+
+constexpr int kH = 6;
+constexpr int kKVH = 2;
+constexpr int kHD = 128;
+constexpr int kDRel = 16;
+constexpr int kRel = 64;
+constexpr float kQkClip = 4.0f;
+constexpr float kRelClip = 2.0f;
+constexpr float kLogFloor = 16.0f;
+constexpr float kLogAlpha = 0.1f;
+constexpr float kEps = 1e-6f;
+
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed) {}
+    float uni() {  // [-1, 1)
+        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (float)((s >> 40) & 0xFFFFFFu) / 8388608.0f - 1.0f;
+    }
+};
+
+struct Seq {
+    std::vector<float> k, v;  // [pos, kKVH, kHD] processed (clipped K, rms-normed V)
+    void ensure(int n) {
+        size_t need = (size_t)n * kKVH * kHD;
+        if (k.size() < need) { k.resize(need, 0.0f); v.resize(need, 0.0f); }
+    }
+};
+
+struct Metrics {
+    double cos = 0.0;
+    double min_row_cos = 1.0;
+    double max_abs = 0.0;
+    double q_rel_err = 0.0;
+    double r_rel_err = 0.0;
+    bool finite = true;
+};
+
+static float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
+
+static float tau_of(int pos) {
+    float ratio = std::max(1.0f, (float)(pos + 1) / kLogFloor);
+    return 1.0f + kLogAlpha * std::log(ratio);
+}
+
+// Append processed K/V rows (bf16 inputs) for one token at `pos`.
+static void host_kv_append(Seq& sq, const __nv_bfloat16* k_row, const __nv_bfloat16* v_row, int pos) {
+    sq.ensure(pos + 1);
+    for (int h = 0; h < kKVH; ++h) {
+        const __nv_bfloat16* kr = k_row + (size_t)h * kHD;
+        const __nv_bfloat16* vr = v_row + (size_t)h * kHD;
+        double ks = 0.0, vs = 0.0;
+        for (int d = 0; d < kHD; ++d) {
+            float kf = __bfloat162float(kr[d]);
+            float vf = __bfloat162float(vr[d]);
+            ks += (double)kf * kf;
+            vs += (double)vf * vf;
+        }
+        float k_sc = std::min(1.0f, kQkClip / ((float)std::sqrt(ks) + 1e-6f));
+        float v_rstd = 1.0f / std::sqrt((float)(vs / kHD) + kEps);
+        float* kd = sq.k.data() + ((size_t)pos * kKVH + h) * kHD;
+        float* vd = sq.v.data() + ((size_t)pos * kKVH + h) * kHD;
+        for (int d = 0; d < kHD; ++d) {
+            kd[d] = __bfloat162float(kr[d]) * k_sc;
+            vd[d] = __bfloat162float(vr[d]) * v_rstd;
+        }
+    }
+}
+
+// Expected Q/R after prep (clip, scale, log-scaling) for one token at `pos`.
+static void host_qr_prep(const __nv_bfloat16* q_row, const __nv_bfloat16* r_row,
+                         const std::vector<__nv_bfloat16>& qs, const std::vector<__nv_bfloat16>& rs,
+                         int pos, float* q_out, float* r_out) {
+    float tau = tau_of(pos);
+    for (int h = 0; h < kH; ++h) {
+        double ss = 0.0;
+        float tmp[kHD];
+        for (int d = 0; d < kHD; ++d) {
+            tmp[d] = __bfloat162float(q_row[h * kHD + d]) * __bfloat162float(qs[h * kHD + d]);
+            ss += (double)tmp[d] * tmp[d];
+        }
+        float sc = std::min(1.0f, kQkClip / ((float)std::sqrt(ss) + 1e-6f)) * tau;
+        for (int d = 0; d < kHD; ++d) q_out[h * kHD + d] = tmp[d] * sc;
+        double rss = 0.0;
+        float rt[kDRel];
+        for (int d = 0; d < kDRel; ++d) {
+            rt[d] = __bfloat162float(r_row[h * kDRel + d]) * __bfloat162float(rs[h * kDRel + d]);
+            rss += (double)rt[d] * rt[d];
+        }
+        float rsc = std::min(1.0f, kRelClip / ((float)std::sqrt(rss) + 1e-6f)) * tau;
+        for (int d = 0; d < kDRel; ++d) r_out[h * kDRel + d] = rt[d] * rsc;
+    }
+}
+
+// FP32 reference for one (token, head) row of global attention with sink + sigmoid gate.
+static void host_attn_row(const float* q, const Seq& sq, int kvh, int q_pos,
+                          const __nv_bfloat16* rel, const __nv_bfloat16* gate, float sink, float* out) {
+    const float inv_sqrt_d = 1.0f / std::sqrt((float)kHD);
+    std::vector<double> sc((size_t)q_pos + 1);
+    double m = sink;
+    for (int kp = 0; kp <= q_pos; ++kp) {
+        const float* kr = sq.k.data() + ((size_t)kp * kKVH + kvh) * kHD;
+        double dot = 0.0;
+        for (int d = 0; d < kHD; ++d) dot += (double)q[d] * kr[d];
+        dot *= inv_sqrt_d;
+        int dist = q_pos - kp;
+        if (dist < kRel) dot += __bfloat162float(rel[dist]);
+        sc[kp] = dot;
+        m = std::max(m, dot);
+    }
+    double l = std::exp((double)sink - m);
+    std::vector<double> acc(kHD, 0.0);
+    for (int kp = 0; kp <= q_pos; ++kp) {
+        double p = std::exp(sc[kp] - m);
+        l += p;
+        const float* vr = sq.v.data() + ((size_t)kp * kKVH + kvh) * kHD;
+        for (int d = 0; d < kHD; ++d) acc[d] += p * vr[d];
+    }
+    for (int d = 0; d < kHD; ++d) {
+        double g = 1.0 / (1.0 + std::exp(-(double)__bfloat162float(gate[d])));
+        out[d] = (float)(acc[d] / l * g);
+    }
+}
+
+struct Bufs {
+    ink::SealKvPointers kv{};
+    __nv_bfloat16 *Q = nullptr, *R = nullptr, *K = nullptr, *V = nullptr;
+    __nv_bfloat16 *qs = nullptr, *rs = nullptr, *rel = nullptr, *gate = nullptr, *sinks = nullptr, *out = nullptr;
+    float* split = nullptr;
+    int32_t *bt = nullptr, *dpos = nullptr, *slots = nullptr, *posv = nullptr;
+    std::vector<void*> all;
+    ~Bufs() { for (void* p : all) cudaFree(p); }
+    template <typename T> cudaError_t alloc(T** p, size_t bytes, int fill) {
+        cudaError_t e = cudaMalloc((void**)p, bytes);
+        if (e != cudaSuccess) return e;
+        all.push_back((void*)*p);
+        return cudaMemset(*p, fill, bytes);
+    }
+};
+
+// Collect cos / max-abs between device output rows and reference rows.
+static void accumulate(const std::vector<__nv_bfloat16>& got, const std::vector<float>& ref, int rows, Metrics& m) {
+    double dot = 0.0, ng = 0.0, nr = 0.0;
+    for (int r = 0; r < rows; ++r) {
+        double rd = 0.0, rg = 0.0, rr = 0.0;
+        for (int d = 0; d < kHD; ++d) {
+            double g = __bfloat162float(got[(size_t)r * kHD + d]);
+            double f = ref[(size_t)r * kHD + d];
+            if (!std::isfinite(g)) m.finite = false;
+            m.max_abs = std::max(m.max_abs, std::fabs(g - f));
+            rd += g * f; rg += g * g; rr += f * f;
+        }
+        dot += rd; ng += rg; nr += rr;
+        double rc = rd / (std::sqrt(rg * rr) + 1e-30);
+        m.min_row_cos = std::min(m.min_row_cos, rc);
+    }
+    m.cos = dot / (std::sqrt(ng * nr) + 1e-30);
+}
+
+}  // namespace sealkv_test
+
+static void test_sealkv_int4_bms_parity() {
+    using namespace sealkv_test;
+    const int num_phys = 8;
+    const int max_tok = 96;
+    const int max_blocks_per_seq = 2;
+    const size_t kv_dim = (size_t)kKVH * kHD;
+    const size_t total_pos = (size_t)num_phys * 64;
+    const size_t total_sb = (size_t)num_phys * 4;
+
+    Bufs b;
+    // Caches start as 0x7F7F (FP16 NaN scales / garbage nibbles): any read of a
+    // position the prep kernels did not write shows up as a non-finite output.
+    CHECK_CUDA_TEST(b.alloc(&b.kv.k_cache, total_pos * kv_dim / 2, 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.v_cache, total_pos * kv_dim / 2, 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.k_scale, total_pos * kKVH * sizeof(__half), 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.v_scale, total_pos * kKVH * sizeof(__half), 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.k_mu, total_sb * kv_dim / 2, 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.v_mu, total_sb * kv_dim / 2, 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.k_mu_scale, total_sb * kKVH * sizeof(__half), 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.kv.v_mu_scale, total_sb * kKVH * sizeof(__half), 0x7F));
+    CHECK_CUDA_TEST(b.alloc(&b.Q, (size_t)max_tok * kH * kHD * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.R, (size_t)max_tok * kH * kDRel * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.K, (size_t)max_tok * kv_dim * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.V, (size_t)max_tok * kv_dim * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.qs, (size_t)kH * kHD * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.rs, (size_t)kH * kDRel * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.rel, (size_t)max_tok * kH * kRel * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.gate, (size_t)max_tok * kH * kHD * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.sinks, (size_t)max_tok * kH * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.out, (size_t)max_tok * kH * kHD * 2, 0));
+    CHECK_CUDA_TEST(b.alloc(&b.split, (size_t)8 * kH * 32 * (kHD + 2) * sizeof(float), 0));
+    CHECK_CUDA_TEST(b.alloc(&b.bt, (size_t)8 * max_blocks_per_seq * sizeof(int32_t), 0));
+    CHECK_CUDA_TEST(b.alloc(&b.dpos, sizeof(int32_t), 0));
+    CHECK_CUDA_TEST(b.alloc(&b.slots, (size_t)16 * sizeof(int32_t), 0));
+    CHECK_CUDA_TEST(b.alloc(&b.posv, (size_t)16 * sizeof(int32_t), 0));
+
+    Rng rng(0x5EA1C0DEULL);
+    std::vector<__nv_bfloat16> h_qs((size_t)kH * kHD), h_rs((size_t)kH * kDRel);
+    for (auto& x : h_qs) x = __float2bfloat16(1.0f + 0.25f * rng.uni());
+    for (auto& x : h_rs) x = __float2bfloat16(1.0f + 0.25f * rng.uni());
+    CHECK_CUDA_TEST(cudaMemcpy(b.qs, h_qs.data(), h_qs.size() * 2, cudaMemcpyHostToDevice));
+    CHECK_CUDA_TEST(cudaMemcpy(b.rs, h_rs.data(), h_rs.size() * 2, cudaMemcpyHostToDevice));
+    // Per-channel K/V bias so 16-token block means are far from zero (exercises BMS).
+    std::vector<float> k_bias(kv_dim), v_bias(kv_dim);
+    for (auto& x : k_bias) x = 0.8f * rng.uni();
+    for (auto& x : v_bias) x = 0.8f * rng.uni();
+
+    // Physical block tables (scrambled): seq0 -> {5, 2}, seq1 -> {0, 7}, seq2 -> {3, 6}, seq3 -> {1, 4}.
+    const int32_t h_bt[8] = {5, 2, 0, 7, 3, 6, 1, 4};
+    CHECK_CUDA_TEST(cudaMemcpy(b.bt, h_bt, sizeof(h_bt), cudaMemcpyHostToDevice));
+
+    std::vector<__nv_bfloat16> hQ, hR, hK, hV, hRel, hGate, hSink;
+    auto gen = [&](int T) {
+        hQ.resize((size_t)T * kH * kHD); hR.resize((size_t)T * kH * kDRel);
+        hK.resize((size_t)T * kv_dim); hV.resize((size_t)T * kv_dim);
+        hRel.resize((size_t)T * kH * kRel); hGate.resize((size_t)T * kH * kHD); hSink.resize((size_t)T * kH);
+        for (auto& x : hQ) x = __float2bfloat16(rng.uni());
+        for (auto& x : hR) x = __float2bfloat16(rng.uni());
+        for (int t = 0; t < T; ++t)
+            for (size_t c = 0; c < kv_dim; ++c) {
+                hK[t * kv_dim + c] = __float2bfloat16(k_bias[c] + 0.5f * rng.uni());
+                hV[t * kv_dim + c] = __float2bfloat16(v_bias[c] + rng.uni());
+            }
+        for (auto& x : hRel) x = __float2bfloat16(0.5f * rng.uni());
+        for (auto& x : hGate) x = __float2bfloat16(2.0f * rng.uni());
+        for (auto& x : hSink) x = __float2bfloat16(rng.uni());
+    };
+    auto upload = [&](int T) -> cudaError_t {
+        cudaError_t e;
+        if ((e = cudaMemcpy(b.Q, hQ.data(), hQ.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(b.R, hR.data(), hR.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(b.K, hK.data(), hK.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(b.V, hV.data(), hV.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(b.rel, hRel.data(), hRel.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(b.gate, hGate.data(), hGate.size() * 2, cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        (void)T;
+        return cudaMemcpy(b.sinks, hSink.data(), hSink.size() * 2, cudaMemcpyHostToDevice);
+    };
+    // Compare device-prepped Q/R with host prep; fills dQf with the device Q (as float).
+    auto check_qr = [&](int T, const std::vector<int>& tok_pos, std::vector<float>& dQf, Metrics& m) -> cudaError_t {
+        std::vector<__nv_bfloat16> gQ((size_t)T * kH * kHD), gR((size_t)T * kH * kDRel);
+        cudaError_t e;
+        if ((e = cudaMemcpy(gQ.data(), b.Q, gQ.size() * 2, cudaMemcpyDeviceToHost)) != cudaSuccess) return e;
+        if ((e = cudaMemcpy(gR.data(), b.R, gR.size() * 2, cudaMemcpyDeviceToHost)) != cudaSuccess) return e;
+        dQf.resize(gQ.size());
+        std::vector<float> eq((size_t)kH * kHD), er((size_t)kH * kDRel);
+        for (int t = 0; t < T; ++t) {
+            host_qr_prep(hQ.data() + (size_t)t * kH * kHD, hR.data() + (size_t)t * kH * kDRel, h_qs, h_rs,
+                         tok_pos[t], eq.data(), er.data());
+            for (int i = 0; i < kH * kHD; ++i) {
+                float g = __bfloat162float(gQ[(size_t)t * kH * kHD + i]);
+                dQf[(size_t)t * kH * kHD + i] = g;
+                m.q_rel_err = std::max(m.q_rel_err, (double)std::fabs(g - eq[i]) / (std::fabs(eq[i]) + 0.05));
+            }
+            for (int i = 0; i < kH * kDRel; ++i) {
+                float g = __bfloat162float(gR[(size_t)t * kH * kDRel + i]);
+                m.r_rel_err = std::max(m.r_rel_err, (double)std::fabs(g - er[i]) / (std::fabs(er[i]) + 0.05));
+            }
+        }
+        return cudaSuccess;
+    };
+    auto ref_rows = [&](int T, const std::vector<float>& dQf, const std::vector<const Seq*>& seq_of,
+                        const std::vector<int>& tok_pos, std::vector<float>& ref) {
+        ref.assign((size_t)T * kH * kHD, 0.0f);
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < kH; ++h) {
+                size_t row = (size_t)t * kH + h;
+                host_attn_row(dQf.data() + row * kHD, *seq_of[t], h / (kH / kKVH), tok_pos[t],
+                              hRel.data() + row * kRel, hGate.data() + row * kHD,
+                              __bfloat162float(hSink[row]), ref.data() + row * kHD);
+            }
+    };
+    auto check_metrics = [&](const char* tag, const Metrics& m) -> bool {
+        printf("  [sealkv] %-34s cos=%.5f min_row_cos=%.5f max_abs=%.4f q_err=%.4f r_err=%.4f\n",
+               tag, m.cos, m.min_row_cos, m.max_abs, m.q_rel_err, m.r_rel_err);
+        return m.finite && std::isfinite(m.cos) && m.cos > 0.99 && m.min_row_cos > 0.95 &&
+               m.q_rel_err < 0.02 && m.r_rel_err < 0.02;
+    };
+
+    // ---------------- single-sequence path (seq0: block table {5, 2}) ----------------
+    Seq s0;
+    const int32_t* bt0 = b.bt + 0;
+    // One single-sequence step: prep + attention + host reference + metrics.
+    auto single_step = [&](int start_pos, int T, bool use_dpos, Metrics& m) -> cudaError_t {
+        gen(T);
+        cudaError_t e = upload(T);
+        if (e != cudaSuccess) return e;
+        if (use_dpos && (e = cudaMemcpy(b.dpos, &start_pos, sizeof(int32_t), cudaMemcpyHostToDevice)) != cudaSuccess) return e;
+        // With d_pos the host start_pos is deliberately bogus: kernels must read the device value.
+        int host_sp = use_dpos ? 0 : start_pos;
+        const int32_t* dp = use_dpos ? b.dpos : nullptr;
+        ink::launch_attn_prep_sealkv(b.Q, b.K, b.V, b.R, b.qs, b.rs, b.kv, host_sp, dp, T,
+                                     kH, kKVH, kHD, kDRel, kQkClip, kRelClip, kLogFloor, kLogAlpha, kEps,
+                                     bt0, 0, 0);
+        ink::launch_attention_sealkv(b.Q, b.kv, b.rel, b.gate, b.sinks, b.out, b.split, host_sp, dp, T,
+                                     kH, kKVH, kHD, kRel, bt0, 0, 0);
+        if ((e = cudaDeviceSynchronize()) != cudaSuccess) return e;
+        for (int t = 0; t < T; ++t)
+            host_kv_append(s0, hK.data() + (size_t)t * kv_dim, hV.data() + (size_t)t * kv_dim, start_pos + t);
+        std::vector<int> tok_pos(T);
+        for (int t = 0; t < T; ++t) tok_pos[t] = start_pos + t;
+        std::vector<float> dQf, ref;
+        if ((e = check_qr(T, tok_pos, dQf, m)) != cudaSuccess) return e;
+        ref_rows(T, dQf, std::vector<const Seq*>(T, &s0), tok_pos, ref);
+        std::vector<__nv_bfloat16> got((size_t)T * kH * kHD);
+        if ((e = cudaMemcpy(got.data(), b.out, got.size() * 2, cudaMemcpyDeviceToHost)) != cudaSuccess) return e;
+        accumulate(got, ref, T * kH, m);
+        return cudaSuccess;
+    };
+
+    struct Step { const char* tag; int start; int T; bool dpos; };
+    const Step steps[] = {
+        {"prefill T=3 (tok, split-K)", 0, 3, false},
+        {"prefill sp=3 T=37 (lead+seal+tail)", 3, 37, false},
+        {"prefill sp=40 T=45 (seal x block)", 40, 45, false},
+        {"decode T=1 (split-K)", 85, 1, false},
+        {"decode T=1 d_pos (split-K, 16 sp)", 86, 1, true},
+        {"verify T=4 (split-K)", 87, 4, false},
+        {"verify T=4 d_pos (split-K)", 91, 4, true},
+        {"verify T=12 d_pos (tiled prefill)", 95, 12, true},
+    };
+    for (const Step& st : steps) {
+        Metrics m;
+        CHECK_CUDA_TEST(single_step(st.start, st.T, st.dpos, m));
+        EXPECT_TRUE(check_metrics(st.tag, m));
+    }
+    // BMS sealing really happened: seq0 sub-block 1 (pos 16..31, sealed by the
+    // sp=3/T=37 prefill) has a non-zero mean scale; sub-block 0 (pos 0..15, written
+    // unsealed) and sub-block 2 (pos 32..39 tail, then 40..47 lead) keep a zero mean.
+    {
+        std::vector<__half> musc(total_sb * kKVH);
+        CHECK_CUDA_TEST(cudaMemcpy(musc.data(), b.kv.k_mu_scale, musc.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+        auto mu_sc = [&](int pos, int h) { return __half2float(musc[((size_t)h_bt[pos >> 6] * 4 + ((pos >> 4) & 3)) * kKVH + h]); };
+        for (int h = 0; h < kKVH; ++h) {
+            EXPECT_TRUE(mu_sc(0, h) == 0.0f);
+            EXPECT_TRUE(mu_sc(16, h) > 0.0f);
+            EXPECT_TRUE(mu_sc(32, h) == 0.0f);
+            EXPECT_TRUE(mu_sc(48, h) > 0.0f);   // sealed by sp=40/T=45 (48..63)
+            EXPECT_TRUE(mu_sc(64, h) > 0.0f);   // sealed across the physical block boundary (64..79)
+        }
+    }
+
+    // ---------------- batched decode + batch-verify (seq1..seq3) ----------------
+    Seq seqs[3];
+    const int hist[3] = {16, 47, 64};
+    for (int s = 0; s < 3; ++s) {
+        // Build history through the single-sequence prep on this sequence's block table.
+        const int32_t* bts = b.bt + (size_t)(s + 1) * max_blocks_per_seq;
+        gen(hist[s]);
+        CHECK_CUDA_TEST(upload(hist[s]));
+        ink::launch_attn_prep_sealkv(b.Q, b.K, b.V, b.R, b.qs, b.rs, b.kv, 0, nullptr, hist[s],
+                                     kH, kKVH, kHD, kDRel, kQkClip, kRelClip, kLogFloor, kLogAlpha, kEps,
+                                     bts, 0, 0);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        for (int t = 0; t < hist[s]; ++t)
+            host_kv_append(seqs[s], hK.data() + (size_t)t * kv_dim, hV.data() + (size_t)t * kv_dim, t);
+    }
+    const int32_t* bt_pool = b.bt + max_blocks_per_seq;  // slot i -> seqs[i]
+    {
+        // Token order scrambled vs slot order to exercise d_slots indirection.
+        const int B = 3;
+        const int32_t h_slots[B] = {2, 0, 1};
+        const int32_t h_pos[B] = {hist[2], hist[0], hist[1]};  // 64 (block edge), 16 (sub-block edge), 47
+        CHECK_CUDA_TEST(cudaMemcpy(b.slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(b.posv, h_pos, sizeof(h_pos), cudaMemcpyHostToDevice));
+        gen(B);
+        CHECK_CUDA_TEST(upload(B));
+        ink::launch_attn_prep_sealkv_batched(b.Q, b.K, b.V, b.R, b.qs, b.rs, b.kv, b.slots, b.posv, B,
+                                             kH, kKVH, kHD, kDRel, kQkClip, kRelClip, kLogFloor, kLogAlpha, kEps,
+                                             bt_pool, max_blocks_per_seq, 0);
+        ink::launch_attention_sealkv_batched(b.Q, b.kv, b.rel, b.gate, b.sinks, b.out, b.slots, b.posv, B,
+                                             kH, kKVH, kHD, kRel, bt_pool, max_blocks_per_seq, 0);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<int> tok_pos(B);
+        std::vector<const Seq*> seq_of(B);
+        for (int t = 0; t < B; ++t) {
+            host_kv_append(seqs[h_slots[t]], hK.data() + (size_t)t * kv_dim, hV.data() + (size_t)t * kv_dim, h_pos[t]);
+            tok_pos[t] = h_pos[t];
+            seq_of[t] = &seqs[h_slots[t]];
+        }
+        Metrics m;
+        std::vector<float> dQf, ref;
+        CHECK_CUDA_TEST(check_qr(B, tok_pos, dQf, m));
+        ref_rows(B, dQf, seq_of, tok_pos, ref);
+        std::vector<__nv_bfloat16> got((size_t)B * kH * kHD);
+        CHECK_CUDA_TEST(cudaMemcpy(got.data(), b.out, got.size() * 2, cudaMemcpyDeviceToHost));
+        accumulate(got, ref, B * kH, m);
+        EXPECT_TRUE(check_metrics("batched decode B=3", m));
+    }
+    {
+        const int B = 2, L = 3;
+        const int32_t h_slots[B] = {1, 2};
+        const int32_t h_pos[B] = {hist[1] + 1, hist[2] + 1};  // 48 (sub-block edge), 65
+        CHECK_CUDA_TEST(cudaMemcpy(b.slots, h_slots, sizeof(h_slots), cudaMemcpyHostToDevice));
+        CHECK_CUDA_TEST(cudaMemcpy(b.posv, h_pos, sizeof(h_pos), cudaMemcpyHostToDevice));
+        gen(B * L);
+        CHECK_CUDA_TEST(upload(B * L));
+        ink::launch_attn_prep_sealkv_batch_verify(b.Q, b.K, b.V, b.R, b.qs, b.rs, b.kv, b.slots, b.posv, B, L,
+                                                  kH, kKVH, kHD, kDRel, kQkClip, kRelClip, kLogFloor, kLogAlpha, kEps,
+                                                  bt_pool, max_blocks_per_seq, 0);
+        ink::launch_attention_sealkv_batch_verify(b.Q, b.kv, b.rel, b.gate, b.sinks, b.out, b.slots, b.posv, B, L,
+                                                  kH, kKVH, kHD, kRel, bt_pool, max_blocks_per_seq, 0);
+        CHECK_CUDA_TEST(cudaDeviceSynchronize());
+        std::vector<int> tok_pos(B * L);
+        std::vector<const Seq*> seq_of(B * L);
+        for (int bb = 0; bb < B; ++bb)
+            for (int l = 0; l < L; ++l) {
+                int t = bb * L + l;
+                host_kv_append(seqs[h_slots[bb]], hK.data() + (size_t)t * kv_dim, hV.data() + (size_t)t * kv_dim, h_pos[bb] + l);
+                tok_pos[t] = h_pos[bb] + l;
+                seq_of[t] = &seqs[h_slots[bb]];
+            }
+        Metrics m;
+        std::vector<float> dQf, ref;
+        CHECK_CUDA_TEST(check_qr(B * L, tok_pos, dQf, m));
+        ref_rows(B * L, dQf, seq_of, tok_pos, ref);
+        std::vector<__nv_bfloat16> got((size_t)B * L * kH * kHD);
+        CHECK_CUDA_TEST(cudaMemcpy(got.data(), b.out, got.size() * 2, cudaMemcpyDeviceToHost));
+        accumulate(got, ref, B * L * kH, m);
+        EXPECT_TRUE(check_metrics("batch-verify B=2 L=3", m));
+    }
+}
+
 int main() {
     run_test("test_dflash2_concat_taps", test_dflash2_concat_taps);
     run_test("test_dflash2_grouped_dyn_conv", test_dflash2_grouped_dyn_conv);
@@ -6079,6 +6511,7 @@ int main() {
     run_test("test_q3_q2_and_single_expert_cuda_vs_cpu_golden", test_q3_q2_and_single_expert_cuda_vs_cpu_golden);
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
     run_test("test_shared_prefix_cascade_attention_parity", test_shared_prefix_cascade_attention_parity);
+    run_test("test_sealkv_int4_bms_parity", test_sealkv_int4_bms_parity);
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

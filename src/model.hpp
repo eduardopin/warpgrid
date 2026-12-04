@@ -9,6 +9,7 @@
 #include "prefix_cache.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include "sealkv.cuh"
 #include "ssd_prefix_cache.hpp"
 #include "tier_manager.hpp"
 #include "tp_comm.hpp"
@@ -119,6 +120,7 @@ struct VisitCache {
     uint8_t* v_cache_fp8 = nullptr;       // [max_slots, cap, 8, 128] (global FP8 E4M3)
     float* k_scale_fp8 = nullptr;         // [max_slots, cap, 8] per-(pos, head) scale
     float* v_scale_fp8 = nullptr;         // [max_slots, cap, 8]
+    SealKvPointers sealkv{};              // global SealKV INT4+BMS (when --kv-int4)
     __nv_bfloat16* k_conv_state = nullptr;    // [3, 1024]
     __nv_bfloat16* v_conv_state = nullptr;    // [3, 1024]
     __nv_bfloat16* attn_conv_state = nullptr; // [3, 2304]

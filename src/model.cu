@@ -868,6 +868,12 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         for (int i = cfg.loop_core_start; i < cfg.loop_core_end; ++i) visits.push_back({i, p});
     for (int i = cfg.loop_core_end; i < cfg.num_hidden_layers; ++i) visits.push_back({i, 0});
 
+    if (kv_int4 && cfg.head_dim != 128) {
+        fprintf(stderr, "[warpgrid] Note: --kv-int4 (SealKV INT4+BMS) requires head_dim=128 (got %d); falling back to FP8 global KV\n",
+                cfg.head_dim);
+        kv_int4 = false;
+    }
+
     max_blocks_per_seq = (max_seq_len + 63) / 64;
     num_snapshots = low_mem ? ((max_slots == 1) ? 1 : std::min(4, max_slots)) : compute_num_snapshots(max_slots);
 
@@ -943,8 +949,8 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     cudaMemGetInfo(&free_mem, &total_mem);
     double eff_kv_budget_gb = kv_budget_gb;
     if (hybrid_moe && eff_kv_budget_gb <= 0.0) {
-        size_t bytes_per_block = (size_t)num_global_visits * 64ULL *
-            (2ULL * cfg.num_key_value_heads * cfg.head_dim + 2ULL * cfg.num_key_value_heads * sizeof(float));
+        size_t bytes_per_block = (size_t)num_global_visits *
+            global_kv_block_bytes(cfg.num_key_value_heads, cfg.head_dim, kv_int4);
         size_t exact_global_bytes = (size_t)max_slots * (size_t)max_blocks_per_seq * bytes_per_block;
         size_t cap_global_bytes = std::max(
             (size_t)max_blocks_per_seq * bytes_per_block,
@@ -954,11 +960,31 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     }
     num_kv_blocks = compute_paged_kv_blocks(
         max_slots, max_seq_len, num_global_visits, cfg.num_key_value_heads, cfg.head_dim,
-        eff_kv_budget_gb, fixed_kv_bytes, free_mem + fixed_kv_bytes);
+        eff_kv_budget_gb, fixed_kv_bytes, free_mem + fixed_kv_bytes, kv_int4);
     for (size_t v = 0; v < visits.size(); ++v) {
         auto& vc = caches[v];
         if (vc.is_local) continue;
         size_t total_pos = (size_t)num_kv_blocks * 64;
+        if (kv_int4) {
+            // SealKV INT4+BMS: packed nibbles + FP16 per-(token, head) scales, plus a
+            // 16-token sub-block mean (4 sub-blocks per 64-token page).
+            size_t kv_dim_g = (size_t)cfg.num_key_value_heads * cfg.head_dim;
+            size_t total_sb = (size_t)num_kv_blocks * 4;
+            size_t i4_sz = total_pos * kv_dim_g / 2;
+            size_t sc_sz = total_pos * cfg.num_key_value_heads * sizeof(__half);
+            size_t mu_sz = total_sb * kv_dim_g / 2;
+            size_t musc_sz = total_sb * cfg.num_key_value_heads * sizeof(__half);
+            vc.sealkv.k_cache = (uint8_t*)alloc_gpu(i4_sz);
+            vc.sealkv.v_cache = (uint8_t*)alloc_gpu(i4_sz);
+            vc.sealkv.k_scale = (__half*)alloc_gpu(sc_sz);
+            vc.sealkv.v_scale = (__half*)alloc_gpu(sc_sz);
+            vc.sealkv.k_mu = (uint8_t*)alloc_gpu(mu_sz);
+            vc.sealkv.v_mu = (uint8_t*)alloc_gpu(mu_sz);
+            vc.sealkv.k_mu_scale = (__half*)alloc_gpu(musc_sz);
+            vc.sealkv.v_mu_scale = (__half*)alloc_gpu(musc_sz);
+            kv_bytes_total += 2 * (i4_sz + sc_sz + mu_sz + musc_sz);
+            continue;
+        }
         size_t kv_fp8_sz = total_pos * cfg.num_key_value_heads * cfg.head_dim * sizeof(uint8_t);
         size_t sc_sz = total_pos * cfg.num_key_value_heads * sizeof(float);
         vc.k_cache_fp8 = (uint8_t*)alloc_gpu(kv_fp8_sz);
@@ -1166,8 +1192,9 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
     CHECK_CUDA(cudaStreamSynchronize(stream));
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
-    fprintf(stderr, "[warpgrid] Loaded Inkling-2-Mini in %.2f s (KV cache: %.2f GiB, %d global blocks for %d slots x max_seq=%d, head=%s)\n",
+    fprintf(stderr, "[warpgrid] Loaded Inkling-2-Mini in %.2f s (KV cache: %.2f GiB, %d global blocks for %d slots x max_seq=%d, kv=%s, head=%s)\n",
             sec, kv_bytes_total / (1024.0 * 1024.0 * 1024.0), num_kv_blocks, max_slots, max_seq_len,
+            kv_int4 ? "SealKV-INT4" : "FP8",
             unembed_fp4 ? "NVFP4" : (unembed_bf16x ? "BF16x+FP8" : "FP8+BF16"));
 
     if (!dflash2_dir.empty() && tp_rank == 0) {
@@ -1331,17 +1358,51 @@ bool Inkling2Model::export_prefix_to_ssd(
     payload.hdr.hidden_size = (uint32_t)D;
     payload.hdr.local_cap = local_cap;
     const bool use_local_fp8 = local_kv_fp8;
-    payload.hdr.flags = use_local_fp8 ? kSsdKvFlagLocalFp8 : 0u;
+    const bool use_int4 = kv_int4;
+    uint32_t flags = 0u;
+    if (use_local_fp8) flags |= kSsdKvFlagLocalFp8;
+    if (use_int4) flags |= kSsdKvFlagGlobalInt4Bms;
+    payload.hdr.flags = flags;
     payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)num_blocks * kKvBlockSize);
 
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * kv_dim * sizeof(uint8_t);
     const size_t blk_sc_bytes = (size_t)kKvBlockSize * cfg.num_key_value_heads * sizeof(float);
-    const size_t per_blk_total = 2 * blk_kv_bytes + 2 * blk_sc_bytes;
+    // SealKV INT4+BMS per-block layout (byte-identical to the Metal backend):
+    //   k_i4, v_i4, k_sc, v_sc, k_mu, v_mu, k_mu_sc, v_mu_sc
+    const size_t blk_i4_bytes = (size_t)kKvBlockSize * (size_t)(kv_dim / 2);
+    const size_t blk_sc4_bytes = (size_t)kKvBlockSize * (size_t)cfg.num_key_value_heads * sizeof(__half);
+    const size_t blk_mu_bytes = (size_t)(kKvBlockSize / 16) * (size_t)(kv_dim / 2);
+    const size_t blk_musc_bytes = (size_t)(kKvBlockSize / 16) * (size_t)cfg.num_key_value_heads * sizeof(__half);
+    const size_t per_blk_total = use_int4
+        ? 2 * (blk_i4_bytes + blk_sc4_bytes + blk_mu_bytes + blk_musc_bytes)
+        : 2 * blk_kv_bytes + 2 * blk_sc_bytes;
     payload.global_kv_raw.resize((size_t)n_global * num_blocks * per_blk_total);
 
     size_t g_off = 0;
     for (const auto& vc : caches) {
         if (vc.is_local) continue;
+        if (use_int4) {
+            const SealKvPointers& sk = vc.sealkv;
+            if (!sk.active()) return false;
+            auto d2h = [&](const void* base, size_t blk_bytes, size_t blk_idx) {
+                CHECK_CUDA(cudaMemcpy(payload.global_kv_raw.data() + g_off,
+                                      static_cast<const uint8_t*>(base) + blk_idx * blk_bytes,
+                                      blk_bytes, cudaMemcpyDeviceToHost));
+                g_off += blk_bytes;
+            };
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t pb = (size_t)phys_blocks[b];
+                d2h(sk.k_cache, blk_i4_bytes, pb);
+                d2h(sk.v_cache, blk_i4_bytes, pb);
+                d2h(sk.k_scale, blk_sc4_bytes, pb);
+                d2h(sk.v_scale, blk_sc4_bytes, pb);
+                d2h(sk.k_mu, blk_mu_bytes, pb);
+                d2h(sk.v_mu, blk_mu_bytes, pb);
+                d2h(sk.k_mu_scale, blk_musc_bytes, pb);
+                d2h(sk.v_mu_scale, blk_musc_bytes, pb);
+            }
+            continue;
+        }
         for (int b = 0; b < num_blocks; ++b) {
             int32_t pb = phys_blocks[b];
             size_t pos_off = (size_t)pb * kKvBlockSize;
@@ -1422,6 +1483,10 @@ bool Inkling2Model::import_prefix_from_ssd(
     const bool want_local_fp8 = local_kv_fp8;
     const bool got_local_fp8 = (payload.hdr.flags & kSsdKvFlagLocalFp8) != 0;
     if (want_local_fp8 != got_local_fp8) return false;
+    const bool want_int4 = kv_int4;
+    const bool got_int4 = (payload.hdr.flags & kSsdKvFlagGlobalInt4Bms) != 0;
+    if (want_int4 != got_int4) return false;
+    if ((payload.hdr.flags & ~(kSsdKvFlagLocalFp8 | kSsdKvFlagGlobalInt4Bms)) != 0u) return false;
 
     int kv_dim = cfg.num_key_value_heads * cfg.head_dim;
     int D = cfg.hidden_size;
@@ -1432,6 +1497,13 @@ bool Inkling2Model::import_prefix_from_ssd(
     uint32_t expected_global = 0, expected_local = 0, local_cap = 0;
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * kv_dim * sizeof(uint8_t);
     const size_t blk_sc_bytes = (size_t)kKvBlockSize * cfg.num_key_value_heads * sizeof(float);
+    const size_t blk_i4_bytes = (size_t)kKvBlockSize * (size_t)(kv_dim / 2);
+    const size_t blk_sc4_bytes = (size_t)kKvBlockSize * (size_t)cfg.num_key_value_heads * sizeof(__half);
+    const size_t blk_mu_bytes = (size_t)(kKvBlockSize / 16) * (size_t)(kv_dim / 2);
+    const size_t blk_musc_bytes = (size_t)(kKvBlockSize / 16) * (size_t)cfg.num_key_value_heads * sizeof(__half);
+    const size_t per_blk_global = want_int4
+        ? 2 * (blk_i4_bytes + blk_sc4_bytes + blk_mu_bytes + blk_musc_bytes)
+        : 2 * blk_kv_bytes + 2 * blk_sc_bytes;
     const size_t conv_kv_bytes = (size_t)3 * kv_dim * sizeof(__nv_bfloat16);
     const size_t conv_d_bytes = (size_t)3 * D * sizeof(__nv_bfloat16);
     size_t expected_local_bytes = 0;
@@ -1447,11 +1519,12 @@ bool Inkling2Model::import_prefix_from_ssd(
             }
         } else {
             ++expected_global;
+            if (want_int4 && !vc.sealkv.active()) return false;
         }
         expected_local_bytes += 2 * conv_kv_bytes + 2 * conv_d_bytes;
     }
     const size_t expected_global_bytes =
-        (size_t)expected_global * (size_t)num_blocks * (2 * blk_kv_bytes + 2 * blk_sc_bytes);
+        (size_t)expected_global * (size_t)num_blocks * per_blk_global;
     if (payload.hdr.local_cap != local_cap ||
         payload.hdr.num_global_visits != expected_global ||
         payload.hdr.num_local_visits != expected_local ||
@@ -1479,6 +1552,27 @@ bool Inkling2Model::import_prefix_from_ssd(
     size_t g_off = 0;
     for (auto& vc : caches) {
         if (vc.is_local) continue;
+        if (want_int4) {
+            const SealKvPointers& sk = vc.sealkv;
+            auto h2d = [&](void* base, size_t blk_bytes, size_t blk_idx) {
+                CHECK_CUDA(cudaMemcpyAsync(static_cast<uint8_t*>(base) + blk_idx * blk_bytes,
+                                           payload.global_kv_raw.data() + g_off,
+                                           blk_bytes, cudaMemcpyHostToDevice, stream));
+                g_off += blk_bytes;
+            };
+            for (int b = 0; b < num_blocks; ++b) {
+                size_t pb = (size_t)blocks[b];
+                h2d(sk.k_cache, blk_i4_bytes, pb);
+                h2d(sk.v_cache, blk_i4_bytes, pb);
+                h2d(sk.k_scale, blk_sc4_bytes, pb);
+                h2d(sk.v_scale, blk_sc4_bytes, pb);
+                h2d(sk.k_mu, blk_mu_bytes, pb);
+                h2d(sk.v_mu, blk_mu_bytes, pb);
+                h2d(sk.k_mu_scale, blk_musc_bytes, pb);
+                h2d(sk.v_mu_scale, blk_musc_bytes, pb);
+            }
+            continue;
+        }
         for (int b = 0; b < num_blocks; ++b) {
             int32_t pb = blocks[b];
             size_t pos_off = (size_t)pb * kKvBlockSize;
@@ -2349,7 +2443,10 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
         __nv_bfloat16* k_buf = d_K;
         __nv_bfloat16* v_buf = d_V;
         int qrgs_stride = 0;
-        bool inline_rel = (T >= 16 && cfg.head_dim == 128 &&
+        // SealKV INT4+BMS global visits use their own prep/attention kernels, which
+        // consume materialized rel_logits and write BF16 attention output.
+        const bool use_sealkv = !lw.is_local && vc.sealkv.active();
+        bool inline_rel = (!use_sealkv && T >= 16 && cfg.head_dim == 128 &&
                            cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                            cfg.d_rel == 16);
         if (T <= 8) {
@@ -2469,20 +2566,31 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
                                      T, cfg.num_key_value_heads, cfg.head_dim, stream, v_snap);
             }
 
-            launch_attn_prep(
-                q_buf, d_K_conv, d_V_conv, r_buf,
-                lw.q_clip_scale, lw.rel_clip_scale,
-                slot_k_cache, slot_v_cache,
-                start_pos, dev_pos, T, vc.cap, lw.is_local,
-                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-                slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt, qrgs_stride);
+            if (use_sealkv) {
+                launch_attn_prep_sealkv(
+                    q_buf, d_K_conv, d_V_conv, r_buf,
+                    lw.q_clip_scale, lw.rel_clip_scale, vc.sealkv,
+                    start_pos, dev_pos, T,
+                    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+                    slot_bt, qrgs_stride, stream);
+            } else {
+                launch_attn_prep(
+                    q_buf, d_K_conv, d_V_conv, r_buf,
+                    lw.q_clip_scale, lw.rel_clip_scale,
+                    slot_k_cache, slot_v_cache,
+                    start_pos, dev_pos, T, vc.cap, lw.is_local,
+                    cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                    cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                    slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt, qrgs_stride);
+            }
         }
 
         static const bool disable_inline_verify_rel =
             (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
-        bool inline_rel_verify = (has_fp8_tc && !disable_inline_verify_rel && T >= 1 && T <= 10 &&
+        bool inline_rel_verify = (!use_sealkv && has_fp8_tc && !disable_inline_verify_rel && T >= 1 && T <= 10 &&
                                   cfg.head_dim == 128 &&
                                   cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                                   cfg.d_rel == 16 && cfg.rel_extent > 0 &&
@@ -2507,16 +2615,24 @@ void Inkling2Model::forward_internal(const int32_t* h_tokens, int T, int start_p
             }
         }
 
-        bool fused_attn_mxfp8 = (T >= 16 && lw.wo_mxfp8 != nullptr &&
+        bool fused_attn_mxfp8 = (!use_sealkv && T >= 16 && lw.wo_mxfp8 != nullptr &&
                                  cfg.head_dim == 128 && cfg.num_attention_heads == cfg.num_key_value_heads * 3);
-        launch_attention(
-            q_buf, slot_k_cache, slot_v_cache, inline_rel_attn ? nullptr : d_rel_logits, gate_buf, sinks_buf,
-            fused_attn_mxfp8 ? nullptr : d_attn_raw,
-            d_split_scratch, start_pos, dev_pos, T, vc.cap, lw.is_local, cfg.sliding_window_size,
-            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
-            slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt,
-            inline_rel_attn ? r_buf : nullptr, inline_rel_attn ? lw.rel_proj : nullptr, qrgs_stride,
-            fused_attn_mxfp8 ? d_dense_x_fp8 : nullptr, fused_attn_mxfp8 ? d_dense_x_sc : nullptr);
+        if (use_sealkv) {
+            launch_attention_sealkv(
+                q_buf, vc.sealkv, d_rel_logits, gate_buf, sinks_buf, d_attn_raw, d_split_scratch,
+                start_pos, dev_pos, T,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent,
+                slot_bt, qrgs_stride, stream);
+        } else {
+            launch_attention(
+                q_buf, slot_k_cache, slot_v_cache, inline_rel_attn ? nullptr : d_rel_logits, gate_buf, sinks_buf,
+                fused_attn_mxfp8 ? nullptr : d_attn_raw,
+                d_split_scratch, start_pos, dev_pos, T, vc.cap, lw.is_local, cfg.sliding_window_size,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
+                slot_k_fp8, slot_v_fp8, slot_k_sc, slot_v_sc, slot_bt,
+                inline_rel_attn ? r_buf : nullptr, inline_rel_attn ? lw.rel_proj : nullptr, qrgs_stride,
+                fused_attn_mxfp8 ? d_dense_x_fp8 : nullptr, fused_attn_mxfp8 ? d_dense_x_sc : nullptr);
+        }
         mark_end(prof_attn_sconv_ms);
 
         mark_start();
@@ -3044,14 +3160,25 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                                          B, cfg.num_key_value_heads, cfg.head_dim, stream);
         }
 
-        launch_attn_prep_batched(
-            d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
-            vc.k_cache, vc.v_cache, d_batch_slots, d_batch_pos,
-            B, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-            cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq);
+        const bool use_sealkv = !lw.is_local && vc.sealkv.active();
+        if (use_sealkv) {
+            launch_attn_prep_sealkv_batched(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale, vc.sealkv,
+                d_batch_slots, d_batch_pos, B,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attn_prep_batched(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
+                vc.k_cache, vc.v_cache, d_batch_slots, d_batch_pos,
+                B, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                d_block_tables, max_blocks_per_seq);
+        }
 
         if (B * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
             launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, B * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
@@ -3065,12 +3192,20 @@ void Inkling2Model::forward_batch_decode_internal(int B) {
                 d_rel_logits, CUDA_R_16BF, cfg.rel_extent, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         }
 
-        launch_attention_batched(
-            d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
-            d_batch_slots, d_batch_pos, B, vc.cap, lw.is_local, cfg.sliding_window_size,
-            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq);
+        if (use_sealkv) {
+            launch_attention_sealkv_batched(
+                d_Q, vc.sealkv, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_batch_slots, d_batch_pos, B,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attention_batched(
+                d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_batch_slots, d_batch_pos, B, vc.cap, lw.is_local, cfg.sliding_window_size,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                d_block_tables, max_blocks_per_seq);
+        }
         if (use_tc) {
             linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, B, D, q_dim);
         } else if (lw.wo_fp4) {
@@ -3456,14 +3591,25 @@ void Inkling2Model::forward_ragged_prefill_greedy(
                                         B, cfg.num_key_value_heads, cfg.head_dim, stream);
         }
 
-        launch_attn_prep_batched(
-            d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
-            vc.k_cache, vc.v_cache, d_tok_slots, d_tok_pos,
-            total_T, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-            cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq);
+        const bool use_sealkv = !lw.is_local && vc.sealkv.active();
+        if (use_sealkv) {
+            launch_attn_prep_sealkv_batched(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale, vc.sealkv,
+                d_tok_slots, d_tok_pos, total_T,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attn_prep_batched(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
+                vc.k_cache, vc.v_cache, d_tok_slots, d_tok_pos,
+                total_T, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                d_block_tables, max_blocks_per_seq);
+        }
 
         if (total_T * cfg.num_attention_heads <= 256 && cfg.d_rel <= 32) {
             launch_rel_proj_small_t(d_R, lw.rel_proj, d_rel_logits, total_T * cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent, stream);
@@ -3477,14 +3623,22 @@ void Inkling2Model::forward_ragged_prefill_greedy(
                 d_rel_logits, CUDA_R_16BF, cfg.rel_extent, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         }
 
-        launch_attention_batched(
-            d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
-            d_tok_slots, d_tok_pos, total_T, vc.cap, lw.is_local, cfg.sliding_window_size,
-            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq,
-            d_split_scratch, split_scratch_slots,
-            (tp_size == 1 && B >= 2) ? common_prefix_pages : 0);
+        if (use_sealkv) {
+            launch_attention_sealkv_batched(
+                d_Q, vc.sealkv, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_tok_slots, d_tok_pos, total_T,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attention_batched(
+                d_Q, vc.k_cache, vc.v_cache, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_tok_slots, d_tok_pos, total_T, vc.cap, lw.is_local, cfg.sliding_window_size,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                d_block_tables, max_blocks_per_seq,
+                d_split_scratch, split_scratch_slots,
+                (tp_size == 1 && B >= 2) ? common_prefix_pages : 0);
+        }
 
         if (total_T <= 8) launch_fp8_small_gemm(d_attn_raw, lw.wo_fp8, lw.wo_sc, d_attn_proj, nullptr, total_T, D, q_dim, stream);
         else linear_dense_bf16_or_fp8(d_attn_raw, lw.wo, lw.wo_fp8, lw.wo_sc, d_attn_proj, total_T, D, q_dim);
@@ -4122,20 +4276,31 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L, bool use_cascade
                                               B, L, cfg.num_key_value_heads, cfg.head_dim, stream);
         }
 
-        launch_attn_prep_batch_verify(
-            d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
-            vc.k_cache, vc.v_cache, d_batch_slots, d_batch_pos,
-            B, L, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
-            cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
-            cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
-            d_block_tables, max_blocks_per_seq);
+        const bool use_sealkv = !lw.is_local && vc.sealkv.active();
+        if (use_sealkv) {
+            launch_attn_prep_sealkv_batch_verify(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale, vc.sealkv,
+                d_batch_slots, d_batch_pos, B, L,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attn_prep_batch_verify(
+                d_Q, d_K_conv, d_V_conv, d_R, lw.q_clip_scale, lw.rel_clip_scale,
+                vc.k_cache, vc.v_cache, d_batch_slots, d_batch_pos,
+                B, L, vc.cap, lw.is_local, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.d_rel,
+                cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold,
+                cfg.log_scaling_n_floor, cfg.log_scaling_alpha, cfg.rms_norm_eps, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8,
+                d_block_tables, max_blocks_per_seq);
+        }
 
         static const bool disable_batch_fp8_tc =
             (getenv("WARPGRID_BATCH_ATTN_NO_TC") != nullptr && atoi(getenv("WARPGRID_BATCH_ATTN_NO_TC")) != 0);
         static const bool disable_inline_batch_rel =
             (getenv("WARPGRID_NO_INLINE_VERIFY_REL") != nullptr && atoi(getenv("WARPGRID_NO_INLINE_VERIFY_REL")) != 0);
-        bool inline_rel_batch = (has_fp8_tc && !disable_batch_fp8_tc && !disable_inline_batch_rel &&
+        bool inline_rel_batch = (!use_sealkv && has_fp8_tc && !disable_batch_fp8_tc && !disable_inline_batch_rel &&
                                  cfg.head_dim == 128 &&
                                  cfg.num_attention_heads == cfg.num_key_value_heads * 3 &&
                                  cfg.d_rel == 16 && cfg.rel_extent > 0 &&
@@ -4157,14 +4322,22 @@ void Inkling2Model::forward_batch_verify_internal(int B, int L, bool use_cascade
             }
         }
 
-        launch_attention_batch_verify(
-            d_Q, vc.k_cache, vc.v_cache, inline_rel_batch ? nullptr : d_rel_logits, d_gate, d_sinks, d_attn_raw,
-            d_batch_slots, d_batch_pos, B, L, vc.cap, lw.is_local, cfg.sliding_window_size,
-            cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
-            vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
-            d_block_tables, max_blocks_per_seq,
-            inline_rel_batch ? d_R : nullptr, inline_rel_batch ? lw.rel_proj : nullptr,
-            use_cascade ? d_common_prefix_pages : nullptr, use_cascade, split_scratch_slots);
+        if (use_sealkv) {
+            launch_attention_sealkv_batch_verify(
+                d_Q, vc.sealkv, d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_batch_slots, d_batch_pos, B, L,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent,
+                d_block_tables, max_blocks_per_seq, stream);
+        } else {
+            launch_attention_batch_verify(
+                d_Q, vc.k_cache, vc.v_cache, inline_rel_batch ? nullptr : d_rel_logits, d_gate, d_sinks, d_attn_raw,
+                d_batch_slots, d_batch_pos, B, L, vc.cap, lw.is_local, cfg.sliding_window_size,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.rel_extent, stream,
+                vc.k_cache_fp8, vc.v_cache_fp8, vc.k_scale_fp8, vc.v_scale_fp8, d_split_scratch,
+                d_block_tables, max_blocks_per_seq,
+                inline_rel_batch ? d_R : nullptr, inline_rel_batch ? lw.rel_proj : nullptr,
+                use_cascade ? d_common_prefix_pages : nullptr, use_cascade, split_scratch_slots);
+        }
         if (!disable_batch_dense_fp4 && T >= 32 && lw.wo_fp4 != nullptr) {
             launch_nvfp4_w4a4_gemm(d_attn_raw, lw.wo_fp4, lw.wo_fp4_sc, d_attn_proj, nullptr, T, D, q_dim, stream);
         } else if (T >= 16 && lw.wo_mxfp8 != nullptr) {

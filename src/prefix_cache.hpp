@@ -546,6 +546,20 @@ inline bool should_use_batch_vcap(bool is_dflash2, int batch_size, bool any_stoc
     return !any_stochastic && batch_size < 8;
 }
 
+inline size_t global_kv_block_bytes(int n_kv_heads, int head_dim, bool kv_int4 = false) {
+    if (kv_int4) {
+        size_t kv_dim = static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim);
+        size_t blk_i4 = static_cast<size_t>(kKvBlockSize) * (kv_dim / 2u);
+        size_t blk_sc4 = static_cast<size_t>(kKvBlockSize) * static_cast<size_t>(n_kv_heads) * 2u;
+        size_t blk_mu = static_cast<size_t>(kKvBlockSize / 16u) * (kv_dim / 2u);
+        size_t blk_musc = static_cast<size_t>(kKvBlockSize / 16u) * static_cast<size_t>(n_kv_heads) * 2u;
+        return 2u * (blk_i4 + blk_sc4 + blk_mu + blk_musc);
+    }
+    return static_cast<size_t>(kKvBlockSize) *
+           (2u * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim) +
+            2u * static_cast<size_t>(n_kv_heads) * sizeof(float));
+}
+
 inline int compute_paged_kv_blocks(
     int max_slots,
     int max_seq_len,
@@ -554,16 +568,16 @@ inline int compute_paged_kv_blocks(
     int head_dim,
     double kv_budget_gb,
     size_t fixed_kv_bytes,
-    size_t free_mem_bytes) {
+    size_t free_mem_bytes,
+    bool kv_int4 = false) {
     int max_blocks_per_seq = (std::max(1, max_seq_len) + kKvBlockSize - 1) / kKvBlockSize;
     int clamped_slots = std::max(1, max_slots);
     int64_t full_blocks = static_cast<int64_t>(clamped_slots) * static_cast<int64_t>(max_blocks_per_seq);
     if (num_global_visits <= 0 || n_kv_heads <= 0 || head_dim <= 0) {
         return static_cast<int>(full_blocks);
     }
-    size_t bytes_per_block = static_cast<size_t>(num_global_visits) * static_cast<size_t>(kKvBlockSize) *
-                             (2u * static_cast<size_t>(n_kv_heads) * static_cast<size_t>(head_dim) +
-                              2u * static_cast<size_t>(n_kv_heads) * sizeof(float));
+    size_t bytes_per_block = static_cast<size_t>(num_global_visits) *
+                             global_kv_block_bytes(n_kv_heads, head_dim, kv_int4);
     if (bytes_per_block == 0) return static_cast<int>(full_blocks);
 
     size_t global_budget_bytes = 0;
