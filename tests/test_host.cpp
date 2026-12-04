@@ -1951,6 +1951,146 @@ static void test_radix_prefix_cache_longctx_tail_checkpoints() {
     EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
 }
 
+// Wave 5A: never plan more checkpoints than snapshot slots (extra saves evict earlier ones), and with
+// >= 2 snapshots always keep cp_prev (the boundary BEFORE a short trailing question).
+static void test_prefill_checkpoints_capped_by_num_snapshots() {
+    const int plens[] = {65, 129, 200, 2047, 2100, 37900, 96833, 131000};
+    const int shareds[] = {0, 64, 1024, 2048};
+    const int starts[] = {0, 64, 1024};
+    for (int plen : plens) {
+        for (int shared : shareds) {
+            for (int start : starts) {
+                for (int ns = 0; ns <= 16; ++ns) {
+                    auto cps = ink::plan_prefill_checkpoints(plen, plen, start, shared, false, ns);
+                    EXPECT_TRUE((int)cps.size() <= ns);
+                    for (size_t i = 0; i < cps.size(); ++i) {
+                        EXPECT_TRUE(cps[i] > start);
+                        EXPECT_TRUE(cps[i] < plen);
+                        EXPECT_EQ(cps[i] % ink::kKvBlockSize, 0);
+                        if (i > 0) EXPECT_TRUE(cps[i] > cps[i - 1]);
+                    }
+                    const int cp_end = ink::compute_prefill_checkpoint_end(plen, plen, start, false);
+                    const int cp_prev = cp_end - ink::kKvBlockSize;
+                    if (ns >= 2 && cp_end > start && cp_prev > start) {
+                        EXPECT_TRUE(std::find(cps.begin(), cps.end(), cp_prev) != cps.end());
+                    }
+                }
+            }
+        }
+    }
+
+    // 96.8K NIAH boundary (docs/COMMUNITY_BENCHMARKS.md 2.2): 1 snapshot keeps only cp_end=96832 (inside
+    // the question tail); 2 snapshots add cp_prev=96768, which a 96,823-token follow-up can reuse.
+    auto niah1 = ink::plan_prefill_checkpoints(96833, 96833, 0, 0, false, 1);
+    EXPECT_EQ(niah1.size(), 1u);
+    EXPECT_EQ(niah1[0], 96832);
+    auto niah2 = ink::plan_prefill_checkpoints(96833, 96833, 0, 0, false, 2);
+    EXPECT_EQ(niah2.size(), 2u);
+    EXPECT_EQ(niah2[0], 96768);
+    EXPECT_EQ(niah2[1], 96832);
+
+    // Shared message-turn boundary (2K system prompt) far from the tail: with 1 snapshot it used to be
+    // planned together with cp_end (2 saves -> the shared one was evicted). Now the shared one wins.
+    auto sh1 = ink::plan_prefill_checkpoints(37900, 37900, 0, 2048, false, 1);
+    EXPECT_EQ(sh1.size(), 1u);
+    EXPECT_EQ(sh1[0], 2048);
+    auto sh2 = ink::plan_prefill_checkpoints(37900, 37900, 0, 2048, false, 2);
+    EXPECT_EQ(sh2.size(), 2u);
+    EXPECT_EQ(sh2[0], 2048);
+    EXPECT_EQ(sh2[1], 37824);
+    auto sh3 = ink::plan_prefill_checkpoints(37900, 37900, 0, 2048, false, 3);
+    EXPECT_EQ(sh3.size(), 3u);
+    EXPECT_EQ(sh3[0], 2048);
+    EXPECT_EQ(sh3[1], 37824);
+    EXPECT_EQ(sh3[2], 37888);
+    // Shared boundary coinciding with cp_prev is deduplicated, the freed slot goes to cp_end.
+    auto shdup = ink::plan_prefill_checkpoints(37900, 37900, 0, 37824, false, 2);
+    EXPECT_EQ(shdup.size(), 2u);
+    EXPECT_EQ(shdup[0], 37824);
+    EXPECT_EQ(shdup[1], 37888);
+
+    // End-to-end on the radix cache with 2 snapshots: the NIAH follow-up now hits at cp_prev.
+    ink::RadixPrefixCache cache;
+    cache.init(2048, 2);
+    const int plen = 96833;
+    const int nblocks = (plen + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
+    std::vector<int64_t> doc(plen);
+    for (int i = 0; i < plen; ++i) doc[i] = 1000 + i;
+    std::vector<int32_t> sb;
+    for (int i = 0; i < nblocks; ++i) sb.push_back(cache.alloc_block());
+    for (int cp : niah2) {
+        int32_t sid = cache.alloc_snapshot();
+        EXPECT_TRUE(sid >= 0);
+        cache.publish_prefix(doc, cp / ink::kKvBlockSize, sb, sid);
+    }
+    cache.release_slot_blocks(sb);
+    std::vector<int64_t> follow(doc.begin(), doc.begin() + 96823);
+    for (int i = 96800; i < 96823; ++i) follow[i] = 5000000 + i;  // different trailing question
+    EXPECT_EQ(cache.peek_prefix_hit(follow), 96768);
+}
+
+static void test_snapshot_storage_plan_and_split_ptr() {
+    // Single-slot --low-mem: 2 snapshots, only snapshot 0 in VRAM (VRAM identical to before).
+    auto lm1 = ink::plan_snapshot_storage(true, 1, true);
+    EXPECT_EQ(lm1.total, 2);
+    EXPECT_EQ(lm1.in_vram, 1);
+    EXPECT_EQ(lm1.in_host(), 1);
+    auto lm1_off = ink::plan_snapshot_storage(true, 1, false);  // WARPGRID_HOST_SNAPSHOTS=0
+    EXPECT_EQ(lm1_off.total, 1);
+    EXPECT_EQ(lm1_off.in_vram, 1);
+    // Every other configuration is unchanged and VRAM-only.
+    for (int slots = 2; slots <= 64; ++slots) {
+        auto lm = ink::plan_snapshot_storage(true, slots, true);
+        EXPECT_EQ(lm.total, std::min(4, slots));
+        EXPECT_EQ(lm.in_vram, lm.total);
+    }
+    for (int slots = 1; slots <= 64; ++slots) {
+        auto full = ink::plan_snapshot_storage(false, slots, true);
+        EXPECT_EQ(full.total, ink::compute_num_snapshots(slots));
+        EXPECT_EQ(full.in_vram, full.total);
+    }
+
+    std::vector<float> dev(3 * 10), host(2 * 10);
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), host.data(), 0, 3, 10) == dev.data());
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), host.data(), 2, 3, 10) == dev.data() + 20);
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), host.data(), 3, 3, 10) == host.data());
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), host.data(), 4, 3, 10) == host.data() + 10);
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), (float*)nullptr, 3, 3, 10) == nullptr);
+    EXPECT_TRUE(ink::split_snapshot_ptr(dev.data(), host.data(), -1, 3, 10) == nullptr);
+}
+
+static void test_calibration_median_rejects_spike() {
+    // Startup CPU(M=1) samples with one cold NVMe page-fault spike (10x). The old single-loop mean
+    // reported ~0.6 ms and pinned cpu_pcie_threshold_=1 (22.85 -> 8.76 tok/s); the median stays put.
+    const double samples[5] = {0.215, 0.212, 2.150, 0.219, 0.214};
+    double mean = 0.0;
+    for (double s : samples) mean += s / 5.0;
+    EXPECT_TRUE(mean > 0.6);
+    const double med = ink::calibration_median(samples, 5);
+    EXPECT_TRUE(std::fabs(med - 0.215) < 1e-12);
+    // Spike in any position, and the input is left untouched.
+    for (int pos = 0; pos < 5; ++pos) {
+        double v[5] = {0.2, 0.2, 0.2, 0.2, 0.2};
+        v[pos] = 2.0;
+        EXPECT_TRUE(std::fabs(ink::calibration_median(v, 5) - 0.2) < 1e-12);
+        EXPECT_TRUE(v[pos] == 2.0);
+    }
+    const double m4[3] = {0.9, 0.3, 0.31};
+    EXPECT_TRUE(std::fabs(ink::calibration_median(m4, 3) - 0.31) < 1e-12);
+    const double even[4] = {4.0, 1.0, 3.0, 2.0};
+    EXPECT_TRUE(std::fabs(ink::calibration_median(even, 4) - 2.5) < 1e-12);
+    EXPECT_TRUE(ink::calibration_median(nullptr, 0) == 0.0);
+}
+
+static void test_advise_hugepage_is_safe() {
+    // Best-effort hint: must never crash or alter data, for small, unaligned and large regions.
+    std::vector<uint8_t> big((4u << 20) + 123, 0x5a);
+    warpgrid_advise_hugepage(big.data() + 1, big.size() - 1);
+    warpgrid_advise_hugepage(big.data(), 4096);
+    warpgrid_advise_hugepage(nullptr, 1u << 30);
+    EXPECT_TRUE(big[0] == 0x5a && big[big.size() / 2] == 0x5a && big.back() == 0x5a);
+}
+
 static void test_paged_kv_block_budgeting() {
     const int max_seq = 262144;
     const int max_blocks_per_seq = (max_seq + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
@@ -5918,6 +6058,10 @@ int main() {
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
+    run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
+    run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);
+    run_test("test_calibration_median_rejects_spike", test_calibration_median_rejects_spike);
+    run_test("test_advise_hugepage_is_safe", test_advise_hugepage_is_safe);
     run_test("test_paged_kv_block_budgeting", test_paged_kv_block_budgeting);
     run_test("test_high_concurrency_batch_verify_k", test_high_concurrency_batch_verify_k);
     run_test("test_vcap_calibrated_cost_model_and_longctx", test_vcap_calibrated_cost_model_and_longctx);
