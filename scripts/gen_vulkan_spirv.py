@@ -20,6 +20,7 @@ guaranteed minimum of maxComputeWorkGroupInvocations):
                    double inv_freq as fp32 hi/lo, double-float angle, Cody-Waite reduction
   gemv_f32         y[m] (+)= dot(W[m,:], x)  (vec4 loads, 1 workgroup / row, shared reduction)
   gemv_q4_0        same with Q4_0 weights: 20-byte block = f32 scale + 16 nibble bytes
+                   (Q4_0_ROWS rows / workgroup, x reused across rows, 2-stage shared reduction)
   softmax_f32      row-wise numerically stable softmax
   attn_decode_f32  single-token GQA decode attention with online (flash-decoding) softmax
 """
@@ -776,41 +777,90 @@ def k_gemv_f32() -> Module:
 
 Q4_0_BLOCK = 32
 Q4_0_WORDS = 5  # f32 scale + 4 words of 8 nibbles
+Q4_0_ROWS = 8   # gemv_q4_0 output rows per workgroup (power of two, <= LOCAL)
+Q4_0_LPB = 2    # gemv_q4_0 lanes per Q4_0 block (1, 2 or 4); each lane owns 4 / LPB qs words
 
 def k_gemv_q4_0() -> Module:
     """y[M] (+)= dequant(Wq)[M,K] x[K]; K % 32 == 0.
     Block (20 bytes = 5 u32): word0 = f32 scale d, words 1..4 = 16 bytes qs[16];
     element j (0..15) = (qs[j] & 15) - 8, element j+16 = (qs[j] >> 4) - 8, times d
-    (identical nibble order to llama.cpp Q4_0, with an f32 instead of f16 scale)."""
+    (identical nibble order to llama.cpp Q4_0, with an f32 instead of f16 scale).
+
+    One workgroup computes R = Q4_0_ROWS consecutive rows. LPB lanes share a block, each owning
+    4/LPB qs words, so a warp/SIMD reads contiguous qs words, one broadcast scale per block and
+    contiguous x. Each lane loads its x slice once per block and reuses it, in registers, for all
+    R rows (R accumulators). The R x LOCAL partials are then summed in shared memory in two
+    stages (2 barriers instead of the 7-step tree of a one-row-per-workgroup kernel)."""
     m = Module("gemv_q4_0")
     W = m.buffer(0, "u32", "Wq", readonly=True)
     x = m.buffer(1, "v4f", "x", readonly=True)
     y = m.buffer(2, "f32", "y")
     pc = m.push_constants([("M", "u32"), ("K", "u32"), ("accumulate", "u32")])
-    sh = m.shared("f32", LOCAL, "red")
-    lid, row, rowc, valid = _gemv_row(m, pc)
+    R, T = Q4_0_ROWS, LOCAL // Q4_0_ROWS  # rows per workgroup, reduction lanes per row
+    # Row partials live at sh[r*STRIDE + lid]; the +T pad puts the T lanes of each of the
+    # rows a 32-wide warp/SIMD reads in stage 1 on distinct banks.
+    STRIDE = LOCAL + T
+    sh = m.shared("f32", R * STRIDE, "part")
+    sh2 = m.shared("f32", LOCAL, "part2")
+    lid = m.builtin(BuiltIn.LocalInvocationId)[0]
+    wg = m.builtin(BuiltIn.WorkgroupId)
+    nwg = m.builtin(BuiltIn.NumWorkgroups)
+    row0 = (wg[0] + wg[1] * nwg[0]) * R
     nb = pc["K"] >> 5
-    wbase = rowc * nb * Q4_0_WORDS
+    # Lane `sub` of a block owns qs words w0..w0+WPL-1, i.e. elements 4w..4w+3 (low nibbles,
+    # x vec4 8b+w) and 16+4w..16+4w+3 (high nibbles, x vec4 8b+4+w). LOCAL/LPB blocks per pass.
+    LPB = Q4_0_LPB
+    WPL = 4 // LPB
+    sub = lid & (LPB - 1)
+    blk = lid >> (LPB.bit_length() - 1)
+    w0 = sub * WPL
     sh_lo = m.const("v4u", [0, 8, 16, 24])
     sh_hi = m.const("v4u", [4, 12, 20, 28])
     mask = m.const("v4u", [15, 15, 15, 15])
     eight = m.const("v4f", [8.0, 8.0, 8.0, 8.0])
-    acc = m.var("f32", 0.0)
-    with m.for_range(lid, nb, LOCAL) as b:
-        wo = wbase + b * Q4_0_WORDS
-        d = m.bitcast_f32(m.load(W[wo]))
-        xb = b << 3  # vec4 index of the block's first element (b*32/4)
-        s = None
-        for w in range(4):
-            q = m.load(W[wo + (1 + w)])
-            qv = m.vec("v4u", [q, q, q, q])
-            lo = m.to_f32((qv >> sh_lo) & mask) - eight
-            hi = m.to_f32((qv >> sh_hi) & mask) - eight
-            t = m.dot(lo, m.load(x[xb + w])) + m.dot(hi, m.load(x[xb + (4 + w)]))
-            s = t if s is None else s + t
-        acc.set(m.ext(GLSL.Fma, "f32", d, s, acc.get()))
-    total = m.reduce(sh, lid, acc.get(), "sum")
-    _gemv_store(m, y, pc, lid, row, valid, total)
+    last = pc["M"] - 1
+    rbase = []
+    for r in range(R):
+        rowc = m.ext(GLSL.UMin, "u32", row0 + r, last)  # tail rows re-read the last row; never stored
+        rbase.append(rowc * nb * Q4_0_WORDS)
+    accs = [m.var("f32", 0.0) for _ in range(R)]
+    with m.for_range(blk, nb, LOCAL // LPB) as b:
+        xb = (b << 3) + w0
+        xs = [(m.load(x[xb + j]), m.load(x[xb + (4 + j)])) for j in range(WPL)]
+        bw = b * Q4_0_WORDS
+        qo = bw + 1 + w0
+        for r in range(R):
+            d = m.bitcast_f32(m.load(W[rbase[r] + bw]))
+            t = None
+            for j in range(WPL):
+                q = m.load(W[rbase[r] + qo + j])
+                qv = m.vec("v4u", [q, q, q, q])
+                lo = m.to_f32((qv >> sh_lo) & mask) - eight
+                hi = m.to_f32((qv >> sh_hi) & mask) - eight
+                tj = m.dot(lo, xs[j][0]) + m.dot(hi, xs[j][1])
+                t = tj if t is None else t + tj
+            accs[r].set(m.ext(GLSL.Fma, "f32", d, t, accs[r].get()))
+    for r in range(R):
+        m.store(sh[r * STRIDE + lid], accs[r].get())
+    m.barrier()
+    # stage 1: lane t sums row t/T's partials p, p+T, ..., p+(R-1)T (p = t%T) -> sh2[t]
+    rr = lid >> (T.bit_length() - 1)
+    p = lid & (T - 1)
+    base = rr * STRIDE + p
+    s = m.load(sh[base])
+    for i in range(1, R):
+        s = s + m.load(sh[base + i * T])
+    m.store(sh2[lid], s)
+    m.barrier()
+    # stage 2: lane r < R sums the T stage-1 sums of row row0 + r
+    row = row0 + lid
+    with m.if_((lid < R) & (row < pc["M"])):
+        b2 = lid * T
+        tot = m.load(sh2[b2])
+        for i in range(1, T):
+            tot = tot + m.load(sh2[b2 + i])
+        prev = m.select(pc["accumulate"].ne(0), m.load(y[row]), 0.0)
+        m.store(y[row], tot + prev)
     return m
 
 def k_softmax_f32() -> Module:
@@ -1150,7 +1200,7 @@ EXPECTED_GLSL_OPS = {
     "silu_mul_f32": {GLSL.Exp},
     "rope_f32": {GLSL.Cos, GLSL.Sin, GLSL.Floor},
     "gemv_f32": set(),
-    "gemv_q4_0": {GLSL.Fma},
+    "gemv_q4_0": {GLSL.Fma, GLSL.UMin},
     "softmax_f32": {GLSL.FMax, GLSL.Exp},
     "attn_decode_f32": {GLSL.FMax, GLSL.Exp, GLSL.Fma, GLSL.UMin},
 }
@@ -1228,6 +1278,7 @@ def render_header(mods) -> str:
     L.append(f"inline constexpr uint32_t kRopeMaxPos = {ROPE_MAX_POS};")
     L.append(f"inline constexpr uint32_t kQ4_0BlockElems = {Q4_0_BLOCK};")
     L.append(f"inline constexpr uint32_t kQ4_0BlockWords = {Q4_0_WORDS};")
+    L.append(f"inline constexpr uint32_t kQ4_0RowsPerGroup = {Q4_0_ROWS};")
     L.append("")
     for name, m, words in mods:
         push = ", ".join(f"{t} {n}" for n, t in m.push_fields)
