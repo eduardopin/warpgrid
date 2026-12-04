@@ -9,14 +9,23 @@
 // RMSNorm (Qwen3), RoPE in GGML "norm" (llama) or "neox" (qwen) layout, partial rotary, linear / YaRN /
 // llama3 (rope_freqs tensor or rope.scaling.type metadata) scaling, NoPE layers (SmolLM3: every
 // `rope.no_rope_layer_step`-th layer skips RoPE). Weights stay memory-mapped in their GGUF encoding
-// (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K) and are consumed by the fused vec_dot kernels (AVX2/FMA when built
-// with -mavx2 -mfma, scalar otherwise).
+// (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K). Integer-quantized weights run an INT8 activation
+// GEMM (activations quantized once to Q8_0 blocks, 4-token tiles, AVX-VNNI vpdpbusd when the CPU has it,
+// AVX2 otherwise); F32/F16/BF16 weights use the fused fp32 vec_dot kernels. Optional sliding-window
+// attention (<arch>.attention.sliding_window).
 //
-// KV cache: paged per slot (pages are allocated as positions advance, so a 128K max context costs nothing
-// until used), stored as F16 (default), Q8_0 (INT8, ~1.9x smaller) or Q4_0 (INT4, ~3.6x smaller).
+// KV cache, two storage modes per slot:
+//  * private pages (standalone use, benches, tests): allocated as positions advance, so a 128K max context
+//    costs nothing until used;
+//  * shared block pool (OpenAIServer): set_slot_block_table() maps the slot's logical 64-token blocks to
+//    physical blocks owned by the server's RadixPrefixCache, so a cached prefix published by one slot is
+//    read in place by every later request on any slot (cross-slot prefix cache, cached_tokens > 0). With
+//    INT4 KV the 16 F16 sink rows live beside physical block 0 of the sequence and are shared with it.
+// Rows are F16 (default), Q8_0 (INT8) or K=Q8_0 / V=Q4_1 (INT4-V).
 //
 // The public surface mirrors what OpenAIServer<ModelT> (src/server.hpp) and main.cpp expect from
-// Qwen4Model; speculative decoding / vision / paged prefix cache hooks are inert stubs.
+// Qwen4Model; speculative decoding / vision hooks are inert stubs. Every public entry point takes the
+// instance mutex, so concurrent callers serialize instead of racing on the scratch buffers and KV.
 #include "gguf_loader.hpp"
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
@@ -38,6 +47,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ink {
@@ -193,8 +203,10 @@ struct GenericConfig {
     bool qkv_bias = false;
     bool qk_norm = false;
     bool tied_embeddings = false;
-    // Fields read by OpenAIServer (inert for this engine)
+    // Sliding-window attention (<arch>.attention.sliding_window, e.g. Mistral): a query at position p attends
+    // to keys [max(0, p + 1 - window), p]. 0 = full causal attention.
     int sliding_window_size = 0;
+    // Fields read by OpenAIServer (inert for this engine)
     int rel_extent = 0;
     float final_logit_softcapping = 0.0f;
 };
@@ -228,14 +240,21 @@ inline double llama3_scaled_inv_freq(double inv_freq, double factor, double low_
     return (1.0 - smooth) * (inv_freq / factor) + smooth * inv_freq;
 }
 
+// RoPE scaling types RopeTable implements. Anything else (longrope, dynamic NTK, su, ...) would silently
+// run as unscaled RoPE and produce garbage past the trained context, so load() refuses it.
+inline bool rope_scaling_type_supported(const std::string& t) {
+    return t.empty() || t == "none" || t == "linear" || t == "yarn" || t == "llama3";
+}
+
 // Precomputed RoPE frequencies (YaRN/linear/llama3 folded into an effective inverse frequency per pair).
+// inv_freq is kept in double: an fp32-rounded inv_freq drifts by up to ~0.004 rad at position 131071.
 struct RopeTable {
-    std::vector<float> inv_freq; // [rope_dim / 2]
+    std::vector<double> inv_freq; // [rope_dim / 2]
     float mscale = 1.0f;
 
     void build(const GenericConfig& c, const std::vector<float>* freq_factors) {
         int half = c.rope_dim / 2;
-        inv_freq.assign((size_t)half, 0.0f);
+        inv_freq.assign((size_t)half, 0.0);
         mscale = 1.0f;
         std::string st = c.rope_scaling_type;
         float factor = c.rope_scaling_factor > 0.0f ? c.rope_scaling_factor : 1.0f;
@@ -273,14 +292,14 @@ struct RopeTable {
                 double ramp = (1.0 - std::min(1.0, std::max(0.0, y))) * ext;
                 eff = base * (freq_scale * (1.0 - ramp) + ramp);
             }
-            inv_freq[(size_t)i] = (float)eff;
+            inv_freq[(size_t)i] = eff;
         }
     }
 
     // cs[2*i] = cos, cs[2*i+1] = sin for position p.
     void angles(int64_t p, float* cs) const {
         for (size_t i = 0; i < inv_freq.size(); ++i) {
-            double th = (double)p * (double)inv_freq[i];
+            double th = (double)p * inv_freq[i];
             cs[2 * i] = (float)std::cos(th) * mscale;
             cs[2 * i + 1] = (float)std::sin(th) * mscale;
         }
@@ -349,7 +368,7 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     const auto* tokens = g.get_arr_str("tokenizer.ggml.tokens");
     const auto* merges = g.get_arr_str("tokenizer.ggml.merges");
     if (!tokens || tokens->empty()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens in " + g.path());
-    if (model != "gpt2") {
+    if (!gguf_tokenizer_model_supported(model)) {
         throw std::runtime_error("gguf: tokenizer model '" + model +
                                  "' is not supported (only byte-level BPE 'gpt2' tokenizers: Qwen, Llama-3, DeepSeek)");
     }
@@ -390,10 +409,12 @@ public:
     int max_slots = 4;
     int max_seq_len = 32768;
     int max_batch_tokens = 512;
-    // Logical KV block budget for OpenAIServer's block allocator (kKvBlockSize tokens per block). The engine
-    // keeps its own lazily-paged per-slot KV (set_slot_block_table is a no-op), but the server refuses to
-    // prefill/decode when its pool is empty, so size it for every slot at max_seq_len: set in load().
+    // Physical KV blocks (kKvBlockSize tokens each) shared by every slot through OpenAIServer's
+    // RadixPrefixCache + set_slot_block_table(). load() sizes it for every slot at max_seq_len, capped by
+    // kv_pool_max_bytes (never below one slot at max_seq_len); blocks are allocated lazily on first write.
     int num_kv_blocks = 0;
+    // Boundary snapshot ids for the server's prefix cache. Attention KV lives entirely in the shared blocks
+    // (INT4 sink rows included), so a snapshot carries no extra state: one id per block is always enough.
     int num_snapshots = 0;
     int draft_k = 0;
     int tp_size = 1;
@@ -406,6 +427,8 @@ public:
     int n_threads = 0;            // 0 = hardware_concurrency
     int kv_page_tokens = 256;     // KV page granularity (tokens)
     int attn_split_min_len = 512; // split-K attention only for spans longer than this
+    bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
+    size_t kv_pool_max_bytes = 0; // shared KV block pool cap; 0 = half of physical RAM
     bool quiet = false;
 
     // Weights
@@ -420,6 +443,7 @@ public:
 
     // ---- loading ----
     void load(const std::string& path, int max_seq = 32768, int max_chunk = 512, int n_slots = 4) {
+        std::lock_guard<std::mutex> lk(mu_);
         std::string file = path;
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
@@ -453,7 +477,6 @@ public:
         max_seq_len = max_seq;
         max_batch_tokens = std::max(1, max_chunk);
         max_slots = std::max(1, n_slots);
-        num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
         if (kv_page_tokens <= 0) kv_page_tokens = 256;
         if (kv_type != KvCacheType::F16 && cfg.head_dim % 32 != 0) {
             if (!quiet) fprintf(stderr, "[generic] head_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", cfg.head_dim);
@@ -466,6 +489,28 @@ public:
         sink_tokens_ = kv_type == KvCacheType::Q4 ? kKvSinkTokens : 0;
         slots_.clear();
         slots_.resize((size_t)max_slots);
+
+        // Shared block pool: every slot at max_seq_len, capped by the memory budget (>= one full slot).
+        const int blocks_per_slot = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+        const int64_t full_blocks = (int64_t)max_slots * blocks_per_slot;
+        size_t budget = kv_pool_max_bytes;
+        if (budget == 0) {
+            const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
+            budget = (pages > 0 && psz > 0) ? (size_t)pages * (size_t)psz / 2 : std::numeric_limits<size_t>::max();
+        }
+        const int64_t cap_blocks = (int64_t)std::min<size_t>(budget / std::max<size_t>(1, block_bytes()), (size_t)INT32_MAX);
+        num_kv_blocks = (int)std::max<int64_t>(blocks_per_slot, std::min(full_blocks, cap_blocks));
+        num_snapshots = num_kv_blocks;
+        pool_blocks_.clear();
+        pool_blocks_.resize((size_t)num_kv_blocks);
+        pool_sinks_.clear();
+        pool_sinks_.resize(sink_tokens_ > 0 ? (size_t)num_kv_blocks : 0);
+        if (num_kv_blocks < full_blocks && !quiet) {
+            fprintf(stderr, "[generic] KV block pool capped at %d blocks (%.2f GB) < %d slots x %d ctx; "
+                            "raise kv_pool_max_bytes for full concurrency at max context\n",
+                    num_kv_blocks, (double)num_kv_blocks * (double)block_bytes() / 1e9, max_slots, max_seq_len);
+        }
+
         pool_.resize(n_threads);
         if (!quiet) {
             fprintf(stderr,
@@ -479,6 +524,12 @@ public:
                     weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
                     kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
                     max_slots, pool_.size());
+            fprintf(stderr, "[generic] matmul: %s; prefix cache: %d shared KV blocks of %d tokens%s\n",
+                    q8_activations ? (std::string("INT8-activation GEMM (") + gguf::q8_isa_name(gguf::q8_active_isa()) +
+                                      ", 4-token tiles)").c_str()
+                                   : "fp32 vec_dot",
+                    num_kv_blocks, kKvBlockSize,
+                    cfg.sliding_window_size > 0 ? (", sliding window " + std::to_string(cfg.sliding_window_size)).c_str() : "");
         }
     }
 
@@ -486,20 +537,52 @@ public:
         return (size_t)cfg.num_layers * (size_t)cfg.num_kv_heads * (k_row_bytes_ + v_row_bytes_);
     }
     size_t kv_bytes_allocated() const {
+        std::lock_guard<std::mutex> lk(mu_);
         size_t n = 0;
         for (const auto& s : slots_) {
             for (const auto& p : s.pages) if (p) n += page_bytes();
             if (s.sink) n += sink_bytes();
         }
+        for (const auto& b : pool_blocks_) if (b) n += block_bytes();
+        for (const auto& b : pool_sinks_) if (b) n += sink_bytes();
         return n;
     }
     int kv_sink_tokens() const { return sink_tokens_; }
-
-    void reset_cache(int slot_id = 0) {
-        if (slot_id < 0 || slot_id >= (int)slots_.size()) return;
-        slots_[(size_t)slot_id].pages.clear();
-        slots_[(size_t)slot_id].sink.reset();
+    bool slot_uses_block_table(int slot_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return slot_id >= 0 && slot_id < (int)slots_.size() && slots_[(size_t)slot_id].external;
     }
+
+    // Private-page slots drop their pages. A slot mapped onto the shared pool keeps its block table: the
+    // blocks belong to the server (some may be cached prefixes other slots read), and the next prefill
+    // simply overwrites the slot's private blocks from position 0.
+    void reset_cache(int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        reset_cache_unlocked(slot_id);
+    }
+
+    // OpenAIServer: map slot `slot_id`'s logical blocks [0, n) onto physical pool blocks. Blocks shared with
+    // other slots (published prefixes) must already hold their KV; they are only read.
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || n < 0 || (n > 0 && !blocks)) {
+            throw std::runtime_error("GenericTransformerModel: bad set_slot_block_table arguments");
+        }
+        for (int i = 0; i < n; ++i) {
+            if (blocks[i] < 0 || blocks[i] >= num_kv_blocks) {
+                throw std::runtime_error("GenericTransformerModel: KV block id " + std::to_string(blocks[i]) +
+                                         " outside the pool of " + std::to_string(num_kv_blocks));
+            }
+        }
+        SlotKv& s = slots_[(size_t)slot_id];
+        s.pages.clear();
+        s.sink.reset();
+        s.external = true;
+        s.table.assign(blocks, blocks + n);
+    }
+    // The prefix KV (sink rows included) lives in the shared blocks, so boundary snapshots carry no state.
+    void save_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
+    void restore_boundary_snapshot(int /*slot_id*/, int /*snap_id*/) {}
 
     // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
     struct KvPrefixSnapshot {
@@ -508,8 +591,10 @@ public:
         std::vector<std::vector<uint8_t>> pages;
     };
     KvPrefixSnapshot snapshot_prefix(int slot_id, int n_tokens) const {
+        std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
         const SlotKv& s = slots_[(size_t)slot_id];
+        if (s.external) throw std::runtime_error("GenericTransformerModel: snapshot_prefix on a slot mapped to the shared block pool");
         const size_t n_pages = n_tokens > 0 ? (size_t)((n_tokens - 1) / kv_page_tokens) + 1 : 0;
         if (n_tokens < 0 || s.pages.size() < n_pages || (n_tokens > 0 && sink_tokens_ > 0 && !s.sink)) {
             throw std::runtime_error("GenericTransformerModel: snapshot_prefix past the cached positions");
@@ -524,15 +609,19 @@ public:
         }
         return snap;
     }
-    // Replace the slot's cache with a snapshot; decoding continues at position snap.n_tokens.
+    // Replace the slot's cache with a snapshot (the slot becomes a private-page slot again); decoding
+    // continues at position snap.n_tokens.
     void restore_prefix(int slot_id, const KvPrefixSnapshot& snap) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
         if ((!snap.sink.empty() && snap.sink.size() != sink_bytes()) ||
             std::any_of(snap.pages.begin(), snap.pages.end(), [&](const std::vector<uint8_t>& p) { return p.size() != page_bytes(); })) {
             throw std::runtime_error("GenericTransformerModel: snapshot layout does not match this model's KV cache");
         }
-        reset_cache(slot_id);
         SlotKv& s = slots_[(size_t)slot_id];
+        s.external = false;
+        s.table.clear();
+        reset_cache_unlocked(slot_id);
         if (!snap.sink.empty()) {
             s.sink.reset(new uint8_t[sink_bytes()]);
             std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
@@ -546,6 +635,7 @@ public:
 
     // Test / debug access to one cached K (kv=0) or V (kv=1) row, through the same store/dequant path as forward.
     void write_kv_row(int slot_id, int layer, int kv, int pos, int head, const float* src) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (slot_id < 0 || slot_id >= (int)slots_.size() || pos < 0 || pos >= max_seq_len) {
             throw std::runtime_error("GenericTransformerModel: write_kv_row out of range");
         }
@@ -553,22 +643,29 @@ public:
         store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos);
     }
     void read_kv_row(int slot_id, int layer, int kv, int pos, int head, float* dst) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || pos < 0 || !kv_row_present(slot_id, pos)) {
+            throw std::runtime_error("GenericTransformerModel: read_kv_row out of range");
+        }
         dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos);
     }
 
     // ---- forward entry points ----
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
         run_sequence(h_tokens, T, start_pos, slot_id);
         return argmax_row(logits_.data());
     }
 
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
         run_sequence(h_tokens, T, start_pos, slot_id);
         h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
     }
 
     // All-position logits [T, vocab] (used by tests / perplexity tooling).
     void forward_all_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
         std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
         std::vector<int> rows((size_t)T);
         for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
@@ -578,27 +675,26 @@ public:
 
     void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, int32_t* h_out_tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
         run_batch(h_tokens, h_slots, h_positions, B);
         for (int b = 0; b < B; ++b) h_out_tokens[b] = argmax_row(logits_.data() + (size_t)b * cfg.vocab_size);
     }
 
     void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
                                      int B, std::vector<float>& h_logits_flat) {
+        std::lock_guard<std::mutex> lk(mu_);
         run_batch(h_tokens, h_slots, h_positions, B);
         h_logits_flat.assign(logits_.begin(), logits_.begin() + (size_t)B * cfg.vocab_size);
     }
 
-    // ---- OpenAIServer compatibility hooks (no speculative decoding / vision / paged prefix cache) ----
+    // ---- OpenAIServer compatibility hooks (no speculative decoding / vision / SSD prefix cache) ----
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return 0; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
-    template <typename... Args> void set_slot_block_table(Args&&...) {}
     void set_common_prefix_pages(int) {}
-    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
-    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
     template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
     template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
     template <typename... Args> void commit_dspark_context(Args&&...) {}
@@ -625,16 +721,24 @@ public:
 
 private:
     struct SlotKv {
+        // Private mode: lazily allocated pages of kv_page_tokens positions.
         std::vector<std::unique_ptr<uint8_t[]>> pages;
         std::unique_ptr<uint8_t[]> sink; // F16 rows of positions < sink_tokens_ (INT4 KV only)
+        // Shared mode (set_slot_block_table): logical kKvBlockSize-token block i -> physical pool block table[i].
+        bool external = false;
+        std::vector<int32_t> table;
     };
     struct StageProfile {
         double proj_ms = 0, attn_ms = 0, ffn_ms = 0, head_ms = 0;
         int steps = 0;
     } prof_;
 
+    mutable std::mutex mu_; // serializes every public entry point (scratch buffers, KV, thread pool)
     CpuThreadPool pool_{1};
     std::vector<SlotKv> slots_;
+    std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
+    std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
+    gguf::Q8ActBuffer actq_, actq_tmp_;                   // quantized activations (shared input / per-call)
     uint32_t k_row_type_ = gguf::GGML_F16;
     uint32_t v_row_type_ = gguf::GGML_F16;
     size_t k_row_bytes_ = 0;
@@ -683,6 +787,12 @@ private:
         if (cfg.no_rope_layer_step < 0) cfg.no_rope_layer_step = 0;
         cfg.context_length = g.arch_int("context_length", 0);
         cfg.rope_scaling_type = g.get_str(cfg.arch + ".rope.scaling.type");
+        if (!rope_scaling_type_supported(cfg.rope_scaling_type)) {
+            throw std::runtime_error("gguf: unsupported " + cfg.arch + ".rope.scaling.type '" + cfg.rope_scaling_type +
+                                     "' (the generic engine implements none, linear, yarn and llama3)");
+        }
+        const int64_t sw = g.arch_int("attention.sliding_window", 0);
+        cfg.sliding_window_size = (sw > 0 && sw < (int64_t)std::numeric_limits<int>::max()) ? (int)sw : 0;
         const bool llama3_rope = cfg.rope_scaling_type == "llama3";
         cfg.rope_scaling_factor = (float)g.arch_f("rope.scaling.factor", llama3_rope ? 8.0 : 1.0);
         if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
@@ -793,9 +903,30 @@ private:
         return s.empty() ? "?" : s;
     }
 
-    // ---- KV pages ----
-    size_t page_bytes() const {
-        return (size_t)cfg.num_layers * (size_t)kv_page_tokens * (size_t)cfg.num_kv_heads * (k_row_bytes_ + v_row_bytes_);
+    // ---- KV pages / shared blocks (same row layout: [layer][pos in unit][kv head] x {K row, V row}) ----
+    size_t unit_bytes(int tokens) const {
+        return (size_t)cfg.num_layers * (size_t)tokens * (size_t)cfg.num_kv_heads * (k_row_bytes_ + v_row_bytes_);
+    }
+    size_t page_bytes() const { return unit_bytes(kv_page_tokens); }
+    size_t block_bytes() const { return unit_bytes(kKvBlockSize); }
+
+    void reset_cache_unlocked(int slot_id) {
+        if (slot_id < 0 || slot_id >= (int)slots_.size()) return;
+        SlotKv& s = slots_[(size_t)slot_id];
+        s.pages.clear();
+        s.sink.reset();
+    }
+
+    bool kv_row_present(int slot, int pos) const {
+        const SlotKv& s = slots_[(size_t)slot];
+        if (s.external) {
+            const size_t b = (size_t)(pos / kKvBlockSize);
+            if (b >= s.table.size() || !pool_blocks_[(size_t)s.table[b]]) return false;
+            return pos >= sink_tokens_ || (!s.table.empty() && pool_sinks_[(size_t)s.table[0]]);
+        }
+        if (pos < sink_tokens_) return (bool)s.sink;
+        const size_t p = (size_t)(pos / kv_page_tokens);
+        return p < s.pages.size() && s.pages[p];
     }
     size_t sink_row_bytes() const { return (size_t)cfg.head_dim * 2; }
     size_t sink_bytes() const {
@@ -808,16 +939,35 @@ private:
         const SlotKv& s = slots_[(size_t)slot];
         if (pos < sink_tokens_) {
             size_t idx = (((size_t)layer * 2 + (size_t)kv) * (size_t)sink_tokens_ + (size_t)pos) * (size_t)cfg.num_kv_heads + (size_t)head;
-            return s.sink.get() + idx * sink_row_bytes();
+            uint8_t* sink = s.external ? pool_sinks_[(size_t)s.table[0]].get() : s.sink.get();
+            return sink + idx * sink_row_bytes();
         }
-        uint8_t* page = s.pages[(size_t)(pos / kv_page_tokens)].get();
+        const int unit = s.external ? kKvBlockSize : kv_page_tokens;
+        uint8_t* page = s.external ? pool_blocks_[(size_t)s.table[(size_t)(pos / unit)]].get()
+                                   : s.pages[(size_t)(pos / unit)].get();
         const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
-        const size_t idx = ((size_t)layer * (size_t)kv_page_tokens + (size_t)(pos % kv_page_tokens)) *
-                               (size_t)cfg.num_kv_heads + (size_t)head;
+        const size_t idx = ((size_t)layer * (size_t)unit + (size_t)(pos % unit)) * (size_t)cfg.num_kv_heads + (size_t)head;
         return page + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
     }
     void ensure_pages(int slot, int last_pos) {
         SlotKv& s = slots_[(size_t)slot];
+        if (s.external) {
+            const size_t need = (size_t)(last_pos / kKvBlockSize) + 1;
+            if (s.table.size() < need) {
+                throw std::runtime_error("GenericTransformerModel: slot " + std::to_string(slot) + " block table covers " +
+                                         std::to_string(s.table.size() * kKvBlockSize) + " positions, position " +
+                                         std::to_string(last_pos) + " requested");
+            }
+            for (size_t i = 0; i < need; ++i) {
+                auto& b = pool_blocks_[(size_t)s.table[i]];
+                if (!b) b.reset(new uint8_t[block_bytes()]());
+            }
+            if (sink_tokens_ > 0) {
+                auto& sk = pool_sinks_[(size_t)s.table[0]];
+                if (!sk) sk.reset(new uint8_t[sink_bytes()]());
+            }
+            return;
+        }
         size_t need = (size_t)(last_pos / kv_page_tokens) + 1;
         if (s.pages.size() < need) s.pages.resize(need);
         for (size_t i = 0; i < need; ++i) {
@@ -827,7 +977,21 @@ private:
     }
 
     // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
-    void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr) {
+    bool uses_q8(const GgufMatrix& W) const {
+        return q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
+    }
+
+    // Quantize T activation rows once (Q8_0 blocks); reused by every matmul that reads the same input.
+    void quantize_act(const float* x, int T, int64_t K, gguf::Q8ActBuffer& buf) {
+        buf.resize(T, K);
+        pool_.run(T, [&](int t, int) { buf.quantize_rows(x, t, t + 1); });
+    }
+
+    // xq: x already quantized (same rows, same K) or nullptr. Integer-quantized weights run the INT8 GEMM:
+    // each weight row is decoded once per tile of up to 4 tokens (bit-identical per token to a 1-token tile,
+    // so prefill chunking and batched decode never change a token's numbers).
+    void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
+                const gguf::Q8ActBuffer* xq = nullptr) {
         const int64_t N = W.N, K = W.K;
         const int nthr = pool_.size();
         int64_t chunk = std::max<int64_t>(8, (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4));
@@ -835,6 +999,34 @@ private:
         const int n_tasks = (int)((N + chunk - 1) / chunk);
         constexpr int kTokBlock = 16;
         const bool has_bias = bias && !bias->empty();
+        if (uses_q8(W)) {
+            if (!xq || xq->T() < T || xq->K() != K) {
+                quantize_act(x, T, K, actq_tmp_);
+                xq = &actq_tmp_;
+            }
+            gguf::Q8DotFn fns[gguf::kQ8MaxTile + 1] = {nullptr};
+            for (int nt = 1; nt <= gguf::kQ8MaxTile; ++nt) fns[nt] = gguf::q8_dot_fn(W.type, nt);
+            const gguf::Q8ActBuffer& A = *xq;
+            pool_.run(n_tasks, [&](int task, int) {
+                const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
+                gguf::Q8ActRow xs[gguf::kQ8MaxTile];
+                float out[gguf::kQ8MaxTile];
+                for (int tb = 0; tb < T; tb += kTokBlock) {
+                    const int te = std::min(T, tb + kTokBlock);
+                    for (int64_t n = n0; n < n1; ++n) {
+                        const uint8_t* row = W.row(n);
+                        const float b = has_bias ? (*bias)[(size_t)n] : 0.0f;
+                        for (int t = tb; t < te; t += gguf::kQ8MaxTile) {
+                            const int nt = std::min(gguf::kQ8MaxTile, te - t);
+                            for (int i = 0; i < nt; ++i) xs[i] = A.row(t + i);
+                            fns[nt](row, xs, K, out);
+                            for (int i = 0; i < nt; ++i) y[(size_t)(t + i) * N + n] = out[i] + b;
+                        }
+                    }
+                }
+            });
+            return;
+        }
         pool_.run(n_tasks, [&](int task, int) {
             const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
             for (int tb = 0; tb < T; tb += kTokBlock) {
@@ -872,8 +1064,11 @@ private:
         const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
         const float scale = 1.0f / std::sqrt((float)hd);
         const int nthr = pool_.size();
+        // Sliding window: the query at position p sees keys [p + 1 - window, p] (clamped at 0).
+        const int window = cfg.sliding_window_size;
+        auto first_key = [window](int p) { return window > 0 ? std::max(0, p + 1 - window) : 0; };
         int max_len = 0;
-        for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1);
+        for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1 - first_key(pos[t]));
         int nsplit = 1;
         if (T * Hkv < nthr * 2 && max_len > attn_split_min_len) {
             nsplit = std::min((nthr * 2 + T * Hkv - 1) / (T * Hkv), (max_len + attn_split_min_len - 1) / attn_split_min_len);
@@ -892,9 +1087,11 @@ private:
             const int split = task % nsplit;
             const int kvh = (task / nsplit) % Hkv;
             const int t = task / (nsplit * Hkv);
-            const int len = pos[t] + 1;
+            const int lo = first_key(pos[t]);
+            const int len = pos[t] + 1 - lo;
             const int span = (len + nsplit - 1) / nsplit;
-            const int j0 = std::min(len, split * span), j1 = std::min(len, j0 + span);
+            const int s0 = std::min(len, split * span);
+            const int j0 = lo + s0, j1 = lo + std::min(len, s0 + span);
             const int n = j1 - j0;
             const int slot = slots[t];
             auto& sc = thr_scores_[(size_t)tid];
@@ -1018,9 +1215,11 @@ private:
             auto t0 = clk::now();
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
-            matmul(L.wq, xn_.data(), T, q_.data(), &L.bq);
-            matmul(L.wk, xn_.data(), T, k_.data(), &L.bk);
-            matmul(L.wv, xn_.data(), T, v_.data(), &L.bv);
+            const bool qkv_q8 = uses_q8(L.wq) || uses_q8(L.wk) || uses_q8(L.wv);
+            if (qkv_q8) quantize_act(xn_.data(), T, D, actq_);
+            matmul(L.wq, xn_.data(), T, q_.data(), &L.bq, qkv_q8 ? &actq_ : nullptr);
+            matmul(L.wk, xn_.data(), T, k_.data(), &L.bk, qkv_q8 ? &actq_ : nullptr);
+            matmul(L.wv, xn_.data(), T, v_.data(), &L.bv, qkv_q8 ? &actq_ : nullptr);
             const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
             for (int t = 0; t < T; ++t) {
                 const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
@@ -1045,8 +1244,10 @@ private:
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
             auto t3 = clk::now();
-            matmul(L.w_gate, xn_.data(), T, gate_.data());
-            matmul(L.w_up, xn_.data(), T, up_.data());
+            const bool ffn_q8 = uses_q8(L.w_gate) || uses_q8(L.w_up);
+            if (ffn_q8) quantize_act(xn_.data(), T, D, actq_);
+            matmul(L.w_gate, xn_.data(), T, gate_.data(), nullptr, ffn_q8 ? &actq_ : nullptr);
+            matmul(L.w_up, xn_.data(), T, up_.data(), nullptr, ffn_q8 ? &actq_ : nullptr);
             for (size_t i = 0; i < (size_t)T * I; ++i) {
                 float gv = gate_[i];
                 gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];

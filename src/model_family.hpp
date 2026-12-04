@@ -241,6 +241,10 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
     return info;
 }
 
+// Tokenizer models (GGUF tokenizer.ggml.model) the generic engine's Tokenizer can run: byte-level BPE
+// ("gpt2": Qwen, Llama-3, DeepSeek, SmolLM3). SentencePiece ("llama"), WordPiece ("bert") etc. are not.
+inline bool gguf_tokenizer_model_supported(const std::string& model) { return model == "gpt2"; }
+
 // ---- GGUF ----
 inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     ModelFamilyInfo info;
@@ -285,6 +289,16 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
         info.family = ModelFamily::DeepSeekDistill;
     }
     detail::finalize_runnable(info);
+    // The weights may be runnable while the tokenizer is not (e.g. Mistral/Llama-2 SentencePiece GGUFs):
+    // refuse at detection time instead of failing later in configure_tokenizer_from_gguf.
+    if (info.runnable_generic) {
+        const std::string tok_model = g.get_str("tokenizer.ggml.model");
+        if (!gguf_tokenizer_model_supported(tok_model)) {
+            info.runnable_generic = false;
+            info.note = "tokenizer model '" + tok_model +
+                        "' is not supported by the generic engine (only byte-level BPE 'gpt2' tokenizers)";
+        }
+    }
     return info;
 }
 

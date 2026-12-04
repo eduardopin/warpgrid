@@ -4287,6 +4287,7 @@ struct RefModel {
     float theta = 10000.0f, eps = 1e-6f;
     bool neox = true;
     int no_rope_step = 0; // NoPE: layer l skips RoPE iff no_rope_step > 0 && (l + 1) % no_rope_step == 0
+    int window = 0;       // sliding window: query t attends keys [max(0, t + 1 - window), t]; 0 = full causal
     std::vector<float> emb, out, onorm;
     std::vector<RefLayer> layers;
 };
@@ -4306,6 +4307,7 @@ struct TinySpec {
     bool legacy_quants = false;  // FFN weights in Q4_1 (gate) / Q5_0 (up) / Q5_1 (down) instead of Q4_0 / F16 / Q5_K
     int meta_no_rope_step = -1;  // >= 0: write <arch>.rope.no_rope_layer_step
     int ref_no_rope_step = 0;    // NoPE period the f64 reference applies
+    int sliding_window = 0;      // > 0: write <arch>.attention.sliding_window (the reference applies it too)
 };
 
 static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
@@ -4313,6 +4315,7 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     R.neox = sp.arch.rfind("qwen", 0) == 0;
     R.L = sp.layers;
     R.no_rope_step = sp.ref_no_rope_step;
+    R.window = sp.sliding_window;
     std::mt19937 rng(sp.seed);
     GgufBuilder gb;
     const std::string a = sp.arch;
@@ -4328,6 +4331,7 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     gb.f32(a + ".attention.layer_norm_rms_epsilon", R.eps);
     if (!sp.extra_key.empty()) gb.u32(sp.extra_key, 1);
     if (sp.meta_no_rope_step >= 0) gb.u32(a + ".rope.no_rope_layer_step", (uint32_t)sp.meta_no_rope_step);
+    if (sp.sliding_window > 0) gb.u32(a + ".attention.sliding_window", (uint32_t)sp.sliding_window);
     for (const auto& kv : sp.extra_str) gb.string(kv.first, kv.second);
     for (const auto& kv : sp.extra_f32) gb.f32(kv.first, kv.second);
 
@@ -4462,17 +4466,18 @@ static std::vector<double> ref_forward(const RefModel& R, const std::vector<int3
             std::vector<double> att((size_t)R.Hq * hd, 0.0);
             for (int h = 0; h < R.Hq; ++h) {
                 const int kvh = h / G;
-                std::vector<double> s((size_t)t + 1);
+                const int j_lo = R.window > 0 ? std::max(0, t + 1 - R.window) : 0;
+                std::vector<double> s((size_t)t + 1, 0.0);
                 double mx = -1e300;
-                for (int j = 0; j <= t; ++j) {
+                for (int j = j_lo; j <= t; ++j) {
                     double d = 0;
                     for (int i = 0; i < hd; ++i) d += Q[(size_t)t][(size_t)h * hd + i] * Kc[(size_t)j][(size_t)kvh * hd + i];
                     s[(size_t)j] = d / std::sqrt((double)hd);
                     mx = std::max(mx, s[(size_t)j]);
                 }
                 double sum = 0;
-                for (auto& v : s) { v = std::exp(v - mx); sum += v; }
-                for (int j = 0; j <= t; ++j)
+                for (int j = j_lo; j <= t; ++j) { s[(size_t)j] = std::exp(s[(size_t)j] - mx); sum += s[(size_t)j]; }
+                for (int j = j_lo; j <= t; ++j)
                     for (int i = 0; i < hd; ++i) att[(size_t)h * hd + i] += s[(size_t)j] / sum * Vc[(size_t)j][(size_t)kvh * hd + i];
             }
             auto o = ref_matvec(Lr.wo, att, D);
@@ -4631,12 +4636,29 @@ static void test_model_family_detection() {
     {
         e7::GgufBuilder gb;
         gb.string("general.architecture", "qwen2");
+        gb.string("tokenizer.ggml.model", "gpt2");
         gb.string("tokenizer.ggml.pre", "deepseek-r1-qwen");
         std::string p = e7::tmp_path("r1.gguf");
         e7::write_bytes(p, gb.build());
         auto f = ink::detect_model_family(p);
         EXPECT_TRUE(f.family == ModelFamily::DeepSeekDistill && f.runnable_generic && ink::routes_to_generic(f));
         std::remove(p.c_str());
+    }
+    {   // Wave 5B: runnable weights + a tokenizer the engine cannot run (SentencePiece 'llama', or none) are
+        // refused at detection time, with the reason in the note (no late failure in configure_tokenizer).
+        EXPECT_TRUE(ink::gguf_tokenizer_model_supported("gpt2"));
+        EXPECT_TRUE(!ink::gguf_tokenizer_model_supported("llama") && !ink::gguf_tokenizer_model_supported(""));
+        for (const char* tm : {"llama", ""}) {
+            e7::GgufBuilder gb;
+            gb.string("general.architecture", "llama");
+            if (*tm) gb.string("tokenizer.ggml.model", tm);
+            std::string p = e7::tmp_path("spm.gguf");
+            e7::write_bytes(p, gb.build());
+            auto f = ink::detect_model_family(p);
+            EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric && !f.runnable_generic);
+            EXPECT_TRUE(f.note.find("tokenizer model '" + std::string(tm) + "'") != std::string::npos);
+            std::remove(p.c_str());
+        }
     }
     {
         e7::GgufBuilder gb;
@@ -4844,23 +4866,38 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
         EXPECT_EQ(m.cfg.head_dim, 64);
         EXPECT_EQ(m.kv_bytes_per_token(), (size_t)(2 * 2 * 2 * 64 * 2)); // L * {K,V} * Hkv * hd * f16
 
-        // 1) Full prefill logits vs the independent f64 reference.
+        // 1) Full prefill logits vs the independent f64 reference: the fp32-activation path within 5e-3, and
+        //    the default INT8-activation GEMM (Q8_0 activations, llama.cpp-style) within its quantization budget.
         auto toks = e7::test_tokens(40, R.nV, var.spec.seed + 1);
         auto ref = e7::ref_forward(R, toks);
-        std::vector<float> got;
-        m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
-        double maxdiff = 0, scale = e7::max_abs(ref.data(), ref.size());
-        int argmax_agree = 0;
-        for (size_t t = 0; t < toks.size(); ++t) {
-            for (int v = 0; v < R.nV; ++v) maxdiff = std::max(maxdiff, std::fabs(got[t * R.V + v] - ref[t * R.V + v]));
-            for (int v = R.nV; v < R.V; ++v) EXPECT_TRUE(std::isinf(got[t * R.V + v]) && got[t * R.V + v] < 0);
-            int ra = (int)(std::max_element(ref.begin() + (long)(t * R.V), ref.begin() + (long)(t * R.V + R.nV)) - (ref.begin() + (long)(t * R.V)));
-            argmax_agree += ra == e7::argmax_n(got.data() + t * R.V, R.nV);
+        const double scale = e7::max_abs(ref.data(), ref.size());
+        std::vector<float> got, got_fp32;
+        for (bool q8 : {false, true}) {
+            m.q8_activations = q8;
+            m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
+            double maxdiff = 0, min_cos = 1.0;
+            int argmax_agree = 0;
+            for (size_t t = 0; t < toks.size(); ++t) {
+                for (int v = 0; v < R.nV; ++v) maxdiff = std::max(maxdiff, std::fabs(got[t * R.V + v] - ref[t * R.V + v]));
+                for (int v = R.nV; v < R.V; ++v) EXPECT_TRUE(std::isinf(got[t * R.V + v]) && got[t * R.V + v] < 0);
+                int ra = (int)(std::max_element(ref.begin() + (long)(t * R.V), ref.begin() + (long)(t * R.V + R.nV)) - (ref.begin() + (long)(t * R.V)));
+                argmax_agree += ra == e7::argmax_n(got.data() + t * R.V, R.nV);
+                if (q8) min_cos = std::min(min_cos, e7::cosine(got.data() + t * R.V, got_fp32.data() + t * R.V, R.nV));
+            }
+            printf("  [%s/%s] logits vs f64 reference: max|diff| = %.2e (max|logit| %.2f), argmax agree %d/%zu%s\n",
+                   var.spec.arch.c_str(), q8 ? "int8-act" : "fp32-act", maxdiff, scale, argmax_agree, toks.size(),
+                   q8 ? (", min cos vs fp32 " + std::to_string(min_cos)).c_str() : "");
+            if (!q8) {
+                EXPECT_TRUE(maxdiff <= 5e-3 * scale);
+                EXPECT_TRUE(argmax_agree >= (int)toks.size() - 2);
+                got_fp32 = got;
+            } else {
+                EXPECT_TRUE(maxdiff <= 5e-2 * scale);
+                EXPECT_TRUE(min_cos > 0.999);
+                EXPECT_TRUE(argmax_agree >= (int)toks.size() - 4);
+            }
         }
-        printf("  [%s] logits vs f64 reference: max|diff| = %.2e (max|logit| %.2f), argmax agree %d/%zu\n",
-               var.spec.arch.c_str(), maxdiff, scale, argmax_agree, toks.size());
-        EXPECT_TRUE(maxdiff <= 5e-3 * scale);
-        EXPECT_TRUE(argmax_agree >= (int)toks.size() - 2);
+        EXPECT_TRUE(m.q8_activations); // the rest of the test runs the default (INT8 GEMM) path
 
         // 2) Incremental greedy decode == argmax of a single full pass over the generated sequence.
         m.reset_cache(1);
@@ -5782,7 +5819,9 @@ static void test_generic_smollm3_nope_parity() {
         C.no_rope_step = v.control_step;
         auto ctl = e7::ref_forward(C, toks);
         std::vector<float> got;
+        m.q8_activations = false; // exact-math schedule check (the INT8 GEMM budget is tested separately)
         m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
+        m.q8_activations = true;
         double maxdiff = 0, ctl_diff = 0, scale = e7::max_abs(ref.data(), ref.size());
         for (size_t t = 0; t < toks.size(); ++t) {
             for (int k = 0; k < R.nV; ++k) {
@@ -5819,6 +5858,352 @@ static void test_generic_smollm3_nope_parity() {
             EXPECT_EQ(tok.eos_id, tok.find_special_or_vocab("<|im_end|>", -2));
             EXPECT_TRUE(tok.is_stop_token(tok.find_special_or_vocab("<|im_end|>", -2)));
         }
+        std::remove(path.c_str());
+    }
+}
+
+// ---- Wave 5B: sliding-window attention (Mistral-style <arch>.attention.sliding_window) ----
+static void test_generic_sliding_window_parity() {
+    e7::TinySpec s;
+    s.arch = "qwen2";
+    s.seed = 31;
+    s.sliding_window = 8;
+    const std::string path = e7::tmp_path("tiny_swa.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 4;
+    m.load(path, 4096, 64, 2);
+    EXPECT_EQ(m.cfg.sliding_window_size, 8);
+
+    // 1) Exact-math path vs the f64 reference with the same window; full causal attention is the control.
+    auto toks = e7::test_tokens(40, R.nV, 32);
+    auto ref = e7::ref_forward(R, toks);
+    e7::RefModel C = R;
+    C.window = 0;
+    auto ctl = e7::ref_forward(C, toks);
+    std::vector<float> got;
+    m.q8_activations = false;
+    m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
+    m.q8_activations = true;
+    double maxdiff = 0, ctl_diff = 0, early_ctl = 0, scale = e7::max_abs(ref.data(), ref.size());
+    for (size_t t = 0; t < toks.size(); ++t) {
+        for (int v = 0; v < R.nV; ++v) {
+            maxdiff = std::max(maxdiff, std::fabs(got[t * R.V + v] - ref[t * R.V + v]));
+            ctl_diff = std::max(ctl_diff, std::fabs(got[t * R.V + v] - ctl[t * R.V + v]));
+            if (t < 8) early_ctl = std::max(early_ctl, std::fabs(ref[t * R.V + v] - ctl[t * R.V + v]));
+        }
+    }
+    printf("  [swa] window 8: max|diff| vs f64 = %.2e, vs full-causal control %.2e (max|logit| %.2f)\n", maxdiff,
+           ctl_diff, scale);
+    EXPECT_TRUE(maxdiff <= 5e-3 * scale);
+    EXPECT_TRUE(ctl_diff > 10.0 * std::max(maxdiff, 1e-4 * scale)); // the window is observable
+    EXPECT_TRUE(early_ctl == 0.0);                                   // positions < window: same as causal
+
+    // 2) Decode through the paged KV with split-K attention (4 splits over the 8-key window) == prefill row.
+    m.attn_split_min_len = 2;
+    std::vector<float> all, dec;
+    m.forward_all_logits(toks.data(), 40, 0, all, 0);
+    m.reset_cache(1);
+    m.forward_and_greedy(toks.data(), 39, 0, 1);
+    m.forward_logits(&toks[39], 1, 39, dec, 1);
+    double d = 0, sc = 0;
+    for (int v = 0; v < R.nV; ++v) {
+        d = std::max(d, (double)std::fabs(dec[(size_t)v] - all[(size_t)39 * R.V + v]));
+        sc = std::max(sc, (double)std::fabs(all[(size_t)39 * R.V + v]));
+    }
+    EXPECT_TRUE(d <= 1e-4 * sc + 1e-5);
+    std::remove(path.c_str());
+}
+
+// ---- Wave 5B: unknown RoPE scaling types are refused; checked float -> int64 metadata ----
+static void test_generic_rejects_unknown_rope_scaling() {
+    for (const char* type : {"longrope", "dynamic", "su"}) {
+        e7::TinySpec s;
+        s.arch = "qwen2";
+        s.extra_str = {{"qwen2.rope.scaling.type", type}};
+        s.extra_f32 = {{"qwen2.rope.scaling.factor", 4.0f}};
+        const std::string path = e7::tmp_path(std::string("rope_") + type + ".gguf");
+        e7::build_tiny_gguf(s, path);
+        std::string msg;
+        try {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.load(path, 1024, 32, 1);
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        if (msg.find(std::string("rope.scaling.type '") + type + "'") == std::string::npos) {
+            fprintf(stderr, "  rope type %s: got '%s'\n", type, msg.c_str());
+            EXPECT_TRUE(false);
+        }
+        std::remove(path.c_str());
+    }
+    for (const char* type : {"none", "linear", "yarn", "llama3"}) {
+        EXPECT_TRUE(ink::rope_scaling_type_supported(type));
+        e7::TinySpec s;
+        s.arch = "llama";
+        s.bias = false;
+        s.template_kind = "llama3";
+        s.extra_str = {{"llama.rope.scaling.type", type}};
+        s.extra_f32 = {{"general.big_float", 1e30f}, {"general.small_float", -42.75f}};
+        const std::string path = e7::tmp_path(std::string("rope_ok_") + type + ".gguf");
+        e7::build_tiny_gguf(s, path);
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.load(path, 1024, 32, 1);
+        EXPECT_EQ(m.cfg.rope_scaling_type, std::string(type));
+        // Float metadata read as an integer: truncated when representable, the default (never UB) otherwise.
+        EXPECT_EQ(m.gguf.get_int("general.big_float", 7), (int64_t)7);
+        EXPECT_EQ(m.gguf.get_int("general.small_float", 7), (int64_t)-42);
+        std::remove(path.c_str());
+    }
+    EXPECT_TRUE(!ink::rope_scaling_type_supported("longrope"));
+    using ink::gguf::f64_to_i64_checked;
+    int64_t o = 123;
+    EXPECT_TRUE(!f64_to_i64_checked(std::numeric_limits<double>::quiet_NaN(), o) && o == 123);
+    EXPECT_TRUE(!f64_to_i64_checked(std::numeric_limits<double>::infinity(), o) && o == 123);
+    EXPECT_TRUE(!f64_to_i64_checked(-std::numeric_limits<double>::infinity(), o) && o == 123);
+    EXPECT_TRUE(!f64_to_i64_checked(9223372036854775808.0, o) && o == 123); // 2^63
+    EXPECT_TRUE(!f64_to_i64_checked(-9223372036854777856.0, o) && o == 123); // next double below -2^63
+    EXPECT_TRUE(f64_to_i64_checked(-9223372036854775808.0, o) && o == std::numeric_limits<int64_t>::min());
+    EXPECT_TRUE(f64_to_i64_checked(9223372036854774784.0, o) && o == (int64_t)9223372036854774784LL); // largest < 2^63
+    EXPECT_TRUE(f64_to_i64_checked(3.9, o) && o == 3);
+    EXPECT_TRUE(f64_to_i64_checked(-3.9, o) && o == -3);
+}
+
+// ---- Wave 5B: shared physical KV block pool = real multi-slot prefix cache ----
+static void test_generic_shared_block_pool_prefix_cache() {
+    using ink::GenericTransformerModel;
+    using ink::KvCacheType;
+    const std::string path = e7::tmp_path("tiny_prefix.gguf");
+    e7::TinySpec spec;
+    spec.seed = 4321;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, path);
+
+    // 1) Engine level, F16 and INT4 (block-0 sink-16) KV: slot 3 maps its first two logical blocks onto the
+    //    physical blocks slot 0 prefilled; continuing from position 128 reproduces slot 0's logits bit-exactly.
+    for (KvCacheType kv : {KvCacheType::F16, KvCacheType::Q4}) {
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.kv_type = kv;
+        m.n_threads = 3;
+        m.load(path, 512, 64, 8);
+        EXPECT_EQ(m.num_kv_blocks, 8 * (512 / ink::kKvBlockSize));
+        EXPECT_TRUE(m.num_snapshots > 0);
+        auto toks = e7::test_tokens(200, R.nV, 5);
+        const int32_t t0[4] = {5, 9, 2, 11}, t3[4] = {5, 9, 30, 31}, t4[4] = {40, 41, 42, 43};
+        m.set_slot_block_table(0, t0, 4);
+        m.set_slot_block_table(3, t3, 4);
+        m.set_slot_block_table(4, t4, 4);
+        EXPECT_TRUE(m.slot_uses_block_table(3) && !m.slot_uses_block_table(1));
+        std::vector<float> la, lb, lc;
+        m.forward_all_logits(toks.data(), 200, 0, la, 0);
+        m.reset_cache(3); // a mapped slot keeps its table (the server resets before every cold prefill)
+        EXPECT_TRUE(m.slot_uses_block_table(3));
+        m.forward_all_logits(toks.data() + 128, 72, 128, lb, 3);
+        EXPECT_EQ(lb.size(), (size_t)72 * R.V);
+        EXPECT_TRUE(std::equal(lb.begin(), lb.end(), la.begin() + (long)128 * R.V));
+        m.forward_all_logits(toks.data() + 128, 72, 128, lc, 4); // control: same suffix, no prefix KV
+        EXPECT_TRUE(!std::equal(lc.begin(), lc.end(), la.begin() + (long)128 * R.V));
+        // 6 distinct physical blocks touched (5, 9, 2, 11, 30, 31 + 40..43 for the control) and, for INT4,
+        // one F16 sink per sequence start block (5 and 40): never one per slot or per block.
+        const size_t blk = (size_t)ink::kKvBlockSize * m.kv_bytes_per_token();
+        const size_t sink = kv == KvCacheType::Q4 ? (size_t)2 * 2 * 16 * 2 * 64 * 2 : 0;
+        EXPECT_EQ(m.kv_bytes_allocated(), 10 * blk + 2 * sink);
+        // Bounds: unknown block ids and positions past the slot's table are errors, not silent writes.
+        bool threw = false;
+        try { const int32_t bad = m.num_kv_blocks; m.set_slot_block_table(5, &bad, 1); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+        threw = false;
+        try { int32_t z = 1; m.forward_and_greedy(&z, 1, 4 * ink::kKvBlockSize, 3); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+        threw = false;
+        try { (void)m.snapshot_prefix(3, 64); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+    }
+
+    // 2) End to end through OpenAIServer<GenericTransformerModel> with the default max_slots = 8: the second
+    //    identical request reuses >= 128 cached tokens and produces the same greedy completion; a third
+    //    request sharing only the prefix also hits. Run for F16 and INT4 KV (sink rows shared with block 0).
+    for (KvCacheType kv : {KvCacheType::F16, KvCacheType::Q4}) {
+        auto* model = new GenericTransformerModel;
+        model->quiet = true;
+        model->kv_type = kv;
+        model->n_threads = 2;
+        model->load(path, 1024, 64, 8);
+        auto* tok = new ink::Tokenizer;
+        ink::configure_tokenizer_from_gguf(model->gguf, model->family_info, *tok, true);
+        tok->eos_id = -7;
+        tok->eos_alt_id = -1;
+        tok->end_message_id = -7;
+        const int port = e7::free_tcp_port();
+        EXPECT_TRUE(port > 0);
+        auto* srv = new ink::OpenAIServer<GenericTransformerModel>(*model, *tok, "tiny-generic", port, "", "", 0.0f, 1.0f,
+                                                                   false, /*loop_stop=*/false);
+        std::thread([srv] { srv->run(); }).detach();
+        struct Resp { int cached = -1, completion = -1, prompt = -1; std::string content; };
+        auto ask = [&](const std::string& text) {
+            Resp r;
+            const std::string body = "{\"model\":\"tiny-generic\",\"temperature\":0,\"max_tokens\":8,"
+                                     "\"messages\":[{\"role\":\"user\",\"content\":\"" + text + "\"}]}";
+            try {
+                auto j = json::parse(e7::http_post(port, "/v1/chat/completions", body));
+                r.cached = j["usage"]["prompt_tokens_details"]["cached_tokens"].as_int(-1);
+                r.completion = j["usage"]["completion_tokens"].as_int(-1);
+                r.prompt = j["usage"]["prompt_tokens"].as_int(-1);
+                r.content = j["choices"].arr.at(0)["message"]["content"].as_str();
+            } catch (const std::exception&) {
+            }
+            return r;
+        };
+        const std::string doc(200, 'q');
+        Resp a = ask(doc + " first"), b = ask(doc + " first"), c = ask(doc + " other question");
+        printf("  [prefix-cache %s] max_slots=%d, %d snapshots: cached_tokens %d -> %d (same prompt, %d tok) -> %d (shared prefix)\n",
+               kv == KvCacheType::Q4 ? "int4" : "f16", model->max_slots, model->num_snapshots, a.cached, b.cached,
+               b.prompt, c.cached);
+        EXPECT_EQ(model->max_slots, 8);
+        EXPECT_EQ(a.completion, 8);
+        EXPECT_EQ(a.cached, 0);
+        EXPECT_TRUE(b.cached >= 128 && b.cached < b.prompt);
+        EXPECT_EQ(b.completion, 8);
+        EXPECT_EQ(b.content, a.content);
+        EXPECT_TRUE(c.cached >= 128);
+        EXPECT_EQ(c.completion, 8);
+    }
+    std::remove(path.c_str());
+}
+
+// ---- Wave 5B: INT8-activation GEMM (AVX2 / AVX-VNNI) vs FP64, 4-token tiles, ISA bit-parity ----
+static void test_gguf_q8_activation_gemm_vnni_parity() {
+    using namespace ink::gguf;
+    const bool vnni = cpu_has_avx_vnni();
+    std::vector<Q8Isa> isas{Q8Isa::Scalar};
+#if WG_GGUF_AVX2
+    isas.push_back(Q8Isa::Avx2);
+    if (vnni) isas.push_back(Q8Isa::Vnni);
+#endif
+    printf("  [int8-gemm] active ISA %s (cpu avx-vnni: %s, kernels:", q8_isa_name(q8_active_isa()), vnni ? "yes" : "no");
+    for (Q8Isa i : isas) printf(" %s", q8_isa_name(i));
+    printf(")\n");
+
+    const int64_t K = 512;
+    const int N = 12, T = 7;
+    std::mt19937 rng(9001);
+    std::vector<float> X = e7::randn(rng, (size_t)T * K, 1.0f);
+    X[3] = 25.0f; // activation outliers: block scales must absorb them
+    X[(size_t)2 * K + 100] = -40.0f;
+    Q8ActBuffer A;
+    A.quantize(X.data(), T, K);
+    // Dequantized activations: what the integer kernels multiply exactly.
+    std::vector<double> Xq((size_t)T * K);
+    for (int t = 0; t < T; ++t) {
+        const Q8ActRow r = A.row(t);
+        for (int64_t k = 0; k < K; ++k) {
+            Xq[(size_t)t * K + k] = (double)r.q[k] * r.d[k / 32];
+            EXPECT_TRUE(std::fabs(Xq[(size_t)t * K + k] - X[(size_t)t * K + k]) <= 0.5 * r.d[k / 32] * 1.0001 + 1e-7);
+        }
+        for (int64_t b = 0; b < K / 32; ++b) { // s = d * sum(q) (offset terms of Q4_1 / Q5_1 / K-quant mins)
+            int sum = 0;
+            for (int j = 0; j < 32; ++j) sum += r.q[b * 32 + j];
+            EXPECT_TRUE(r.s[b] == r.d[b] * (float)sum);
+        }
+    }
+
+    const uint32_t types[] = {GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    for (uint32_t type : types) {
+        EXPECT_TRUE(q8_dot_supported(type));
+        const size_t rb = row_bytes(type, K);
+        std::vector<float> W = e7::randn(rng, (size_t)N * K, 0.5f);
+        for (auto& w : W) w += 0.1f; // non zero-centred rows exercise the min / offset terms
+        std::vector<uint8_t> Wq((size_t)N * rb);
+        std::vector<float> Wd((size_t)N * K);
+        for (int n = 0; n < N; ++n) {
+            quantize_row(type, W.data() + (size_t)n * K, Wq.data() + (size_t)n * rb, K);
+            dequant_row(type, Wq.data() + (size_t)n * rb, Wd.data() + (size_t)n * K, K);
+        }
+        double worst_int = 0, worst_act = 0;
+        std::vector<std::vector<float>> by_isa;
+        for (Q8Isa isa : isas) {
+            std::vector<float> out1((size_t)N * T), outT((size_t)N * T);
+            for (int n = 0; n < N; ++n) {
+                const uint8_t* row = Wq.data() + (size_t)n * rb;
+                for (int t = 0; t < T; ++t) { // 1-token tiles
+                    const Q8ActRow xs = A.row(t);
+                    q8_dot_fn(type, 1, isa)(row, &xs, K, &out1[(size_t)n * T + t]);
+                }
+                for (int t = 0; t < T; t += kQ8MaxTile) { // 4-token tiles (4 + 3)
+                    const int nt = std::min(kQ8MaxTile, T - t);
+                    Q8ActRow xs[kQ8MaxTile];
+                    float o[kQ8MaxTile];
+                    for (int i = 0; i < nt; ++i) xs[i] = A.row(t + i);
+                    q8_dot_fn(type, nt, isa)(row, xs, K, o);
+                    for (int i = 0; i < nt; ++i) outT[(size_t)n * T + t + i] = o[i];
+                }
+                for (int t = 0; t < T; ++t) {
+                    double ref_int = 0, ref_act = 0, abs_sum = 0, act_bound = 0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const double w = Wd[(size_t)n * K + k];
+                        ref_int += w * Xq[(size_t)t * K + k];
+                        ref_act += w * (double)X[(size_t)t * K + k];
+                        abs_sum += std::fabs(w * Xq[(size_t)t * K + k]);
+                        act_bound += std::fabs(w) * 0.5 * A.row(t).d[k / 32];
+                    }
+                    const double got = out1[(size_t)n * T + t];
+                    const double e_int = std::fabs(got - ref_int) / (abs_sum + 1e-30);
+                    worst_int = std::max(worst_int, e_int);
+                    worst_act = std::max(worst_act, std::fabs(got - ref_act) / (act_bound + 1e-30));
+                    if (e_int > 2e-5 || std::fabs(got - ref_act) > act_bound * 1.0001 + 2e-5 * abs_sum) {
+                        fprintf(stderr, "  %s/%s n=%d t=%d: got %.6f int-ref %.6f act-ref %.6f (bound %.6f)\n",
+                                type_traits(type).name, q8_isa_name(isa), n, t, got, ref_int, ref_act, act_bound);
+                        EXPECT_TRUE(false);
+                    }
+                }
+            }
+            // Tiling never changes a token's numbers (prefill chunking / batched decode invariance).
+            EXPECT_TRUE(std::memcmp(out1.data(), outT.data(), out1.size() * sizeof(float)) == 0);
+            by_isa.push_back(out1);
+        }
+#if WG_GGUF_AVX2
+        if (vnni) { // AVX-VNNI vpdpbusd == AVX2 vpmaddubsw+vpmaddwd, bit for bit
+            EXPECT_TRUE(std::memcmp(by_isa[1].data(), by_isa[2].data(), by_isa[1].size() * sizeof(float)) == 0);
+        }
+#endif
+        printf("  [int8-gemm] %-5s max err vs FP64(int8 acts) %.1e of sum|w*x|; vs FP64(fp32 acts) %.2f of the Q8 bound\n",
+               type_traits(type).name, worst_int, worst_act);
+    }
+    EXPECT_TRUE(!q8_dot_supported(GGML_F16) && q8_dot_fn(GGML_F16, 1) == nullptr);
+
+    // Engine: 4-token tiled prefill rows == 1-token decode rows, bit-exact, on Q4_0/Q4_K/Q5_K/Q6_K/Q8_0
+    // weights (default tiny model) and Q4_1/Q5_0/Q5_1 (legacy FFN); AVX2 and AVX-VNNI give the same logits.
+    for (bool legacy : {false, true}) {
+        e7::TinySpec s;
+        s.arch = "qwen2";
+        s.seed = legacy ? 61 : 62;
+        s.legacy_quants = legacy;
+        const std::string path = e7::tmp_path(legacy ? "gemm_legacy.gguf" : "gemm_k.gguf");
+        const e7::RefModel R = e7::build_tiny_gguf(s, path);
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 3;
+        m.load(path, 1024, 64, 2);
+        auto toks = e7::test_tokens(11, R.nV, 63);
+        std::vector<float> prefill, step;
+        m.forward_all_logits(toks.data(), 11, 0, prefill, 0);
+        m.reset_cache(1);
+        for (int t = 0; t < 11; ++t) {
+            m.forward_logits(&toks[(size_t)t], 1, t, step, 1);
+            EXPECT_TRUE(std::equal(step.begin(), step.end(), prefill.begin() + (long)t * R.V));
+        }
+#if WG_GGUF_AVX2
+        if (vnni) {
+            std::vector<float> avx2;
+            q8_isa_override() = (int)Q8Isa::Avx2;
+            m.forward_all_logits(toks.data(), 11, 0, avx2, 0);
+            q8_isa_override() = -1;
+            EXPECT_TRUE(std::equal(avx2.begin(), avx2.end(), prefill.begin()));
+        }
+#endif
         std::remove(path.c_str());
     }
 }
@@ -5964,6 +6349,10 @@ int main() {
     run_test("test_generic_llama3_rope_scaling", test_generic_llama3_rope_scaling);
     run_test("test_gguf_legacy_quants_bit_layout", test_gguf_legacy_quants_bit_layout);
     run_test("test_generic_smollm3_nope_parity", test_generic_smollm3_nope_parity);
+    run_test("test_generic_sliding_window_parity", test_generic_sliding_window_parity);
+    run_test("test_generic_rejects_unknown_rope_scaling", test_generic_rejects_unknown_rope_scaling);
+    run_test("test_generic_shared_block_pool_prefix_cache", test_generic_shared_block_pool_prefix_cache);
+    run_test("test_gguf_q8_activation_gemm_vnni_parity", test_gguf_q8_activation_gemm_vnni_parity);
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
