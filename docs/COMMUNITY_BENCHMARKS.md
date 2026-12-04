@@ -1,0 +1,284 @@
+# Community Benchmarks — Consumer GPUs, Integrated GPUs & CPUs
+
+This page collects `warpgrid` results from **small boxes**: 6 GB laptop GPUs, integrated GPUs, and plain x86 CPUs.
+Each number here comes from a log file or a commit message, cited next to it. If a model or backend was not
+run on the reference host, the table says so and gives the reason; the row is not left out.
+
+- **Reference host (all numbers on this page):** Intel Core i5-13450HX (AVX2/FMA, 16 threads) · 37 GiB RAM ·
+  NVIDIA GeForce RTX 4050 Laptop GPU (`sm_89`, 6 GiB, driver `580.178.04`) · Intel Raptor Lake-S integrated graphics
+  (`Intel(R) Graphics (RPL-S)`, Mesa `26.0.8` ANV) · Linux.
+- **Code:** branch `feat/phase2-integrated`, up to `ec6e0d5`. The commit for each step is listed in its table.
+- **Raw logs:** `results/20261204-*` in the benchmark workspace. Each table cites the exact file.
+- **Peak VRAM / RSS:** **not captured** in the 2026-12-04 logs. The tables report what the engine logged (KV cache
+  size, VRAM expert pool, KV bytes per token). New submissions must include peak VRAM/RAM (see
+  [Verification checklist](#verification-checklist)).
+
+---
+
+## 1. Hardware & Model Compatibility Matrix
+
+Status values:
+
+- **VERIFIED** — run end to end on the reference host; numbers from the cited log.
+- **KERNEL-ONLY** — the backend has kernels and a synthetic block benchmark, but no end-to-end model path.
+- **NOT SUPPORTED** — the code refuses or does not implement this combination yet (reason given).
+- **NOT TESTED ON THIS HOST** — the code path may exist, but the hardware or checkpoint is not on the reference host.
+
+All "131K" rows use `--max-seq-len 131072`: the KV cache is sized for 131,072 tokens, but the bench prompt is short
+(21–36 tokens). The only filled long-context run is the 48,415-token NIAH in [Section 2.2](#22-long-context-niah--striped-prefix-cache-rtx-4050).
+
+| Model family | Backend | Status | Verified result / reason | Source |
+|---|---|---|---|---|
+| **Inkling-2-Mini** (`Q3_G64` MoE + DFlash 2 FP8 W8A16) | NVIDIA CUDA, RTX 4050 6 GB | **VERIFIED** | `Q3` + SealKV-INT4 KV + DFlash 2: **23.35 tok/s** decode at 131K (`k=4`), **32.87 tok/s** at 16K (`k=5`); NIAH 48,415 tokens **3/3 needles**. `NVFP4` checkpoint not re-run in this matrix (older `v0.5.0` result in the README). | `hillclimb-loop2c-dflash2/bench_131k_dflash2_k4.log`, `multimodel-128k-matrix/inkling_q3_16k_dflash2_k5_auto.log` |
+| Inkling-2-Mini | NVIDIA Vulkan, RTX 4050 | **NOT SUPPORTED** | The Vulkan backend has 7 kernels (`rmsnorm`, `silu_mul`, `rope`, `gemv_f32`, `gemv_q4_0`, `softmax`, `attn_decode`) and no MoE, `Q3_G64`, NVFP4 or SealKV kernels. `src/main.cpp` has no Vulkan model path. | `src/vulkan/`, `tests/test_vulkan_kernels.cpp` |
+| Inkling-2-Mini | Intel RPL-S UHD, Mesa ANV Vulkan | **NOT SUPPORTED** | Same as NVIDIA Vulkan: kernels only, no model path. | `src/vulkan/` |
+| Inkling-2-Mini | x86_64 AVX2 CPU | **NOT SUPPORTED** standalone | The generic CPU engine does not run Inkling. AVX2 runs only as a tier of the CUDA `--hybrid` path: **10,326 of 33,276** expert calls ran on CPU in the Loop 2C 131K run. | `hillclimb-loop2c-dflash2/bench_131k_dflash2_k4.log` |
+| Inkling-2-Mini | AMD ROCm RDNA2/3/4 | **NOT TESTED ON THIS HOST** | No AMD GPU on the reference host. `make ROCM=1 ROCM_PROFILE=consumer` targets `gfx1030,gfx1100,gfx1201`. In ROCm builds, `--kv-int4` falls back to FP8 KV, and `--low-mem` / `--hybrid` are not wired (`src/main.cpp`), so the 6 GB tiering recipe on this page does not apply. Datacenter MI350X results are in the README. | `Makefile`, `src/main.cpp` |
+| Inkling-2-Mini | Apple Metal | **NOT TESTED ON THIS HOST** | Linux/NVIDIA host. Earlier M5 Max and 16 GB M4 Mac mini results are in the README. | `README.md` |
+| **DeepSeek-R1-Distill-Qwen-1.5B** (`Q4_0` GGUF) | NVIDIA CUDA, RTX 4050 | **NOT SUPPORTED** | GGUF dense families route to the generic **CPU** engine in every build. The isolated DeepSeek CUDA backend (`073e93a`) is not merged into this branch. | `src/main.cpp` (`run_generic_model`) |
+| DeepSeek-R1-Distill-Qwen-1.5B | NVIDIA Vulkan, RTX 4050 | **KERNEL-ONLY** | `gemv_q4_0` and a llama-1b-shaped Q4_0 block run on Vulkan (see [2.3](#23-vulkan-loop-3a-intel-anv--rtx-4050)); there is no GGUF model runner on Vulkan. | `tests/test_vulkan_kernels.cpp` |
+| DeepSeek-R1-Distill-Qwen-1.5B | Intel RPL-S UHD, Mesa ANV Vulkan | **KERNEL-ONLY** | Same as above. | `tests/test_vulkan_kernels.cpp` |
+| DeepSeek-R1-Distill-Qwen-1.5B | x86_64 AVX2 CPU | **VERIFIED** | 131K capacity, Loop 4B KV (`K=Q8_0/V=Q4_1` + Sink-16 F16): **10.24 tok/s** decode, 11.8 KB/token (1.59 GB at 131,072), coherent output. | `hillclimb-loop4b-kq8-vq4-sink16/deepseek_r1_1.5b_128k_kvint4_loop4b.log` |
+| DeepSeek-R1-Distill-Qwen-1.5B | AMD ROCm RDNA2/3/4 | **NOT TESTED ON THIS HOST** | No AMD GPU. In a ROCm build this model would still run on the host CPU (generic engine), not on the GPU. | `src/main.cpp` |
+| DeepSeek-R1-Distill-Qwen-1.5B | Apple Metal | **NOT TESTED ON THIS HOST** | No Mac. In a Metal build this model would still run on the CPU (generic engine). | `src/main.cpp` |
+| **Qwen3-1.7B** (`Q4_0` GGUF) | NVIDIA CUDA, RTX 4050 | **NOT SUPPORTED** | Generic CPU engine only. | `src/main.cpp` |
+| Qwen3-1.7B | NVIDIA Vulkan, RTX 4050 | **KERNEL-ONLY** | No GGUF model runner on Vulkan. | `tests/test_vulkan_kernels.cpp` |
+| Qwen3-1.7B | Intel RPL-S UHD, Mesa ANV Vulkan | **KERNEL-ONLY** | No GGUF model runner on Vulkan. | `tests/test_vulkan_kernels.cpp` |
+| Qwen3-1.7B | x86_64 AVX2 CPU | **VERIFIED** | 131K capacity, Loop 4B KV: **7.52 tok/s** decode, 47.2 KB/token (6.34 GB at 131,072), coherent output. The engine warns that 131,072 exceeds the trained context of 40,960 (no RoPE scaling in the GGUF). | `hillclimb-loop4b-kq8-vq4-sink16/qwen3_1.7b_128k_kvint4_loop4b.log` |
+| Qwen3-1.7B | AMD ROCm RDNA2/3/4 | **NOT TESTED ON THIS HOST** | No AMD GPU; would run on CPU in a ROCm build. | `src/main.cpp` |
+| Qwen3-1.7B | Apple Metal | **NOT TESTED ON THIS HOST** | No Mac; would run on CPU in a Metal build. | `src/main.cpp` |
+| **SmolLM3-3B** (`Q4_0` GGUF, NoPE every 4th layer) | NVIDIA CUDA, RTX 4050 | **NOT SUPPORTED** | Generic CPU engine only. | `src/main.cpp` |
+| SmolLM3-3B | NVIDIA Vulkan, RTX 4050 | **KERNEL-ONLY** | No GGUF model runner on Vulkan. | `tests/test_vulkan_kernels.cpp` |
+| SmolLM3-3B | Intel RPL-S UHD, Mesa ANV Vulkan | **KERNEL-ONLY** | No GGUF model runner on Vulkan. | `tests/test_vulkan_kernels.cpp` |
+| SmolLM3-3B | x86_64 AVX2 CPU | **VERIFIED** | 131K capacity, Loop 4B KV: **6.97 tok/s** decode, 30.4 KB/token (4.08 GB at 131,072), answers **323**. The engine warns that 131,072 exceeds the trained context of 65,536. | `hillclimb-loop4b-kq8-vq4-sink16/smollm3_3b_128k_kvint4_loop4b.log` |
+| SmolLM3-3B | AMD ROCm RDNA2/3/4 | **NOT TESTED ON THIS HOST** | No AMD GPU; would run on CPU in a ROCm build. | `src/main.cpp` |
+| SmolLM3-3B | Apple Metal | **NOT TESTED ON THIS HOST** | No Mac; would run on CPU in a Metal build. | `src/main.cpp` |
+| **Qwen3.5-4B** (`Q5_K_M` GGUF) | NVIDIA CUDA, RTX 4050 | **NOT SUPPORTED** | Qwen3.5 has hybrid Gated-DeltaNet linear attention. The generic engine detects it and refuses: *"hybrid Gated-DeltaNet linear attention … is detected but not yet executed by the generic CPU engine"*. `Q5_K` dequant/dot kernels already exist. | `src/model_family.hpp` |
+| Qwen3.5-4B | NVIDIA Vulkan, RTX 4050 | **NOT SUPPORTED** | No DeltaNet, no `Q5_K` kernel, no model path on Vulkan. | `src/vulkan/` |
+| Qwen3.5-4B | Intel RPL-S UHD, Mesa ANV Vulkan | **NOT SUPPORTED** | Same as above. | `src/vulkan/` |
+| Qwen3.5-4B | x86_64 AVX2 CPU | **NOT SUPPORTED** | Same DeltaNet refusal in the generic CPU engine. The checkpoint is on the host (3,143,656,608 bytes) but was not run. | `src/model_family.hpp` |
+| Qwen3.5-4B | AMD ROCm RDNA2/3/4 | **NOT SUPPORTED** | Generic engine refuses DeltaNet in every build. | `src/model_family.hpp` |
+| Qwen3.5-4B | Apple Metal | **NOT SUPPORTED** | Generic engine refuses DeltaNet in every build. | `src/model_family.hpp` |
+| **Qwen4-35B-A3B** (`NVFP4` MoE + Gated DeltaNet) | NVIDIA CUDA, RTX 4050 6 GB | **NOT TESTED ON THIS HOST** | The checkpoint is not on this host. The CUDA `Qwen4Model` has no VRAM+RAM+NVMe tiering (`src/qwen4_model.*`), and 35B parameters at ~4 bits/weight are ≥ 17.5 GB before scales, about 3× the 6 GB VRAM. DGX Spark (`sm_121a`) results are in `PLAN-QWEN4.md`. | `src/qwen4_model.cu`, `PLAN-QWEN4.md` |
+| Qwen4-35B-A3B | NVIDIA Vulkan, RTX 4050 | **NOT SUPPORTED** | No model path on Vulkan. | `src/vulkan/` |
+| Qwen4-35B-A3B | Intel RPL-S UHD, Mesa ANV Vulkan | **NOT SUPPORTED** | No model path on Vulkan. | `src/vulkan/` |
+| Qwen4-35B-A3B | x86_64 AVX2 CPU | **NOT SUPPORTED** | Qwen4 routes to the CUDA `Qwen4Model`; the generic CPU engine refuses MoE and DeltaNet. | `src/main.cpp`, `src/model_family.hpp` |
+| Qwen4-35B-A3B | AMD ROCm RDNA2/3/4 | **NOT SUPPORTED** | `Qwen4Model` is compiled only in CUDA builds (`#if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)`). | `src/main.cpp` |
+| Qwen4-35B-A3B | Apple Metal | **NOT SUPPORTED** | CUDA-only backend (same guard). | `src/main.cpp` |
+
+---
+
+## 2. 128K Context & Hill-Climbing Progression
+
+### 2.1 Inkling-2-Mini `Q3` on RTX 4050 6 GB (CUDA, `--max-slots 1`, `--no-vision`, auto `--low-mem`)
+
+Every run below loads the `Q3_G64` checkpoint (expert slot = 3.32 MiB in every log). The bench is a short
+`17 × 19` prompt (31 tokens, or 36 tokens in the DFlash 2 runs), and every run reached `323` in the output.
+The number of decode tokens differs between rows (63, 101, 85, 124, 127), so compare the rows as trends, not as
+exact A/B pairs.
+
+| Step | Change | Decode @ 131K | Decode @ 16K | vs FP8 baseline @ 131K | KV cache @ 131K | VRAM expert pool @ 131K | Logs |
+|---|---|---:|---:|---:|---:|---|---|
+| **Baseline** | FP8 KV, `head=FP8+BF16` | **3.59 tok/s** (278.89 ms/tok) | — | 1.00× | 2.26 GiB | 386/3072 experts, 1.25 GiB | `e2-sealkv-128k-rtx4050/bench_131k_kv_fp8.log` |
+| **E2 SealKV** | `--kv-int4` (INT4 + 16-token BMS) | **8.76 tok/s** (114.18 ms/tok) | — | 2.44× | 1.30 GiB | 685/3072, 2.22 GiB | `e2-sealkv-128k-rtx4050/bench_131k_kv_int4.log` |
+| **Loop 0** | Integrated Phase 2 merge (pinned RAM pool, `UVA=ON`) — **regression** | 5.69 tok/s (175.87 ms/tok) | 19.21 tok/s | 1.58× | 1.30 GiB | 685/3072, 2.22 GiB | `hillclimb-loop0-integrated/bench_131k_integrated.log`, `bench_16k_integrated.log` |
+| **Loop 1** | `UVA=OFF` on PCIe + 3-engine async CPU+DMA (`ca5fa6d`) | **12.99 tok/s** (76.99 ms/tok) | 17.64 tok/s | 3.62× | 1.30 GiB | 685/3072, 2.22 GiB | `hillclimb-loop1-3engine-dma/bench_131k_loop1.log`, `bench_16k_loop1.log` |
+| **Loop 2** | Fast-head / VRAM pass, Tier 3 = `mmap-direct` (`ram_miss=0`)¹ | **14.51 tok/s** (68.90 ms/tok) | **25.82 tok/s** | 4.04× | 1.30 GiB | 693/3072, 2.25 GiB | `hillclimb-loop2-fasthead-vram/bench_131k_nvfp4_head.log`, `bench_16k_nvfp4_head.log` |
+| **Loop 2C** | DFlash 2 drafter, `k=4` (60.0% accept, `mean_a=3.40`) | **23.35 tok/s** (42.83 ms/tok) | 21.37 tok/s (`k=4`) | **6.50×** | 1.30 GiB | 368/3072, 1.19 GiB | `hillclimb-loop2c-dflash2/bench_131k_dflash2_k4.log`, `bench_16k_dflash2_k4.log` |
+| **DFlash 2 `k=5`** (multimodel matrix rerun) | Rerun after Loop 2C with `k=5` | 22.14 tok/s (`k=5`, 48.8% accept) | **32.87 tok/s** (`k=5`, 65.8% accept, `mean_a=4.27`); 27.09 tok/s (`k=4`) | 6.17× | 1.30 GiB | 368/3072, 1.19 GiB | `multimodel-128k-matrix/inkling_q3_131k_dflash2_k5_auto.log`, `inkling_q3_16k_dflash2_k5_auto.log`, `inkling_q3_16k_dflash2_k4_auto.log` |
+
+¹ The Loop 2 log directory is named `nvfp4_head`, but on `sm_89` the engine logs *"GPU sm_89 lacks Blackwell
+FP4/MXFP8 Tensor Cores; disabling NVFP4 fast paths"* and loads `head=FP8+BF16`. The Loop 2 gain does **not** come
+from an NVFP4 head on this GPU.
+
+At 16K the KV cache is 0.34 GiB, which leaves room for 983–991 experts in VRAM (3.19–3.22 GiB) without DFlash 2,
+or 666–667 experts (2.16 GiB) with it.
+
+### 2.2 Long-context NIAH + striped prefix cache (RTX 4050)
+
+Server: `Inkling-2-Mini` `Q3`, SealKV-INT4 KV (1.30 GiB for `max_seq=131072`), `max_slots=1`, `spec=off`,
+`--ssd-cache` striped over 4 directories (`cap=4.0 GiB`).
+
+| Run | Prompt tokens | TTFT | Prefill | Decode | Result |
+|---|---:|---:|---:|---:|---|
+| Cold | 48,415 | 606.47 s | **79.8 tok/s** | 8.36 tok/s | **3/3 needles** (harness count) |
+| Warm prefix (48,384 cached) | 48,405 | **1.68 s** (server: 1,402.1 ms) | — | 10.12 tok/s (server) | **360.3×** TTFT speedup, prefix hit |
+| 64K cold | — | — | — | — | **Not completed** (the results file stops at the header) |
+
+Source: `real-128k-niah-and-striped-ssd/niah_64k_120k_results.txt`, `server.log`.
+
+Disclosures:
+
+- The results file labels the run `32K_NIAH`, but the prompt is 48,415 tokens.
+- The answer field is empty in the results file (128 completion tokens, `finish=length`). The 3/3 needle count
+  comes from the external harness, which is not in this repository.
+- The 4 stripe directories were on **`tmpfs` (RAM)**, not on 4 NVMe drives. The warm TTFT measures the striping
+  code path, not NVMe read speed.
+- Stripe size after the run: **544,733,624 bytes** across the 4 directories (`du -sb`, one ~136 MB stripe per
+  directory). This was measured on the host after the run; it is not in the log.
+
+### 2.3 Vulkan Loop 3A (Intel ANV + RTX 4050)
+
+`gemv_q4_0` was rewritten as a row-tiled kernel (8 rows per workgroup, `x` reused across rows) in `49173e6`.
+The numbers below are the commit's interleaved before/after A/B (2 runs each, `tests/test_vulkan_kernels --device all`).
+
+| Device | Metric | Before | After (`49173e6`) | Gain |
+|---|---|---:|---:|---:|
+| Intel RPL-S UHD (Mesa ANV) | `gemv_q4_0` 8192×4096 | 3.1 GB/s | **13.9–14.3 GB/s** | **4.5–4.6×** |
+| Intel RPL-S UHD (Mesa ANV) | llama-1b-shaped Q4_0 layer | 14.48 ms | **4.59–4.67 ms** | 3.1–3.2× |
+| RTX 4050 (Vulkan) | `gemv_q4_0` 8192×4096 | 72.3 GB/s | 377.3 GB/s² | 5.2× |
+| RTX 4050 (Vulkan) | llama-1b-shaped Q4_0 layer | 0.567 ms | **0.337 ms** | 1.7× |
+| llvmpipe (CPU Vulkan) | `gemv_q4_0` 2048×4096 | 0.7–0.8 GB/s | 1.5–1.7 GB/s | 1.9–2.4× |
+
+Kernel parity after the change: **132/132 PASS**, `q4 max_err <= 1.24e-05` (tolerance `1e-4`).
+
+² The 21 MB Q4 matrix fits in the RTX 4050's 24 MB L2 across the 10 repeats, so 377.3 GB/s is above DRAM bandwidth.
+
+Pre-Loop-3A baseline from the full device log (`e7-vulkan-intel-nvidia/vulkan_bench.log`, **126/126 PASS**):
+
+| Device | Driver | `gemv_f32` | `gemv_q4_0` | llama-1b layer FP32 | llama-1b layer Q4_0 |
+|---|---|---:|---:|---:|---:|
+| Intel(R) Graphics (RPL-S), integrated | Mesa 26.0.8 ANV | 16.9 GB/s | 2.9 GB/s | 17.490 ms | 15.265 ms |
+| NVIDIA GeForce RTX 4050 Laptop GPU | NVIDIA 580.178.04 | 187.0 GB/s | 81.8 GB/s | 1.437 ms | 0.565 ms |
+| llvmpipe (LLVM 21.1.8, 256 bits) | Mesa 26.0.8 | 3.2 GB/s | 0.9 GB/s | tiny layer 9.636 ms | tiny layer 10.603 ms |
+
+The llama-1b layer is a synthetic single-token transformer block with llama-1b shapes, checked against a CPU golden.
+It is not a model run, and the "~tok/s for 16 layers" lines in the log exclude the LM head.
+
+### 2.4 Generic CPU engine Loop 4B — `K=Q8_0 / V=Q4_1` + Sink-16 F16 KV (AVX2, 6 threads)
+
+Commit `ec6e0d5` changes `--kv-int4` in the generic engine from `Q4_0` K and V to `K=Q8_0`, `V=Q4_1`, with the first
+16 positions (attention sinks) kept in F16. Same host, same `17 × 19` prompt, `--max-seq-len 131072`, weights
+`Q4_0+Q4_1` (mmap).
+
+| Model | KV before (`Q4_0` K+V) | Output before | KV after (Loop 4B) | Output after | Decode before → after |
+|---|---|---|---|---|---:|
+| DeepSeek-R1-Distill-Qwen-1.5B | 7.9 KB/token · 1.06 GB @131K | **Garbled** (*"17 multiplied by 199 … 111 17 9 99"*) | 11.8 KB/token · 1.59 GB @131K | Coherent step-by-step; reaches *"340 minus 17 equals"* at the 160-token limit | 13.66 → 10.24 tok/s |
+| Qwen3-1.7B | 31.5 KB/token · 4.23 GB @131K | Partly garbled, then states `17 * 19 = 323` | 47.2 KB/token · 6.34 GB @131K | Coherent reasoning; reaches *"340 minus"* at the 160-token limit | 13.60 → 7.52 tok/s |
+| SmolLM3-3B | 20.2 KB/token · 2.72 GB @131K | Correct, `323` | 30.4 KB/token · 4.08 GB @131K | Correct, `323` | 7.95 → 6.97 tok/s |
+
+Sources: `multimodel-128k-matrix/{deepseek_r1_1.5b,qwen3_1.7b,smollm3_3b}_q4_0_128k_kvint4.log` (before),
+`hillclimb-loop4b-kq8-vq4-sink16/*_loop4b.log` (after).
+
+What these logs show and what they do not:
+
+- They show that the old `Q4_0` KV broke DeepSeek-R1-Distill output and that Loop 4B KV fixes it on a short prompt.
+- The commit title says "zero quality loss at 131K". These logs **do not** measure perplexity, compare against an F16
+  KV baseline, or fill the 131K window: the prompts are 21–24 tokens. Read them as a sanity check, not a quality proof.
+- Before runs decoded 41–47 tokens; after runs decoded 39–159 tokens. The decode speeds are not a strict A/B.
+- KV memory per token grows by about 1.5× in exchange for the fix.
+
+---
+
+## 3. Tested Models & Quantizations
+
+| Model | Source | Format on disk | Size on disk | Weights / KV formats tested | Contexts tested | Logged memory |
+|---|---|---|---:|---|---|---|
+| Inkling-2-Mini `Q3` | [`cglab-org/Inkling-2-Mini-Q3-warpgrid`](https://huggingface.co/cglab-org/Inkling-2-Mini-Q3-warpgrid) | `Q3_G64` MoE (safetensors) | 13,819,112,671 B | KV: `FP8`, `SealKV-INT4` (INT4 + 16-token BMS); head `FP8+BF16` | 16,384 · 131,072 (cap) · 48,415 filled (NIAH) | KV 0.34 GiB @16K, 1.30 GiB @131K INT4, 2.26 GiB @131K FP8; VRAM expert pool 1.19–3.22 GiB |
+| Inkling-2-Mini DFlash 2 drafter | `incoai/Inkling-2-Mini-DFlash2` | 5 layers, FP8 W8A16, draft vocab 65,536, SWA 2048 | 990,280,727 B | `k=4`, `k=5` | 16,384 · 131,072 (cap) | Not logged separately |
+| Inkling-2-Mini `NVFP4` | `thinkingmachines/Inkling-2-Mini` | NVFP4 MoE + MXFP8 (safetensors) | 20,191,650,148 B | Not in the 2026-12-04 matrix | — | — |
+| DeepSeek-R1-Distill-Qwen-1.5B | Local file `DeepSeek-R1-Distill-Qwen-1.5B-Q4_0.gguf` (source repo not recorded) | GGUF, weights `Q4_0+Q4_1` | 1,068,807,776 B | KV `Q4_0` (old), `K=Q8_0/V=Q4_1 + Sink16` (Loop 4B) | 131,072 (cap) | 1.07 GB mmap weights; KV 7.9 → 11.8 KB/token |
+| Qwen3-1.7B | Local file `Qwen3-1.7B-Q4_0.gguf` (source repo not recorded) | GGUF, weights `Q4_0+Q4_1` | 1,056,782,912 B | Same as above | 131,072 (cap; trained 40,960) | 1.06 GB mmap; KV 31.5 → 47.2 KB/token |
+| SmolLM3-3B | Local file `SmolLM3-3B-Q4_0.gguf` (source repo not recorded) | GGUF, weights `Q4_0+Q4_1`, NoPE every 4th layer | 1,811,456,544 B | Same as above | 131,072 (cap; trained 65,536) | 1.81 GB mmap; KV 20.2 → 30.4 KB/token |
+| Qwen3.5-4B | [`unsloth/Qwen3.5-4B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) | GGUF `Q5_K_M` | 3,143,656,608 B | **Not run** (DeltaNet not in the generic engine) | — | — |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-NVFP4` (per `PLAN-QWEN4.md`) | NVFP4 MoE + Gated DeltaNet | Not on this host | **Not run on this host** | — | — |
+
+The three small GGUF files were downloaded to the host on 2026-12-04; their Hugging Face source repos are not
+recorded in the logs. Submissions must name the repo and revision (see the checklist).
+
+---
+
+## 4. How to Submit Results
+
+### 4.1 Build
+
+```bash
+git clone https://github.com/cglab-public/warpgrid && cd warpgrid
+git rev-parse HEAD                                  # record this SHA in your submission
+
+# NVIDIA CUDA (Ada laptop GPU shown; use sm_86 for Ampere, default is sm_121a)
+make -j ARCH=sm_89 && make test ARCH=sm_89
+
+# Vulkan kernel suite + synthetic block bench (Intel ANV, NVIDIA, RADV, lavapipe)
+make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
+
+# AMD ROCm consumer RDNA2/3/4 (gfx1030, gfx1100, gfx1201)
+make -j ROCM=1 ROCM_PROFILE=consumer && make test ROCM=1 ROCM_PROFILE=consumer
+
+# Apple Metal (macOS, Apple Silicon): auto-detected
+make -j && make test
+```
+
+### 4.2 Inkling-2-Mini decode at 16K and 128K (CUDA, Metal, ROCm)
+
+```bash
+hf download cglab-org/Inkling-2-Mini-Q3-warpgrid --local-dir ./Inkling-2-Mini-Q3
+hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./Inkling-2-Mini-DFlash2
+PROMPT='What is 17 * 19? Show exact integer answer first, then briefly explain why.'
+
+for CTX in 16384 131072; do
+  ./warpgrid --model ./Inkling-2-Mini-Q3 --dflash2 ./Inkling-2-Mini-DFlash2 --draft-k 5 \
+    --max-slots 1 --max-seq-len "$CTX" --max-chunk 256 --kv-int4 --no-vision \
+    --bench --bench-tokens 128 --prompt "$PROMPT" 2>&1 | tee "inkling_q3_${CTX}.log"
+done
+```
+
+- On ROCm, `--kv-int4` falls back to FP8 KV (the engine prints a note). Report the KV type the log shows.
+- On GPUs with ≤ 16 GiB VRAM the engine turns on `--low-mem` by itself. Keep the `[warpgrid]` and
+  `[warpgrid-tier]` lines in the log: they show KV size, the VRAM expert pool and the Tier 3 mode.
+- For a no-speculation baseline, drop `--dflash2` and `--draft-k`.
+
+### 4.3 GGUF models on the generic CPU engine at 16K and 128K (any build)
+
+```bash
+for CTX in 16384 131072; do
+  ./warpgrid --model ./DeepSeek-R1-Distill-Qwen-1.5B-Q4_0.gguf \
+    --max-seq-len "$CTX" --kv-int4 --cpu-threads 6 \
+    --bench --bench-tokens 160 --prompt "$PROMPT" 2>&1 | tee "deepseek_r1_1.5b_${CTX}.log"
+done
+```
+
+Use the same command for `Qwen3-1.7B` and `SmolLM3-3B`. Set `--cpu-threads` to your physical P-core count and
+report it. If the engine warns that `max_seq_len` exceeds the trained context, keep that line in the log.
+
+### 4.4 Long context (NIAH) and prefix cache
+
+```bash
+./warpgrid --model ./Inkling-2-Mini-Q3 --max-slots 1 --max-seq-len 131072 --max-chunk 256 \
+  --kv-int4 --no-vision --ssd-cache /mnt/nvme0/wg,/mnt/nvme1/wg --ssd-cache-gb 4 --port 8888 &
+python3 scripts/long_ctx_130k_bench.py http://127.0.0.1:8888       # ~132K tokens, 3 needles
+python3 scripts/prefix_cache_bench.py http://127.0.0.1:8888         # cold vs warm TTFT
+```
+
+State whether the `--ssd-cache` directories are on NVMe, SATA or `tmpfs`.
+
+### 4.5 Row template
+
+Add one row per run to your PR or issue:
+
+```markdown
+| Model & quant | Backend & hardware | Driver / toolkit | Commit | Context (cap / filled) | KV type | Decode tok/s | Prefill tok/s | Quality check | Peak VRAM / RSS | Log |
+|---|---|---|---|---|---|---:|---:|---|---|---|
+| Inkling-2-Mini Q3_G64 + DFlash2 k=5 | CUDA, RTX 3060 12 GB (sm_86) | NVIDIA 580.x / CUDA 13.0 | `abcdef0` | 131072 / 36 | SealKV-INT4 | 00.00 | 00.0 | 17*19=323 PASS | 0000 MiB / 0000 MiB | gist link |
+```
+
+### Verification checklist
+
+A submission is accepted only when all of these are present:
+
+- [ ] **Hardware and driver:** GPU or CPU model, VRAM/RAM size, driver version (`nvidia-smi`, `rocminfo`,
+      `vulkaninfo --summary`, or macOS version), CUDA/ROCm toolkit version, and for Vulkan the Mesa/driver line
+      from `tests/test_vulkan_kernels --device all`.
+- [ ] **Exact commit SHA** (`git rev-parse HEAD`) and the full build command, including `ARCH=`, `ROCM_PROFILE=`
+      or `VULKAN=1`.
+- [ ] **Exact model and quant:** Hugging Face repo and revision, file name, size in bytes, and the KV type the log
+      prints (`kv=FP8`, `kv=SealKV-INT4`, `K=Q8_0/V=Q4_1 + 16 sink tokens F16`, ...).
+- [ ] **Quality sanity check:** the output contains `323` for the `17 * 19` prompt, **or** a NIAH score
+      (`needles=N/3`) with the filled prompt length. If decode stops at the token limit before the answer, say so.
+- [ ] **Peak VRAM and peak RSS** during the run (e.g. `nvidia-smi --query-gpu=memory.used --format=csv -lms 200`
+      and `/usr/bin/time -v`), not just the KV size the engine prints.
+- [ ] **The unedited log** (gist or attachment) with the `=== METRICS ===` block.
+- [ ] **Context honesty:** state the `--max-seq-len` cap **and** the number of prompt tokens actually filled.
+      A short prompt under a 131,072 cap is a capacity test, not a long-context test.
+- [ ] Backend and model pairs marked **NOT SUPPORTED** above need a code change first. Open an issue instead of
+      a benchmark row.

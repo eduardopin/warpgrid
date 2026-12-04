@@ -112,6 +112,8 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 | **16K Prefill / Steady Chunk (`chunk=1024`)** | **102.1 tok/s** | **66.9 / 82.4 tok/s** *(double-buffered `F_NOCACHE`)* |
 | **Memory & Swap Stability** | **~13–14 GiB** active (`~1.9 GiB` free at boot, `0` swap churn) | **10.99 GiB** peak wired (`11.8 GiB` budget, `0` OOM) |
 
+> **Community benchmarks:** RTX 4050 6 GB, Intel iGPU Vulkan and AVX2 CPU results, the model × backend compatibility matrix, and how to submit your own: [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md).
+
 ---
 
 ## Architecture & Key Optimizations
