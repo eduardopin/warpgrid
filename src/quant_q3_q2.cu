@@ -65,24 +65,28 @@ __device__ __forceinline__ float4 load_bf16x4_f32(const __nv_bfloat16* p) {
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-// Algebraically exact zero-I2F Q3/Q2 dot4 helpers (FP32 FMA rounding-equivalent within <1e-5):
-// For q in [0..7], IEEE-754 float(0x41000000 | (q << 20)) == 8.0f + q (exact value, zero I2F).
-// For q in [0..3], IEEE-754 float(0x40800000 | (q << 21)) == 4.0f + q (exact value, zero I2F).
-// The constant +8.0f / +4.0f bias is folded into the existing group-min term (mn - 8*sc / mn - 4*sc)
-// at zero extra arithmetic cost, eliminating 64 slow I2F instructions per 32-element half-group!
-__device__ __forceinline__ float q3_dot4_p8(uint32_t bgb, uint32_t hgb, float4 xv) {
-    float q0 = __uint_as_float(0x41000000u | ((bgb & 3u) << 20) | ((hgb & 1u) << 22));
-    float q1 = __uint_as_float(0x41000000u | ((bgb & 0x0Cu) << 18) | ((hgb & 2u) << 21));
-    float q2 = __uint_as_float(0x41000000u | ((bgb & 0x30u) << 16) | ((hgb & 4u) << 20));
-    float q3 = __uint_as_float(0x41000000u | ((bgb & 0xC0u) << 14) | ((hgb & 8u) << 19));
+// Zero-I2F Q3/Q2 dot4 helpers with the EXACT unbiased code q (no overflow on finite inputs):
+// For an integer q in [0..2^23), IEEE-754 float(0x4B000000 | q) == 2^23 + q exactly, so
+// `__uint_as_float(0x4B000000u | q) - 8388608.0f` is the exact float q via 1 FADD (full-rate FP32
+// pipe) instead of a quarter-rate I2F. Unlike the old biased (q + 8) * x - 8 * x fold, a zero code
+// contributes exactly 0 * x == 0 even for huge finite BF16 x (e.g. 2^126), never inf - inf = NaN.
+__device__ __forceinline__ float q_code_f32(uint32_t q) {
+    return __uint_as_float(0x4B000000u | q) - 8388608.0f;
+}
+
+__device__ __forceinline__ float q3_dot4(uint32_t bgb, uint32_t hgb, float4 xv) {
+    float q0 = q_code_f32((bgb & 3u) | ((hgb & 1u) << 2));
+    float q1 = q_code_f32(((bgb >> 2) & 3u) | ((hgb & 2u) << 1));
+    float q2 = q_code_f32(((bgb >> 4) & 3u) | (hgb & 4u));
+    float q3 = q_code_f32(((bgb >> 6) & 3u) | ((hgb & 8u) >> 1));
     return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
 }
 
-__device__ __forceinline__ float q2_dot4_p4(uint32_t bgb, float4 xv) {
-    float q0 = __uint_as_float(0x40800000u | ((bgb & 3u) << 21));
-    float q1 = __uint_as_float(0x40800000u | ((bgb & 0x0Cu) << 19));
-    float q2 = __uint_as_float(0x40800000u | ((bgb & 0x30u) << 17));
-    float q3 = __uint_as_float(0x40800000u | ((bgb & 0xC0u) << 15));
+__device__ __forceinline__ float q2_dot4(uint32_t bgb, float4 xv) {
+    float q0 = q_code_f32(bgb & 3u);
+    float q1 = q_code_f32((bgb >> 2) & 3u);
+    float q2 = q_code_f32((bgb >> 4) & 3u);
+    float q3 = q_code_f32((bgb >> 6) & 3u);
     return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
 }
 
@@ -260,13 +264,13 @@ __global__ void moe_q3_w13_kernel(
                 uint32_t hgb = (hg_bits >> (h * 16 + q * 4)) & 0xFu;
                 uint32_t hub = (hu_bits >> (h * 16 + q * 4)) & 0xFu;
 
-                qg_x += q3_dot4_p8(bgb, hgb, xv);
-                qu_x += q3_dot4_p8(bub, hub, xv);
+                qg_x += q3_dot4(bgb, hgb, xv);
+                qu_x += q3_dot4(bub, hub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
-        acc_g = fmaf(qg_x, scg, fmaf(sx, fmaf(-8.0f, scg, mng), acc_g));
-        acc_u = fmaf(qu_x, scu, fmaf(sx, fmaf(-8.0f, scu, mnu), acc_u));
+        acc_g = fmaf(qg_x, scg, fmaf(sx, mng, acc_g));
+        acc_u = fmaf(qu_x, scu, fmaf(sx, mnu, acc_u));
     }
     acc_g = warp_reduce_sum_q(acc_g);
     acc_u = warp_reduce_sum_q(acc_u);
@@ -325,11 +329,11 @@ __global__ void moe_q3_w2_kernel(
                     float4 av = ar4[hg * 8 + h * 4 + q];
                     uint32_t b = (pw >> (q * 8)) & 0xFFu;
                     uint32_t hb = (hw >> (h * 16 + q * 4)) & 0xFu;
-                    qa += q3_dot4_p8(b, hb, av);
+                    qa += q3_dot4(b, hb, av);
                     sa += (av.x + av.y + av.z + av.w);
                 }
             }
-            acc = fmaf(qa, sc, fmaf(sa, fmaf(-8.0f, sc, mn), acc));
+            acc = fmaf(qa, sc, fmaf(sa, mn, acc));
         }
         acc = warp_reduce_sum_q(acc);
         if (lane == 0) total += acc;
@@ -390,13 +394,13 @@ __global__ void moe_q2_w13_kernel(
                 float4 xv = load_bf16x4_f32(xr + (hg * 32 + h * 16 + q * 4));
                 uint32_t bgb = (pg >> (q * 8)) & 0xFFu;
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
-                qg_x += q2_dot4_p4(bgb, xv);
-                qu_x += q2_dot4_p4(bub, xv);
+                qg_x += q2_dot4(bgb, xv);
+                qu_x += q2_dot4(bub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
-        acc_g = fmaf(qg_x, scg, fmaf(sx, fmaf(-4.0f, scg, mng), acc_g));
-        acc_u = fmaf(qu_x, scu, fmaf(sx, fmaf(-4.0f, scu, mnu), acc_u));
+        acc_g = fmaf(qg_x, scg, fmaf(sx, mng, acc_g));
+        acc_u = fmaf(qu_x, scu, fmaf(sx, mnu, acc_u));
     }
     acc_g = warp_reduce_sum_q(acc_g);
     acc_u = warp_reduce_sum_q(acc_u);
@@ -450,11 +454,11 @@ __global__ void moe_q2_w2_kernel(
                 for (int q = 0; q < 4; ++q) {
                     float4 av = ar4[hg * 8 + h * 4 + q];
                     uint32_t b = (pw >> (q * 8)) & 0xFFu;
-                    qa += q2_dot4_p4(b, av);
+                    qa += q2_dot4(b, av);
                     sa += (av.x + av.y + av.z + av.w);
                 }
             }
-            acc = fmaf(qa, sc, fmaf(sa, fmaf(-4.0f, sc, mn), acc));
+            acc = fmaf(qa, sc, fmaf(sa, mn, acc));
         }
         acc = warp_reduce_sum_q(acc);
         if (lane == 0) total += acc;
@@ -525,13 +529,13 @@ __global__ void moe_single_q3_w13_kernel(
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
                 uint32_t hgb = (hg_bits >> (h * 16 + q * 4)) & 0xFu;
                 uint32_t hub = (hu_bits >> (h * 16 + q * 4)) & 0xFu;
-                qg_x += q3_dot4_p8(bgb, hgb, xv);
-                qu_x += q3_dot4_p8(bub, hub, xv);
+                qg_x += q3_dot4(bgb, hgb, xv);
+                qu_x += q3_dot4(bub, hub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
-        acc_g = fmaf(qg_x, scg, fmaf(sx, fmaf(-8.0f, scg, mng), acc_g));
-        acc_u = fmaf(qu_x, scu, fmaf(sx, fmaf(-8.0f, scu, mnu), acc_u));
+        acc_g = fmaf(qg_x, scg, fmaf(sx, mng, acc_g));
+        acc_u = fmaf(qu_x, scu, fmaf(sx, mnu, acc_u));
     }
     acc_g = warp_reduce_sum_q(acc_g);
     acc_u = warp_reduce_sum_q(acc_u);
@@ -587,11 +591,11 @@ __global__ void moe_single_q3_w2_kernel(
                 float4 av = ar4[hg * 8 + h * 4 + q];
                 uint32_t b = (pw >> (q * 8)) & 0xFFu;
                 uint32_t hb = (hw >> (h * 16 + q * 4)) & 0xFu;
-                qa += q3_dot4_p8(b, hb, av);
+                qa += q3_dot4(b, hb, av);
                 sa += (av.x + av.y + av.z + av.w);
             }
         }
-        acc = fmaf(qa, sc, fmaf(sa, fmaf(-8.0f, sc, mn), acc));
+        acc = fmaf(qa, sc, fmaf(sa, mn, acc));
     }
     acc = warp_reduce_sum_q(acc);
     if (lane == 0) atomicAdd(&out_fp32[(int64_t)t * D + d], acc);
@@ -648,13 +652,13 @@ __global__ void moe_single_q2_w13_kernel(
                 float4 xv = load_bf16x4_f32(xr + (hg * 32 + h * 16 + q * 4));
                 uint32_t bgb = (pg >> (q * 8)) & 0xFFu;
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
-                qg_x += q2_dot4_p4(bgb, xv);
-                qu_x += q2_dot4_p4(bub, xv);
+                qg_x += q2_dot4(bgb, xv);
+                qu_x += q2_dot4(bub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
-        acc_g = fmaf(qg_x, scg, fmaf(sx, fmaf(-4.0f, scg, mng), acc_g));
-        acc_u = fmaf(qu_x, scu, fmaf(sx, fmaf(-4.0f, scu, mnu), acc_u));
+        acc_g = fmaf(qg_x, scg, fmaf(sx, mng, acc_g));
+        acc_u = fmaf(qu_x, scu, fmaf(sx, mnu, acc_u));
     }
     acc_g = warp_reduce_sum_q(acc_g);
     acc_u = warp_reduce_sum_q(acc_u);
@@ -705,11 +709,11 @@ __global__ void moe_single_q2_w2_kernel(
             for (int q = 0; q < 4; ++q) {
                 float4 av = ar4[hg * 8 + h * 4 + q];
                 uint32_t b = (pw >> (q * 8)) & 0xFFu;
-                qa += q2_dot4_p4(b, av);
+                qa += q2_dot4(b, av);
                 sa += (av.x + av.y + av.z + av.w);
             }
         }
-        acc = fmaf(qa, sc, fmaf(sa, fmaf(-4.0f, sc, mn), acc));
+        acc = fmaf(qa, sc, fmaf(sa, mn, acc));
     }
     acc = warp_reduce_sum_q(acc);
     if (lane == 0) atomicAdd(&out_fp32[(int64_t)t * D + d], acc);

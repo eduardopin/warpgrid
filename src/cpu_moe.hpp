@@ -186,16 +186,40 @@ inline __m256i unpack_16x1b_bit4_i16(uint16_t hi16, __m256i bitmask16, __m256i f
     return _mm256_and_si256(hit, four16);
 }
 
+// Exact FP32 sum_i q_i * x_i over one 64-element Q3_G64 / Q2_G64 group. Only used for the rare
+// activation groups that quantize_act_g64_i16 flags (x_sc64[g] < 0) because INT16 cannot hold them
+// without losing signal (e.g. one 2^24 outlier next to 63 ones).
+inline float group_qdot_q3_f32(const uint8_t* lp, const uint8_t* hp, const float* xp) {
+    float qx = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t q = ((static_cast<uint32_t>(lp[i >> 2]) >> ((i & 3) * 2)) & 3u)
+                         | (((static_cast<uint32_t>(hp[i >> 3]) >> (i & 7)) & 1u) << 2);
+        qx = std::fma(static_cast<float>(q), xp[i], qx);
+    }
+    return qx;
+}
+
+inline float group_qdot_q2_f32(const uint8_t* lp, const float* xp) {
+    float qx = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t q = (static_cast<uint32_t>(lp[i >> 2]) >> ((i & 3) * 2)) & 3u;
+        qx = std::fma(static_cast<float>(q), xp[i], qx);
+    }
+    return qx;
+}
+
 // Integer-inner-loop AVX2 VPMADDWD Q3_G64 2-row dot product (ZERO floats inside the 64-elem group!).
 // Uses symmetric per-group-64 INT16 activations xq_i16 in [-32767..32767] with scale x_sc64[g],
 // and exact FP32 x_grp_sum[g] for the min-offset term:
 //   - Max partial = 7 * 32767 * 64 = 14.68M << 2^31 (100% overflow-free in int32)
 //   - 15-bit integer fidelity (~1.5e-5 max err vs FP32, >200x tighter than INT8, zero quality loss)
 //   - Deferred horizontal sum (1x hsum256_ps per row) + cache-line-stride prefetch for dual-channel RAM.
+//   - Groups flagged by quantize_act_g64_i16 (x_sc64[g] < 0) take the exact FP32 path on `x`
+//     (1 predicted-not-taken branch per 64 weights on normal activations).
 inline void dot_q3_rows2_i16(
     const uint8_t* lo0, const uint8_t* hi0, const uint16_t* sc0, const uint16_t* mn0,
     const uint8_t* lo1, const uint8_t* hi1, const uint16_t* sc1, const uint16_t* mn1,
-    const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
+    const float* x, const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
     float& out0, float& out1)
 {
     const int n_grp = K >> 6;
@@ -216,6 +240,16 @@ inline void dot_q3_rows2_i16(
             _mm_prefetch(reinterpret_cast<const char*>(lo1 + (g + 8) * 16), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(hi0 + (g + 8) * 8), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(hi1 + (g + 8) * 8), _MM_HINT_T0);
+        }
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
+        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
+        if (__builtin_expect(xsc < 0.0f, 0)) {
+            const float* xf = x + g * 64;
+            macc0 = std::fma(group_qdot_q3_f32(lo0 + g * 16, hi0 + g * 8, xf), fp16_to_f32(sc0[g]), macc0);
+            macc1 = std::fma(group_qdot_q3_f32(lo1 + g * 16, hi1 + g * 8, xf), fp16_to_f32(sc1[g]), macc1);
+            continue;
         }
         const int16_t* xp = xq + g * 64;
         const uint8_t* lp0 = lo0 + g * 16;
@@ -243,12 +277,8 @@ inline void dot_q3_rows2_i16(
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(q1, vx));
         }
 
-        const float xsc = x_sc64[g];
-        const float xsum = x_grp_sum[g];
         vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
         vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(fp16_to_f32(sc1[g]) * xsc), vacc1);
-        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
-        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
     }
     out0 = hsum256_ps(vacc0) + macc0;
     out1 = hsum256_ps(vacc1) + macc1;
@@ -258,7 +288,7 @@ inline void dot_q3_rows2_i16(
 inline void dot_q2_rows2_i16(
     const uint8_t* lo0, const uint16_t* sc0, const uint16_t* mn0,
     const uint8_t* lo1, const uint16_t* sc1, const uint16_t* mn1,
-    const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
+    const float* x, const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
     float& out0, float& out1)
 {
     const int n_grp = K >> 6;
@@ -275,6 +305,16 @@ inline void dot_q2_rows2_i16(
             _mm_prefetch(reinterpret_cast<const char*>(lo0 + (g + 8) * 16), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(lo1 + (g + 8) * 16), _MM_HINT_T0);
         }
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
+        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
+        if (__builtin_expect(xsc < 0.0f, 0)) {
+            const float* xf = x + g * 64;
+            macc0 = std::fma(group_qdot_q2_f32(lo0 + g * 16, xf), fp16_to_f32(sc0[g]), macc0);
+            macc1 = std::fma(group_qdot_q2_f32(lo1 + g * 16, xf), fp16_to_f32(sc1[g]), macc1);
+            continue;
+        }
         const int16_t* xp = xq + g * 64;
         const uint8_t* lp0 = lo0 + g * 16;
         const uint8_t* lp1 = lo1 + g * 16;
@@ -290,37 +330,159 @@ inline void dot_q2_rows2_i16(
             s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(unpack_16x2b_i16(l1, shuf4, mul_sh, mask3), vx));
         }
 
-        const float xsc = x_sc64[g];
-        const float xsum = x_grp_sum[g];
         vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
         vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(fp16_to_f32(sc1[g]) * xsc), vacc1);
-        macc0 = std::fma(xsum, fp16_to_f32(mn0[g]), macc0);
-        macc1 = std::fma(xsum, fp16_to_f32(mn1[g]), macc1);
     }
     out0 = hsum256_ps(vacc0) + macc0;
     out1 = hsum256_ps(vacc1) + macc1;
 }
 #endif
 
-// Quantize FP32 activation [K] -> symmetric per-group-64 INT16 [-32767..32767] for VPMADDWD Q3/Q2
+// Quantize FP32 activation [K] -> symmetric per-group-64 INT16 [-32767..32767] for VPMADDWD Q3/Q2.
+//
+// Outlier guard (zero quality loss): a per-group amax scale lets one extreme element wipe out the
+// rest of its group (x = [2^24, 1, ..., 1] quantizes to [32767, 0, ..., 0]). The weights are unknown
+// here and may put code 0 on the outlier, so the INT16 rounding error must stay small against the
+// group *without* its outliers. A group keeps the INT16 fast path only if
+//     sum_i |x_i - xq_i * sc|  <=  2^-10 * (L1 of the group minus its kOutlierTop largest |x_i|),
+// i.e. below half the BF16 representation error of the non-outlier signal (robust to up to
+// kOutlierTop extreme outliers per group). Otherwise, or for non-finite input, x_sc64[g] = -1 and the
+// dot kernels compute that group exactly in FP32. Normal activations pass the cheap O(64) bound
+// (top-k mass <= kOutlierTop * amax) with a ~30x margin; only failing groups run the exact top-k.
 inline void quantize_act_g64_i16(const float* x, int K, int16_t* xq, float* x_sc64) {
+    constexpr int kOutlierTop = 8;
+    constexpr float kResidTol = 1.0f / 1024.0f;
     const int n_grp = K >> 6;
     for (int g = 0; g < n_grp; ++g) {
         const float* xp = x + g * 64;
+        int16_t* qp = xq + g * 64;
         float amax = 0.0f;
+        float l1 = 0.0f;
+        bool finite = true;
         for (int i = 0; i < 64; ++i) {
-            float a = std::fabs(xp[i]);
+            const float a = std::fabs(xp[i]);
+            finite = finite && std::isfinite(a);
+            l1 += a;
             if (a > amax) amax = a;
         }
-        float sc = (amax > 1e-12f) ? (amax / 32767.0f) : 0.0f;
-        float inv = (amax > 1e-12f) ? (32767.0f / amax) : 0.0f;
-        x_sc64[g] = sc;
-        int16_t* qp = xq + g * 64;
+        if (!finite) {
+            std::memset(qp, 0, 64 * sizeof(int16_t));
+            x_sc64[g] = -1.0f;
+            continue;
+        }
+        const float sc = (amax > 1e-12f) ? (amax / 32767.0f) : 0.0f;
+        const float inv = (amax > 1e-12f) ? (32767.0f / amax) : 0.0f;
+        float resid = 0.0f;
         for (int i = 0; i < 64; ++i) {
-            int q = static_cast<int>(std::lrintf(xp[i] * inv));
-            qp[i] = static_cast<int16_t>(std::clamp(q, -32767, 32767));
+            const int q = std::clamp(static_cast<int>(std::lrintf(xp[i] * inv)), -32767, 32767);
+            qp[i] = static_cast<int16_t>(q);
+            resid += std::fabs(xp[i] - static_cast<float>(q) * sc);
+        }
+        bool use_fp32 = false;
+        if (resid > 0.0f && resid > kResidTol * (l1 - kOutlierTop * amax)) {
+            float ax[64];
+            for (int i = 0; i < 64; ++i) ax[i] = std::fabs(xp[i]);
+            std::nth_element(ax, ax + (64 - kOutlierTop), ax + 64);
+            float tail = 0.0f;
+            for (int i = 0; i < 64 - kOutlierTop; ++i) tail += ax[i];
+            use_fp32 = resid > kResidTol * tail;
+        }
+        x_sc64[g] = use_fp32 ? -1.0f : sc;
+    }
+}
+
+// Parse a Linux sysfs cpulist ("0-3,8,10-11") into sorted CPU ids. Malformed input -> empty.
+inline std::vector<int> parse_cpulist(const std::string& s) {
+    std::vector<int> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || s[i] == '\n')) ++i;
+        if (i >= s.size()) break;
+        char* endp = nullptr;
+        long a = std::strtol(s.c_str() + i, &endp, 10);
+        size_t j = static_cast<size_t>(endp - s.c_str());
+        if (j == i || a < 0) return {};
+        long b = a;
+        if (j < s.size() && s[j] == '-') {
+            const char* bstart = s.c_str() + j + 1;
+            b = std::strtol(bstart, &endp, 10);
+            if (endp == bstart || b < a) return {};
+            j = static_cast<size_t>(endp - s.c_str());
+        }
+        if (b - a > 65536) return {};
+        for (long c = a; c <= b; ++c) out.push_back(static_cast<int>(c));
+        i = j;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// One allowed, online logical CPU as read from /sys/devices/system/cpu/cpuN.
+struct CpuTopoEntry {
+    int cpu_id = -1;
+    int pkg = 0;          // topology/physical_package_id (0 when absent)
+    int core = -1;        // topology/core_id, -1 when absent
+    int max_khz = 0;      // cpufreq/cpuinfo_max_freq, 0 when absent
+    int sibling_min = -1; // lowest CPU in topology/thread_siblings_list, -1 when absent
+};
+
+struct PCoreSelection {
+    std::vector<int> cpus;  // logical CPUs on the selected P-cores (SMT siblings included), sorted
+    int num_physical = 0;   // physical P-core count (worker thread count)
+};
+
+// Pure topology policy (unit-testable, no sysfs access):
+//  (a) cpuinfo_max_freq present: P-cores = CPUs within 90% of the highest max frequency;
+//  (b) otherwise, the Intel hybrid P-core list (/sys/devices/cpu_core/cpus) when present;
+//  (c) otherwise every allowed CPU (no way to tell E-cores apart).
+// Physical cores are counted by thread_siblings_list, else (package_id, core_id). With no SMT
+// metadata at all the count is capped to max(1, n / 2) so SMT threads are never mistaken for cores.
+inline PCoreSelection select_physical_p_cores_from_topology(
+    const std::vector<CpuTopoEntry>& all, const std::vector<int>& hybrid_p_cpus)
+{
+    PCoreSelection out;
+    if (all.empty()) return out;
+    int global_max = 0;
+    for (const auto& e : all) global_max = std::max(global_max, e.max_khz);
+
+    std::vector<const CpuTopoEntry*> sel;
+    if (global_max > 0) {
+        for (const auto& e : all) {
+            if (e.max_khz <= 0 || e.max_khz >= (global_max * 9) / 10) sel.push_back(&e);
+        }
+    } else if (!hybrid_p_cpus.empty()) {
+        for (const auto& e : all) {
+            if (std::binary_search(hybrid_p_cpus.begin(), hybrid_p_cpus.end(), e.cpu_id)) sel.push_back(&e);
         }
     }
+    if (sel.empty()) {
+        for (const auto& e : all) sel.push_back(&e);
+    }
+
+    bool have_siblings = true;
+    bool have_core_id = true;
+    for (const auto* e : sel) {
+        out.cpus.push_back(e->cpu_id);
+        have_siblings = have_siblings && e->sibling_min >= 0;
+        have_core_id = have_core_id && e->core >= 0;
+    }
+    std::sort(out.cpus.begin(), out.cpus.end());
+    out.cpus.erase(std::unique(out.cpus.begin(), out.cpus.end()), out.cpus.end());
+
+    if (have_siblings || have_core_id) {
+        std::vector<std::pair<int, int>> phys;
+        phys.reserve(sel.size());
+        for (const auto* e : sel) {
+            phys.emplace_back(e->pkg, have_siblings ? e->sibling_min : e->core);
+        }
+        std::sort(phys.begin(), phys.end());
+        phys.erase(std::unique(phys.begin(), phys.end()), phys.end());
+        out.num_physical = static_cast<int>(phys.size());
+    } else {
+        out.num_physical = std::max(1, static_cast<int>(out.cpus.size()) / 2);
+    }
+    return out;
 }
 
 // Detect P-core topology permitted by the process cpuset (sched_getaffinity) on Linux:
@@ -340,8 +502,13 @@ inline int detect_p_core_topology(std::vector<int>& p_core_cpus) {
         if (f >> v) return v;
         return def;
     };
-    struct CoreEntry { int cpu_id; int pkg; int core; int max_khz; };
-    std::vector<CoreEntry> all;
+    auto read_str = [](const std::string& p) -> std::string {
+        std::ifstream f(p);
+        std::string v;
+        std::getline(f, v);
+        return v;
+    };
+    std::vector<CpuTopoEntry> all;
     DIR* dir = opendir("/sys/devices/system/cpu");
     if (dir) {
         while (dirent* ent = readdir(dir)) {
@@ -352,26 +519,21 @@ inline int detect_p_core_topology(std::vector<int>& p_core_cpus) {
             if (have_allowed && !CPU_ISSET(static_cast<int>(cid), &allowed)) continue;
             std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name;
             if (read_int(base + "/online", 1) == 0) continue;
-            int pkg = read_int(base + "/topology/physical_package_id", 0);
-            int core = read_int(base + "/topology/core_id", static_cast<int>(cid));
-            int fmax = read_int(base + "/cpufreq/cpuinfo_max_freq", 0);
-            all.push_back({static_cast<int>(cid), pkg, core, fmax});
+            CpuTopoEntry e;
+            e.cpu_id = static_cast<int>(cid);
+            e.pkg = read_int(base + "/topology/physical_package_id", 0);
+            e.core = read_int(base + "/topology/core_id", -1);
+            e.max_khz = read_int(base + "/cpufreq/cpuinfo_max_freq", 0);
+            const std::vector<int> sib = parse_cpulist(read_str(base + "/topology/thread_siblings_list"));
+            e.sibling_min = sib.empty() ? -1 : sib.front();
+            all.push_back(e);
         }
         closedir(dir);
     }
-    int global_max = 0;
-    for (const auto& e : all) {
-        if (e.max_khz > global_max) global_max = e.max_khz;
-    }
-    std::map<std::pair<int, int>, bool> phys_seen;
-    for (const auto& e : all) {
-        if (global_max <= 0 || e.max_khz <= 0 || e.max_khz >= (global_max * 9) / 10) {
-            p_core_cpus.push_back(e.cpu_id);
-            phys_seen[std::make_pair(e.pkg, e.core)] = true;
-        }
-    }
-    std::sort(p_core_cpus.begin(), p_core_cpus.end());
-    num_phys_p_cores = static_cast<int>(phys_seen.size());
+    const PCoreSelection selp = select_physical_p_cores_from_topology(
+        all, parse_cpulist(read_str("/sys/devices/cpu_core/cpus")));
+    p_core_cpus = selp.cpus;
+    num_phys_p_cores = selp.num_physical;
 #endif
     return num_phys_p_cores;
 }
@@ -810,7 +972,7 @@ class CpuMoeExecutor {
                                 cpu_detail::dot_q3_rows2_i16(
                                     w.w13_a + rg * lo_D, w.w13_b + rg * hi_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
                                     w.w13_a + ru * lo_D, w.w13_b + ru * hi_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
-                                    it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                    xm, it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
                                 break;
                             }
 #endif
@@ -825,7 +987,7 @@ class CpuMoeExecutor {
                                 cpu_detail::dot_q2_rows2_i16(
                                     w.w13_a + rg * lo_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
                                     w.w13_a + ru * lo_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
-                                    it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                    xm, it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
                                 break;
                             }
 #endif
@@ -882,7 +1044,7 @@ class CpuMoeExecutor {
                                 cpu_detail::dot_q3_rows2_i16(
                                     w.w2_a + r0 * lo_I, w.w2_b + r0 * hi_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
                                     w.w2_a + r1 * lo_I, w.w2_b + r1 * hi_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
-                                    it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                    am, it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
                                 break;
                             }
 #endif
@@ -897,7 +1059,7 @@ class CpuMoeExecutor {
                                 cpu_detail::dot_q2_rows2_i16(
                                     w.w2_a + r0 * lo_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
                                     w.w2_a + r1 * lo_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
-                                    it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                    am, it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
                                 break;
                             }
 #endif
