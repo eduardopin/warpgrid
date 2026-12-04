@@ -1,0 +1,1343 @@
+// WarpGrid portable Vulkan backend: self-contained SPIR-V 1.0 builder (pure C++20, header-only).
+//
+// Builds every compute shader of the backend at runtime, in well under a millisecond, with no
+// glslc/glslang/shaderc/spirv-tools and no build-time code generation. The output is plain
+// SPIR-V 1.0 Core (Shader capability, Uniform+BufferBlock storage buffers, PushConstant blocks,
+// Workgroup shared memory, GLSL.std.450), so the same words run on every Vulkan 1.1+ driver:
+// Intel ANV (UHD/Iris Xe/Arc), AMD RADV, NVIDIA, Apple MoltenVK and Mesa Lavapipe. No extension
+// and no optional feature is required (fp16 GGUF scales are read with GLSL.std.450
+// UnpackHalf2x16 from 32-bit words; no Float16/Int8/8-bit-storage capability).
+//
+// Kernels (all workgroups are kLocalSize x 1 x 1 invocations, 128 = the Vulkan guaranteed minimum
+// of maxComputeWorkGroupInvocations):
+//   rmsnorm_f32      y[r,i] = x[r,i] * rsqrt(mean(x[r,:]^2) + eps) * w[i]   (1 workgroup / row)
+//   silu_mul_f32     out[i] = gate[i] / (1 + exp(-gate[i])) * up[i]
+//   rope_f32         NeoX rotary embedding in place over (num_heads, head_dim); host-supplied double
+//                    inv_freq as fp32 hi/lo, double-float angle, Cody-Waite reduction
+//   gemv_f32         y[m] (+)= dot(W[m,:], x)  (vec4 loads, 1 workgroup / row, shared reduction)
+//   gemv_q4_0        Q4_0 repacked with an f32 scale: 20-byte block = f32 d + 16 nibble bytes
+//   softmax_f32      row-wise numerically stable softmax
+//   attn_decode_f32  single-token GQA decode attention with online (flash-decoding) softmax
+//   gemv_q4_0_gguf   native GGUF/ggml Q4_0: 18-byte block = fp16 d + 16 nibble bytes (mmap'd tensor)
+//   gemv_q4_1_gguf   native GGUF/ggml Q4_1: 20-byte block = fp16 d + fp16 m + 16 nibble bytes
+// The three Q4 GEMVs share the row-tiled layout: kQ4_0RowsPerGroup rows per workgroup, 2 lanes per
+// block, x loaded once per block and reused from registers for every row, 2-stage shared reduction.
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace warpgrid::vulkan::spirv {
+
+inline constexpr uint32_t kLocalSize = 128;
+inline constexpr uint32_t kAttnMaxHeadDim = 2 * kLocalSize;
+inline constexpr uint32_t kRopeMaxPos = 1u << 21;     // k = pos / 2pi < 2^19 keeps the reduction exact
+inline constexpr uint32_t kQ4_0BlockElems = 32;
+inline constexpr uint32_t kQ4_0BlockWords = 5;        // repacked Q4_0: f32 scale + 4 words of 8 nibbles
+inline constexpr uint32_t kQ4_0RowsPerGroup = 8;      // Q4 GEMV output rows per workgroup (power of two)
+inline constexpr uint32_t kQ4LanesPerBlock = 2;       // Q4 GEMV lanes per block (1, 2 or 4)
+inline constexpr uint32_t kGgufQ4_0BlockBytes = 18;   // ggml block_q4_0: fp16 d, qs[16]
+inline constexpr uint32_t kGgufQ4_1BlockBytes = 20;   // ggml block_q4_1: fp16 d, fp16 m, qs[16]
+
+// ---------------------------------------------------------------------------
+// SPIR-V enums (only what we use). Values from the SPIR-V 1.0 unified spec.
+// ---------------------------------------------------------------------------
+inline constexpr uint32_t kMagic = 0x07230203u;
+inline constexpr uint32_t kVersion1_0 = 0x00010000u;
+
+namespace op {
+enum : uint32_t {
+    Name = 5, MemberName = 6, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
+    ExecutionMode = 16, Capability = 17, TypeVoid = 19, TypeBool = 20, TypeInt = 21, TypeFloat = 22,
+    TypeVector = 23, TypeArray = 28, TypeRuntimeArray = 29, TypeStruct = 30, TypePointer = 32,
+    TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42, Constant = 43, ConstantComposite = 44,
+    Function = 54, FunctionEnd = 56, Variable = 59, Load = 61, Store = 62, AccessChain = 65, Decorate = 71,
+    MemberDecorate = 72, CompositeConstruct = 80, CompositeExtract = 81, ConvertUToF = 112, Bitcast = 124,
+    FNegate = 127, IAdd = 128, FAdd = 129, ISub = 130, FSub = 131, IMul = 132, FMul = 133, UDiv = 134,
+    FDiv = 136, UMod = 137, VectorTimesScalar = 142, Dot = 148, LogicalOr = 166, LogicalAnd = 167,
+    LogicalNot = 168, Select = 169, IEqual = 170, INotEqual = 171, UGreaterThan = 172,
+    UGreaterThanEqual = 174, ULessThan = 176, ULessThanEqual = 178, FOrdLessThan = 184,
+    FOrdGreaterThan = 186, ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197,
+    BitwiseAnd = 199, ControlBarrier = 224, LoopMerge = 246, SelectionMerge = 247, Label = 248,
+    Branch = 249, BranchConditional = 250, Return = 253,
+};
+}  // namespace op
+
+namespace sc {  // storage classes
+enum : uint32_t { Input = 1, Uniform = 2, Workgroup = 4, Function = 7, PushConstant = 9 };
+}
+namespace dec {  // decorations
+enum : uint32_t {
+    Block = 2, BufferBlock = 3, ArrayStride = 6, BuiltIn = 11, NonWritable = 24, Binding = 33,
+    DescriptorSet = 34, Offset = 35, NoContraction = 42,
+};
+}
+namespace builtin {
+enum : uint32_t { NumWorkgroups = 24, WorkgroupId = 26, LocalInvocationId = 27, GlobalInvocationId = 28 };
+}
+namespace glsl {  // GLSL.std.450 extended instruction numbers
+enum : uint32_t {
+    Floor = 8, Sin = 13, Cos = 14, Exp = 27, InverseSqrt = 32, FMin = 37, UMin = 38, FMax = 40, UMax = 41,
+    Fma = 50, UnpackHalf2x16 = 62,
+};
+}
+inline constexpr uint32_t kExecModelGLCompute = 5;
+inline constexpr uint32_t kExecModeLocalSize = 17;
+inline constexpr uint32_t kScopeWorkgroup = 2;
+inline constexpr uint32_t kSemAcqRelWorkgroup = 0x8 | 0x100;  // AcquireRelease | WorkgroupMemory
+
+// ---------------------------------------------------------------------------
+// Typed SSA value DSL
+// ---------------------------------------------------------------------------
+enum class Ty : uint8_t { Void, Bool, U32, F32, V2F, V3U, V4U, V4F, Count };
+
+inline constexpr Ty base_of(Ty t) {
+    return t == Ty::V3U || t == Ty::V4U ? Ty::U32 : t == Ty::V2F || t == Ty::V4F ? Ty::F32 : t;
+}
+inline constexpr uint32_t lanes_of(Ty t) {
+    return t == Ty::V2F ? 2 : t == Ty::V3U ? 3 : t == Ty::V4U || t == Ty::V4F ? 4 : 1;
+}
+
+class Module;
+
+struct Val {
+    Module* m = nullptr;
+    uint32_t id = 0;
+    Ty t = Ty::Void;
+    Val operator[](uint32_t i) const;  // OpCompositeExtract
+};
+
+struct Ptr {
+    uint32_t id;
+    Ty t;
+};
+
+// A u32 operand that is either an SSA value or a literal (materialised as a constant when used).
+struct U {
+    U(Val v) : v(v), is_val(true) {}  // NOLINT(google-explicit-constructor)
+    U(uint32_t l) : lit(l) {}          // NOLINT(google-explicit-constructor)
+    Val v{};
+    uint32_t lit = 0;
+    bool is_val = false;
+};
+
+class Var {
+public:
+    Var(Module* m, Ptr p) : m_(m), p_(p) {}
+    Val get() const;
+    void set(Val v) const;
+    void set(double lit) const;
+
+private:
+    Module* m_;
+    Ptr p_;
+};
+
+class Buffer {
+public:
+    Buffer(Module* m, uint32_t var, Ty t) : m_(m), var_(var), t_(t) {}
+    Ptr operator[](Val idx) const;
+    Ptr operator[](uint32_t idx) const;
+
+private:
+    Module* m_;
+    uint32_t var_;
+    Ty t_;
+};
+
+class Shared {
+public:
+    Shared(Module* m, uint32_t var, Ty t) : m_(m), var_(var), t_(t) {}
+    Ptr operator[](Val idx) const;
+    Ptr operator[](uint32_t idx) const;
+
+private:
+    Module* m_;
+    uint32_t var_;
+    Ty t_;
+};
+
+struct PushField {
+    const char* name;
+    Ty t;
+};
+
+// ---------------------------------------------------------------------------
+// Module builder (one GLCompute entry point "main" per module)
+// ---------------------------------------------------------------------------
+class Module {
+public:
+    explicit Module(const char* name, uint32_t local_x = kLocalSize) : name_(name), local_x_(local_x) {
+        for (auto& s : {&debug_, &annot_, &globals_, &fvars_, &body_}) s->reserve(512);
+        body_.reserve(4096);
+        glsl_ = new_id();
+        void_ = type_id(Ty::Void);
+        fn_type_ = new_id();
+        inst(globals_, op::TypeFunction, {fn_type_, void_});
+        main_ = new_id();
+        inst_str(debug_, op::Name, {main_}, "main");
+        entry_label_ = new_id();
+    }
+    Module(const Module&) = delete;
+    Module& operator=(const Module&) = delete;
+
+    const char* name() const { return name_; }
+    uint32_t num_bindings() const { return num_bindings_; }
+    uint32_t push_bytes() const { return push_bytes_; }
+
+    // ---- ids / types ----------------------------------------------------------
+    uint32_t new_id() { return bound_++; }
+
+    uint32_t type_id(Ty t) {
+        uint32_t& slot = types_[static_cast<int>(t)];
+        if (slot) return slot;
+        switch (t) {
+            case Ty::Void: slot = new_id(); inst(globals_, op::TypeVoid, {slot}); break;
+            case Ty::Bool: slot = new_id(); inst(globals_, op::TypeBool, {slot}); break;
+            case Ty::U32: slot = new_id(); inst(globals_, op::TypeInt, {slot, 32, 0}); break;
+            case Ty::F32: slot = new_id(); inst(globals_, op::TypeFloat, {slot, 32}); break;
+            default: {
+                const uint32_t comp = type_id(base_of(t));
+                slot = new_id();
+                inst(globals_, op::TypeVector, {slot, comp, lanes_of(t)});
+            }
+        }
+        return slot;
+    }
+
+    uint32_t ptr_type(uint32_t storage, uint32_t type) {
+        const uint64_t key = (static_cast<uint64_t>(storage) << 32) | type;
+        auto it = ptr_types_.find(key);
+        if (it != ptr_types_.end()) return it->second;
+        const uint32_t id = new_id();
+        inst(globals_, op::TypePointer, {id, storage, type});
+        ptr_types_.emplace(key, id);
+        return id;
+    }
+
+    Val cu(uint32_t v) {  // u32 constant
+        return constant(Ty::U32, {static_cast<double>(v), 0, 0, 0});
+    }
+    Val cf(double v) {  // f32 constant (keyed on the double literal, rounded to fp32 when emitted)
+        return constant(Ty::F32, {v, 0, 0, 0});
+    }
+    Val cvec(Ty t, std::array<double, 4> v) { return constant(t, v); }
+    Val lit(Ty t, double v) {
+        if (t == Ty::U32) return cu(static_cast<uint32_t>(v));
+        if (t == Ty::F32) return cf(v);
+        throw std::logic_error(std::string(name_) + ": no scalar literal for vector type");
+    }
+    Val as_u32(const U& u) { return u.is_val ? u.v : cu(u.lit); }
+
+    // ---- emission -------------------------------------------------------------
+    void emit(std::initializer_list<uint32_t> w, uint32_t opc) {
+        if (terminated_) throw std::logic_error(std::string(name_) + ": emitting into a terminated block");
+        inst(body_, opc, w);
+    }
+
+    Val op(uint32_t opc, Ty t, std::initializer_list<Val> args) {
+        const uint32_t rid = new_id();
+        const uint32_t tid = type_id(t);
+        if (terminated_) throw std::logic_error(std::string(name_) + ": emitting into a terminated block");
+        body_.push_back(((3u + static_cast<uint32_t>(args.size())) << 16) | opc);
+        body_.push_back(tid);
+        body_.push_back(rid);
+        for (const Val& a : args) body_.push_back(a.id);
+        if (exact_ && (opc == op::FAdd || opc == op::FSub || opc == op::FMul || opc == op::FNegate))
+            inst(annot_, op::Decorate, {rid, dec::NoContraction});
+        return {this, rid, t};
+    }
+
+    Val extract(Val v, uint32_t i) {
+        if (i >= lanes_of(v.t) || lanes_of(v.t) < 2) throw std::logic_error(std::string(name_) + ": bad extract");
+        const uint32_t rid = new_id();
+        emit({type_id(base_of(v.t)), rid, v.id, i}, op::CompositeExtract);
+        return {this, rid, base_of(v.t)};
+    }
+
+    Val ext(uint32_t inst_no, Ty t, std::initializer_list<Val> args) {
+        const uint32_t rid = new_id();
+        const uint32_t tid = type_id(t);
+        if (terminated_) throw std::logic_error(std::string(name_) + ": emitting into a terminated block");
+        body_.push_back(((5u + static_cast<uint32_t>(args.size())) << 16) | op::ExtInst);
+        body_.push_back(tid);
+        body_.push_back(rid);
+        body_.push_back(glsl_);
+        body_.push_back(inst_no);
+        for (const Val& a : args) body_.push_back(a.id);
+        return {this, rid, t};
+    }
+
+    // GLSL `precise`: forbid the driver from fusing mul+add into fma or reassociating
+    // (needed for error-free transformations: Dekker TwoProduct, Cody-Waite).
+    template <class F>
+    void no_contraction(F&& body) {
+        const bool prev = exact_;
+        exact_ = true;
+        body();
+        exact_ = prev;
+    }
+
+    void label(uint32_t lid) {
+        inst(body_, op::Label, {lid});
+        terminated_ = false;
+    }
+    void branch(uint32_t target) {
+        emit({target}, op::Branch);
+        terminated_ = true;
+    }
+    void branch_cond(Val cond, uint32_t t, uint32_t f) {
+        if (cond.t != Ty::Bool) throw std::logic_error(std::string(name_) + ": branch on non-bool");
+        emit({cond.id, t, f}, op::BranchConditional);
+        terminated_ = true;
+    }
+
+    // ---- memory ---------------------------------------------------------------
+    Ptr access_chain(uint32_t base, uint32_t storage, Ty t, std::initializer_list<Val> idxs) {
+        const uint32_t rid = new_id();
+        const uint32_t pt = ptr_type(storage, type_id(t));
+        if (terminated_) throw std::logic_error(std::string(name_) + ": emitting into a terminated block");
+        body_.push_back(((4u + static_cast<uint32_t>(idxs.size())) << 16) | op::AccessChain);
+        body_.push_back(pt);
+        body_.push_back(rid);
+        body_.push_back(base);
+        for (const Val& i : idxs) body_.push_back(i.id);
+        return {rid, t};
+    }
+    Val load(Ptr p) {
+        const uint32_t rid = new_id();
+        emit({type_id(p.t), rid, p.id}, op::Load);
+        return {this, rid, p.t};
+    }
+    void store(Ptr p, Val v) {
+        if (v.t != p.t) throw std::logic_error(std::string(name_) + ": store type mismatch");
+        emit({p.id, v.id}, op::Store);
+    }
+    void store(Ptr p, double lit_v) { store(p, lit(p.t, lit_v)); }
+
+    Var var(Ty t) {
+        const uint32_t rid = new_id();
+        inst(fvars_, op::Variable, {ptr_type(sc::Function, type_id(t)), rid, sc::Function});
+        return Var(this, {rid, t});
+    }
+    Var var(Ty t, double init) {
+        Var v = var(t);
+        v.set(init);
+        return v;
+    }
+
+    // `layout(std430, set=0, binding=N) buffer { T data[]; }` (SPIR-V 1.0 BufferBlock).
+    Buffer buffer(uint32_t binding, Ty t, const char* nm, bool readonly = false) {
+        const uint32_t elem = type_id(t);
+        const uint32_t stride = t == Ty::V4F || t == Ty::V4U ? 16 : 4;
+        const int ti = static_cast<int>(t);
+        if (!rta_[ti]) {
+            rta_[ti] = new_id();
+            inst(globals_, op::TypeRuntimeArray, {rta_[ti], elem});
+            inst(annot_, op::Decorate, {rta_[ti], dec::ArrayStride, stride});
+        }
+        // One struct per (type, readonly) so NonWritable member decorations never conflict.
+        uint32_t& st = ssbo_[ti][readonly ? 1 : 0];
+        if (!st) {
+            st = new_id();
+            inst(globals_, op::TypeStruct, {st, rta_[ti]});
+            inst(annot_, op::Decorate, {st, dec::BufferBlock});
+            inst(annot_, op::MemberDecorate, {st, 0, dec::Offset, 0});
+            if (readonly) inst(annot_, op::MemberDecorate, {st, 0, dec::NonWritable});
+        }
+        const uint32_t var_id = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::Uniform, st), var_id, sc::Uniform});
+        inst(annot_, op::Decorate, {var_id, dec::DescriptorSet, 0});
+        inst(annot_, op::Decorate, {var_id, dec::Binding, binding});
+        inst_str(debug_, op::Name, {var_id}, nm);
+        ++num_bindings_;
+        return Buffer(this, var_id, t);
+    }
+
+    // `layout(push_constant) uniform PC { ... }` with 4-byte scalar members at 4*i.
+    std::vector<Val> push_constants(std::initializer_list<PushField> fields) {
+        if (push_var_) throw std::logic_error(std::string(name_) + ": push constants declared twice");
+        std::vector<uint32_t> member_types;
+        for (const auto& f : fields) member_types.push_back(type_id(f.t));
+        const uint32_t st = new_id();
+        globals_.push_back(((2u + static_cast<uint32_t>(member_types.size())) << 16) | op::TypeStruct);
+        globals_.push_back(st);
+        globals_.insert(globals_.end(), member_types.begin(), member_types.end());
+        inst(annot_, op::Decorate, {st, dec::Block});
+        uint32_t i = 0;
+        for (const auto& f : fields) {
+            inst(annot_, op::MemberDecorate, {st, i, dec::Offset, 4 * i});
+            inst_str(debug_, op::MemberName, {st, i}, f.name);
+            ++i;
+        }
+        push_var_ = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::PushConstant, st), push_var_, sc::PushConstant});
+        inst_str(debug_, op::Name, {push_var_}, "pc");
+        push_bytes_ = 4 * static_cast<uint32_t>(fields.size());
+        std::vector<Val> out;
+        i = 0;
+        for (const auto& f : fields) {
+            const Val idx = cu(i++);
+            out.push_back(load(access_chain(push_var_, sc::PushConstant, f.t, {idx})));
+        }
+        return out;
+    }
+
+    Shared shared(Ty t, uint32_t n, const char* nm) {
+        const uint32_t elem = type_id(t);
+        const uint32_t len = cu(n).id;
+        const uint64_t key = (static_cast<uint64_t>(t) << 32) | n;
+        auto it = arr_types_.find(key);
+        uint32_t arr;
+        if (it != arr_types_.end()) {
+            arr = it->second;
+        } else {
+            arr = new_id();
+            inst(globals_, op::TypeArray, {arr, elem, len});
+            arr_types_.emplace(key, arr);
+        }
+        const uint32_t var_id = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::Workgroup, arr), var_id, sc::Workgroup});
+        inst_str(debug_, op::Name, {var_id}, nm);
+        return Shared(this, var_id, t);
+    }
+
+    Val builtin(uint32_t which) {
+        for (const auto& [w, v] : builtins_)
+            if (w == which) return v;
+        const uint32_t var_id = new_id();
+        inst(globals_, op::Variable, {ptr_type(sc::Input, type_id(Ty::V3U)), var_id, sc::Input});
+        inst(annot_, op::Decorate, {var_id, dec::BuiltIn, which});
+        interface_.push_back(var_id);
+        const Val v = load({var_id, Ty::V3U});
+        builtins_.emplace_back(which, v);
+        return v;
+    }
+
+    // ---- helpers --------------------------------------------------------------
+    Val select(Val cond, Val a, Val b) { return op(op::Select, a.t, {cond, a, b}); }
+    Val select(Val cond, Val a, double b) {
+        const Val bv = lit(a.t, b);
+        return select(cond, a, bv);
+    }
+    Val to_f32(Val u) { return op(op::ConvertUToF, u.t == Ty::U32 ? Ty::F32 : Ty::V4F, {u}); }
+    Val bitcast_f32(Val u) { return op(op::Bitcast, Ty::F32, {u}); }
+    Val dot(Val a, Val b) { return op(op::Dot, Ty::F32, {a, b}); }
+    Val vec(Ty t, std::initializer_list<Val> comps) { return op(op::CompositeConstruct, t, comps); }
+    Val udiv(Val a, Val b) { return op(op::UDiv, a.t, {a, b}); }
+    Val eq(Val a, double b) {
+        const Val bv = lit(a.t, b);
+        return op(op::IEqual, Ty::Bool, {a, bv});
+    }
+    Val ne(Val a, double b) {
+        const Val bv = lit(a.t, b);
+        return op(op::INotEqual, Ty::Bool, {a, bv});
+    }
+
+    void barrier() {
+        const Val s = cu(kScopeWorkgroup);
+        const Val sem = cu(kSemAcqRelWorkgroup);
+        emit({s.id, s.id, sem.id}, op::ControlBarrier);
+    }
+
+    template <class F>
+    void if_(Val cond, F&& body) {
+        const uint32_t then_l = new_id(), merge_l = new_id();
+        emit({merge_l, 0}, op::SelectionMerge);
+        branch_cond(cond, then_l, merge_l);
+        label(then_l);
+        body();
+        branch(merge_l);
+        label(merge_l);
+    }
+
+    // for (i = start; i < end; i += step) body(i)   (unsigned)
+    template <class F>
+    void for_range(U start, U end, U step, F&& body) {
+        const Val s = as_u32(start);
+        Var i = var(Ty::U32);
+        i.set(s);
+        const Val e = as_u32(end);
+        const Val st = as_u32(step);
+        const uint32_t header = new_id(), body_l = new_id(), cont = new_id(), merge = new_id();
+        branch(header);
+        label(header);
+        const Val iv = i.get();
+        const Val c = op(op::ULessThan, Ty::Bool, {iv, e});
+        emit({merge, cont, 0}, op::LoopMerge);
+        branch_cond(c, body_l, merge);
+        label(body_l);
+        body(iv);
+        branch(cont);
+        label(cont);
+        const Val cur = i.get();
+        i.set(op(op::IAdd, Ty::U32, {cur, st}));
+        branch(header);
+        label(merge);
+    }
+
+    // Workgroup tree reduction of `value` across kLocalSize invocations; every invocation gets the
+    // result. Ends with a barrier so `sh` may be reused immediately.
+    Val reduce(const Shared& sh, Val lid, Val value, bool sum);
+
+    // ---- finalisation -----------------------------------------------------------
+    std::vector<uint32_t> finish() {
+        if (!terminated_) {
+            emit({}, op::Return);
+            terminated_ = true;
+        }
+        std::vector<uint32_t> w;
+        w.reserve(64 + debug_.size() + annot_.size() + globals_.size() + fvars_.size() + body_.size());
+        w.insert(w.end(), {kMagic, kVersion1_0, 0u, bound_, 0u});
+        inst(w, op::Capability, {1});  // Shader
+        inst_str(w, op::ExtInstImport, {glsl_}, "GLSL.std.450");
+        inst(w, op::MemoryModel, {0, 1});  // Logical GLSL450
+        {
+            std::vector<uint32_t> ep{kExecModelGLCompute, main_};
+            append_str(ep, "main");
+            ep.insert(ep.end(), interface_.begin(), interface_.end());
+            w.push_back(((1u + static_cast<uint32_t>(ep.size())) << 16) | op::EntryPoint);
+            w.insert(w.end(), ep.begin(), ep.end());
+        }
+        inst(w, op::ExecutionMode, {main_, kExecModeLocalSize, local_x_, 1, 1});
+        for (auto* s : {&debug_, &annot_, &globals_}) w.insert(w.end(), s->begin(), s->end());
+        inst(w, op::Function, {void_, main_, 0, fn_type_});
+        inst(w, op::Label, {entry_label_});
+        w.insert(w.end(), fvars_.begin(), fvars_.end());
+        w.insert(w.end(), body_.begin(), body_.end());
+        inst(w, op::FunctionEnd, {});
+        return w;
+    }
+
+private:
+    static void inst(std::vector<uint32_t>& s, uint32_t opc, std::initializer_list<uint32_t> ops) {
+        s.push_back(((1u + static_cast<uint32_t>(ops.size())) << 16) | opc);
+        s.insert(s.end(), ops.begin(), ops.end());
+    }
+    // SPIR-V literal string: UTF-8, nul-terminated, zero-padded to a word boundary.
+    static void append_str(std::vector<uint32_t>& s, const char* str) {
+        const size_t n = std::strlen(str) + 1, words = (n + 3) / 4;
+        const size_t at = s.size();
+        s.resize(at + words, 0u);
+        std::memcpy(s.data() + at, str, n);  // little-endian hosts (all Vulkan targets we build for)
+    }
+    static void inst_str(std::vector<uint32_t>& s, uint32_t opc, std::initializer_list<uint32_t> ops, const char* str) {
+        const size_t at = s.size();
+        s.push_back(0);
+        s.insert(s.end(), ops.begin(), ops.end());
+        append_str(s, str);
+        s[at] = (static_cast<uint32_t>(s.size() - at) << 16) | opc;
+    }
+
+    Val constant(Ty t, std::array<double, 4> v) {
+        std::array<uint64_t, 5> key{static_cast<uint64_t>(t), 0, 0, 0, 0};
+        for (int i = 0; i < 4; ++i) std::memcpy(&key[1 + i], &v[i], 8);
+        auto it = consts_.find(key);
+        if (it != consts_.end()) return {this, it->second, t};
+        const uint32_t tid = type_id(t);
+        const uint32_t rid = new_id();
+        if (t == Ty::U32) {
+            if (!(v[0] >= 0.0 && v[0] < 4294967296.0)) throw std::logic_error("u32 constant out of range");
+            inst(globals_, op::Constant, {tid, rid, static_cast<uint32_t>(v[0])});
+        } else if (t == Ty::F32) {
+            const float f = static_cast<float>(v[0]);
+            uint32_t bits;
+            std::memcpy(&bits, &f, 4);
+            inst(globals_, op::Constant, {tid, rid, bits});
+        } else if (t == Ty::V2F || t == Ty::V3U || t == Ty::V4U || t == Ty::V4F) {
+            const uint32_t n = lanes_of(t);
+            uint32_t comps[4];
+            for (uint32_t i = 0; i < n; ++i) comps[i] = constant(base_of(t), {v[i], 0, 0, 0}).id;
+            globals_.push_back(((3u + n) << 16) | op::ConstantComposite);
+            globals_.push_back(tid);
+            globals_.push_back(rid);
+            globals_.insert(globals_.end(), comps, comps + n);
+        } else {
+            throw std::logic_error("unsupported constant type");
+        }
+        consts_.emplace(key, rid);
+        return {this, rid, t};
+    }
+
+    const char* name_;
+    uint32_t local_x_;
+    uint32_t bound_ = 1;
+    std::vector<uint32_t> debug_, annot_, globals_, fvars_, body_;
+    std::vector<uint32_t> interface_;
+    uint32_t types_[static_cast<int>(Ty::Count)] = {};
+    uint32_t rta_[static_cast<int>(Ty::Count)] = {};
+    uint32_t ssbo_[static_cast<int>(Ty::Count)][2] = {};
+    std::map<uint64_t, uint32_t> ptr_types_, arr_types_;
+    std::map<std::array<uint64_t, 5>, uint32_t> consts_;
+    std::vector<std::pair<uint32_t, Val>> builtins_;
+    uint32_t glsl_ = 0, void_ = 0, fn_type_ = 0, main_ = 0, entry_label_ = 0, push_var_ = 0;
+    uint32_t num_bindings_ = 0, push_bytes_ = 0;
+    bool terminated_ = false;
+    bool exact_ = false;
+};
+
+// ---- out-of-class DSL definitions -------------------------------------------------
+inline Val Val::operator[](uint32_t i) const { return m->extract(*this, i); }
+inline Val Var::get() const { return m_->load(p_); }
+inline void Var::set(Val v) const { m_->store(p_, v); }
+inline void Var::set(double lit_v) const { m_->store(p_, lit_v); }
+inline Ptr Buffer::operator[](Val idx) const {
+    const Val zero = m_->cu(0);
+    return m_->access_chain(var_, sc::Uniform, t_, {zero, idx});
+}
+inline Ptr Buffer::operator[](uint32_t idx) const { return (*this)[m_->cu(idx)]; }
+inline Ptr Shared::operator[](Val idx) const { return m_->access_chain(var_, sc::Workgroup, t_, {idx}); }
+inline Ptr Shared::operator[](uint32_t idx) const { return (*this)[m_->cu(idx)]; }
+
+namespace detail {
+inline uint32_t pick(Ty t, uint32_t u_op, uint32_t f_op, uint32_t b_op = 0) {
+    const Ty b = base_of(t);
+    const uint32_t r = b == Ty::U32 ? u_op : b == Ty::F32 ? f_op : b_op;
+    if (!r) throw std::logic_error("SPIR-V DSL: operator not defined for this type");
+    return r;
+}
+inline Val bin(Val a, Val b, uint32_t u_op, uint32_t f_op, uint32_t b_op = 0) {
+    if (a.t != b.t) throw std::logic_error("SPIR-V DSL: operand type mismatch");
+    return a.m->op(pick(a.t, u_op, f_op, b_op), a.t, {a, b});
+}
+inline Val cmp(Val a, Val b, uint32_t u_op, uint32_t f_op) {
+    if (a.t != b.t) throw std::logic_error("SPIR-V DSL: operand type mismatch");
+    return a.m->op(pick(a.t, u_op, f_op), Ty::Bool, {a, b});
+}
+}  // namespace detail
+
+// Literal operands are materialised as constants of the other operand's type *after* that operand
+// was emitted (same id order as the reference Python emitter this builder replaced).
+#define WG_SPV_BIN(OPER, U_OP, F_OP, B_OP)                                                       \
+    inline Val operator OPER(Val a, Val b) { return detail::bin(a, b, U_OP, F_OP, B_OP); }     \
+    inline Val operator OPER(Val a, double b) { return detail::bin(a, a.m->lit(a.t, b), U_OP, F_OP, B_OP); } \
+    inline Val operator OPER(double a, Val b) { return detail::bin(b.m->lit(b.t, a), b, U_OP, F_OP, B_OP); }
+WG_SPV_BIN(+, op::IAdd, op::FAdd, 0)
+WG_SPV_BIN(-, op::ISub, op::FSub, 0)
+WG_SPV_BIN(/, 0, op::FDiv, 0)
+WG_SPV_BIN(%, op::UMod, 0, 0)
+WG_SPV_BIN(&, op::BitwiseAnd, 0, op::LogicalAnd)
+WG_SPV_BIN(|, op::BitwiseOr, 0, op::LogicalOr)
+WG_SPV_BIN(>>, op::ShiftRightLogical, 0, 0)
+WG_SPV_BIN(<<, op::ShiftLeftLogical, 0, 0)
+#undef WG_SPV_BIN
+inline Val operator*(Val a, Val b) {
+    if (a.t == Ty::V4F && b.t == Ty::F32) return a.m->op(op::VectorTimesScalar, Ty::V4F, {a, b});
+    return detail::bin(a, b, op::IMul, op::FMul);
+}
+inline Val operator*(Val a, double b) {
+    if (a.t == Ty::V4F) return a * a.m->cf(b);
+    return detail::bin(a, a.m->lit(a.t, b), op::IMul, op::FMul);
+}
+inline Val operator*(double a, Val b) { return detail::bin(b.m->lit(b.t, a), b, op::IMul, op::FMul); }
+inline Val operator-(Val a) { return a.m->op(op::FNegate, a.t, {a}); }
+inline Val operator<(Val a, Val b) { return detail::cmp(a, b, op::ULessThan, op::FOrdLessThan); }
+inline Val operator<(Val a, double b) { return a < a.m->lit(a.t, b); }
+inline Val operator>(Val a, Val b) { return detail::cmp(a, b, op::UGreaterThan, op::FOrdGreaterThan); }
+inline Val operator>(Val a, double b) { return a > a.m->lit(a.t, b); }
+
+inline Val Module::reduce(const Shared& sh, Val lid, Val value, bool sum) {
+    store(sh[lid], value);
+    barrier();
+    for (uint32_t s = kLocalSize / 2; s > 0; s /= 2) {
+        const Val c = lid < s;
+        if_(c, [&] {
+            const Val a = load(sh[lid]);
+            const Val hi = lid + s;
+            const Val b = load(sh[hi]);
+            const Val r = sum ? a + b : ext(glsl::FMax, Ty::F32, {a, b});
+            store(sh[lid], r);
+        });
+        barrier();
+    }
+    const Val zero = cu(0);
+    const Val out = load(sh[zero]);
+    barrier();
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Kernels. Statements are split so that every instruction is emitted in a defined order
+// (C++ leaves the evaluation order of sibling operands unspecified).
+// ---------------------------------------------------------------------------
+inline constexpr double kNegBig = -1.0e30;  // "minus infinity" that never produces inf-inf = NaN
+
+// gid.x + gid.y * (numWorkgroups.x * kLocalSize): 2D grid for > 65535 workgroups
+inline Val linear_invocation(Module& m) {
+    const Val gid = m.builtin(builtin::GlobalInvocationId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val g0 = gid[0];
+    const Val g1 = gid[1];
+    const Val n0 = nwg[0];
+    const Val span = n0 * kLocalSize;
+    const Val off = g1 * span;
+    return g0 + off;
+}
+
+// wg.x + wg.y * numWorkgroups.x
+inline Val linear_workgroup(Module& m, Val wg, Val nwg) {
+    const Val w0 = wg[0];
+    const Val w1 = wg[1];
+    const Val n0 = nwg[0];
+    const Val off = w1 * n0;
+    return w0 + off;
+}
+
+inline std::vector<uint32_t> k_rmsnorm_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("rmsnorm_f32");
+    const Buffer x = m.buffer(0, Ty::F32, "x", true);
+    const Buffer w = m.buffer(1, Ty::F32, "w", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"n", Ty::U32}, {"eps", Ty::F32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val row = m.builtin(builtin::WorkgroupId)[0];
+    const Val n = pc[0];
+    const Val base = row * n;
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(lid, n, kLocalSize, [&](Val i) {
+        const Val v = m.load(x[base + i]);
+        const Val a = acc.get();
+        acc.set(m.ext(glsl::Fma, Ty::F32, {v, v, a}));
+    });
+    const Val total = m.reduce(sh, lid, acc.get(), true);
+    const Val nf = m.to_f32(n);
+    const Val mean = total / nf;
+    const Val arg = mean + pc[1];
+    const Val inv = m.ext(glsl::InverseSqrt, Ty::F32, {arg});
+    m.for_range(lid, n, kLocalSize, [&](Val i) {
+        const Ptr dst = y[base + i];
+        const Val xv = m.load(x[base + i]);
+        const Val t = xv * inv;
+        const Val wv = m.load(w[i]);
+        m.store(dst, t * wv);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_silu_mul_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("silu_mul_f32");
+    const Buffer gate = m.buffer(0, Ty::F32, "gate", true);
+    const Buffer up = m.buffer(1, Ty::F32, "up", true);
+    const Buffer out = m.buffer(2, Ty::F32, "out");
+    const auto pc = m.push_constants({{"n", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    m.if_(idx < pc[0], [&] {
+        const Val g = m.load(gate[idx]);
+        const Val ng = -g;
+        const Val e = m.ext(glsl::Exp, Ty::F32, {ng});
+        const Val den = e + 1.0;
+        const Val s = g / den;
+        const Ptr dst = out[idx];
+        const Val u = m.load(up[idx]);
+        m.store(dst, s * u);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline constexpr double kTwoPi = 6.283185307179586;
+inline constexpr double kTwoPiC1 = 6.25;         // 25/4: 5 significant bits -> k*C1 exact for k < 2^19
+inline constexpr double kTwoPiC2 = 0.033203125;  // 17/512: 5 significant bits -> k*C2 exact for k < 2^19
+inline constexpr double kTwoPiC3 = kTwoPi - kTwoPiC1 - kTwoPiC2;  // ~ -1.78e-5
+inline constexpr double kTwoPiInv = 1.0 / kTwoPi;
+inline constexpr double kPi = 3.141592653589793;
+inline constexpr double kVeltkamp = 4097.0;      // 2^12 + 1 splits a 24-bit significand into 12 + 12 bits
+
+// NeoX/HF rotate_half RoPE, in place: x[h*hd + i] pairs with x[h*hd + i + hd/2].
+// angle_i = pos * inv_freq_i, inv_freq_i = theta^(-2i/hd). A GPU `pow` is only a few-ulp accurate and
+// one ulp of inv_freq times pos = 32k is already ~2e-3 rad, so the host computes inv_freq in double and
+// passes it as an fp32 (hi, lo) pair. The shader forms pos * (hi + lo) in double-float (Dekker
+// TwoProduct, Veltkamp split) and reduces it to [-pi, pi] with a 3-constant Cody-Waite step before
+// Sin/Cos (Vulkan only specifies them inside [-pi, pi]). Every op of the chain is NoContraction.
+// Accurate to ~1e-6 rad for pos < 2^21.
+inline std::vector<uint32_t> k_rope_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("rope_f32");
+    const Buffer x = m.buffer(0, Ty::F32, "x");
+    const Buffer fr = m.buffer(1, Ty::F32, "freqs", true);
+    const auto pc = m.push_constants({{"pos", Ty::U32}, {"head_dim", Ty::U32}, {"num_heads", Ty::U32}});
+    const Val idx = linear_invocation(m);
+    const Val half = pc[1] >> 1;
+    const Val npairs = pc[2] * half;
+    m.if_(idx < npairs, [&] {
+        const Val h = m.udiv(idx, half);
+        const Val i = idx % half;
+        const Val hb = h * pc[1];
+        const Val base = hb + i;
+        const Val hi = m.load(fr[i << 1]);
+        const Val i2 = i << 1;
+        const Val lo = m.load(fr[i2 + 1]);
+        const Val p = m.to_f32(pc[0]);  // exact: pos < 2^24
+        Val r{};
+        m.no_contraction([&] {
+            auto split = [&](Val a) {
+                const Val c = a * kVeltkamp;
+                const Val t = c - a;
+                const Val ah = c - t;
+                return std::pair<Val, Val>{ah, a - ah};
+            };
+            const Val ph = p * hi;
+            const auto [p_h, p_l] = split(p);
+            const auto [f_h, f_l] = split(hi);
+            const Val e1 = p_h * f_h;
+            const Val e2 = e1 - ph;
+            const Val e3 = p_h * f_l;
+            const Val e4 = e2 + e3;
+            const Val e5 = p_l * f_h;
+            const Val e6 = e4 + e5;
+            const Val e7 = p_l * f_l;
+            const Val pe = e6 + e7;  // p*hi == ph + pe exactly
+            const Val plo = p * lo;
+            const Val ang_lo = pe + plo;
+            auto reduce = [&](Val k) {
+                const Val a1 = k * kTwoPiC1;
+                const Val b1 = ph - a1;
+                const Val a2 = k * kTwoPiC2;
+                const Val b2 = b1 - a2;
+                const Val a3 = k * kTwoPiC3;
+                const Val b3 = ang_lo - a3;
+                return b2 + b3;
+            };
+            // fp32 ph * (1/2pi) is off by up to ~1/64 of a period near 2^21, so floor() can pick the
+            // adjacent k and leave |r| up to ~0.1 rad past pi: step k once and reduce again.
+            const Val q = ph * kTwoPiInv;
+            const Val qh = q + 0.5;
+            Val k = m.ext(glsl::Floor, Ty::F32, {qh});
+            const Val r0 = reduce(k);
+            const Val over = r0 > kPi;
+            const Val kp = k + 1.0;
+            k = m.select(over, kp, k);
+            const Val under = r0 < -kPi;
+            const Val km = k - 1.0;
+            k = m.select(under, km, k);
+            r = reduce(k);
+        });
+        const Val c = m.ext(glsl::Cos, Ty::F32, {r});
+        const Val s = m.ext(glsl::Sin, Ty::F32, {r});
+        const Val x0 = m.load(x[base]);
+        const Val x1 = m.load(x[base + half]);
+        {
+            const Ptr dst = x[base];
+            const Val a = x0 * c;
+            const Val b = x1 * s;
+            m.store(dst, a - b);
+        }
+        {
+            const Ptr dst = x[base + half];
+            const Val a = x0 * s;
+            const Val b = x1 * c;
+            m.store(dst, a + b);
+        }
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// y[M] (+)= W[M,K] x[K]; K % 4 == 0. One workgroup per row, vec4 loads, shared tree reduction.
+inline std::vector<uint32_t> k_gemv_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("gemv_f32");
+    const Buffer W = m.buffer(0, Ty::V4F, "W", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row = linear_workgroup(m, wg, nwg);
+    const Val valid = row < pc[0];
+    const Val rowc = m.select(valid, row, 0.0);  // keep the whole workgroup in uniform control flow
+    const Val k4 = pc[1] >> 2;
+    const Val base = rowc * k4;
+    const Var acc = m.var(Ty::F32, 0.0);
+    m.for_range(lid, k4, kLocalSize, [&](Val j) {
+        const Val a = acc.get();
+        const Val wv = m.load(W[base + j]);
+        const Val xv = m.load(x[j]);
+        const Val d = m.dot(wv, xv);
+        acc.set(a + d);
+    });
+    const Val total = m.reduce(sh, lid, acc.get(), true);
+    const Val first = m.eq(lid, 0);
+    m.if_(first & valid, [&] {
+        const Val c = m.ne(pc[2], 0);
+        const Val yv = m.load(y[row]);
+        const Val prev = m.select(c, yv, 0.0);
+        const Ptr dst = y[row];
+        m.store(dst, total + prev);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+enum class Q4Fmt { F32Scale, GgufQ4_0, GgufQ4_1 };
+
+// y[M] (+)= dequant(Wq)[M,K] x[K]; K % 32 == 0. Element j (0..15) of a block is the low nibble of qs[j],
+// element j+16 the high nibble (ggml order).
+//   F32Scale (gemv_q4_0):       20 B = f32 d | qs[16];        w = (q - 8) * d
+//   GgufQ4_0 (gemv_q4_0_gguf):  18 B = fp16 d | qs[16];       w = (q - 8) * d   (ggml block_q4_0)
+//   GgufQ4_1 (gemv_q4_1_gguf):  20 B = fp16 d | fp16 m | qs;  w = q * d + m     (ggml block_q4_1)
+// Weights are read as a u32 SSBO: 20-byte blocks are word aligned; an 18-byte block g starts at byte
+// 18g = word (9g >> 1) plus (g & 1) half-words, so each lane funnel-shifts its qs words out of
+// 32-bit aligned loads and takes d from the low or high half of the first word.
+//
+// One workgroup computes R = kQ4_0RowsPerGroup consecutive rows. LPB lanes share a block, each owning
+// 4/LPB qs words, so a warp/SIMD reads contiguous qs words, one broadcast scale per block and
+// contiguous x. Each lane loads its x slice once per block and reuses it, in registers, for all R rows
+// (R accumulators). The R x kLocalSize partials are then summed in shared memory in two stages.
+inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, uint32_t* pb = nullptr) {
+    Module m(fmt == Q4Fmt::F32Scale ? "gemv_q4_0" : fmt == Q4Fmt::GgufQ4_0 ? "gemv_q4_0_gguf" : "gemv_q4_1_gguf");
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, LPB = kQ4LanesPerBlock, WPL = 4 / LPB;
+    constexpr uint32_t BW = kQ4_0BlockWords;  // words per 20-byte block (F32Scale and GgufQ4_1)
+    static_assert((R & (R - 1)) == 0 && R <= kLocalSize && (LPB == 1 || LPB == 2 || LPB == 4));
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    // Row partials live at sh[r*STRIDE + lid]; the +T pad puts the T lanes of each of the rows a
+    // 32-wide warp/SIMD reads in stage 1 on distinct banks.
+    constexpr uint32_t STRIDE = kLocalSize + T;
+    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
+    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * R;
+    const Val nb = pc[1] >> 5;
+    // Lane `sub` of a block owns qs words w0..w0+WPL-1, i.e. elements 4w..4w+3 (low nibbles, x vec4
+    // 8b+w) and 16+4w..16+4w+3 (high nibbles, x vec4 8b+4+w). kLocalSize/LPB blocks per pass.
+    const Val sub = lid & (LPB - 1);
+    const Val blk = lid >> log2u(LPB);
+    const Val w0 = sub * WPL;
+    const Val sh_lo = m.cvec(Ty::V4U, {0, 8, 16, 24});
+    const Val sh_hi = m.cvec(Ty::V4U, {4, 12, 20, 28});
+    const Val mask = m.cvec(Ty::V4U, {15, 15, 15, 15});
+    const Val eight = m.cvec(Ty::V4F, {8.0, 8.0, 8.0, 8.0});
+    const Val last = pc[0] - 1;
+    // Per-row base: in words for 20-byte blocks, in blocks for the 18-byte GGUF Q4_0 layout.
+    Val rbase[R];
+    for (uint32_t r = 0; r < R; ++r) {
+        const Val rr = row0 + r;
+        const Val rowc = m.ext(glsl::UMin, Ty::U32, {rr, last});  // tail rows re-read the last row; never stored
+        const Val rb = rowc * nb;
+        rbase[r] = fmt == Q4Fmt::GgufQ4_0 ? rb : rb * BW;
+    }
+    Var accs[R] = {m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0),
+                   m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0)};
+    static_assert(R == 8, "accs initialiser assumes 8 rows per workgroup");
+    m.for_range(blk, nb, kLocalSize / LPB, [&](Val b) {
+        const Val xb = (b << 3) + w0;
+        Val xs[WPL][2];
+        for (uint32_t j = 0; j < WPL; ++j) {
+            xs[j][0] = m.load(x[xb + j]);
+            const Val xh = xb + (4 + j);
+            xs[j][1] = m.load(x[xh]);
+        }
+        Val sx{};  // Q4_1: sum of this lane's 4*2*WPL x values (m * sum(x) term)
+        if (fmt == Q4Fmt::GgufQ4_1) {
+            Val s4 = xs[0][0] + xs[0][1];
+            for (uint32_t j = 1; j < WPL; ++j) {
+                s4 = s4 + xs[j][0];
+                s4 = s4 + xs[j][1];
+            }
+            sx = m.dot(s4, m.cvec(Ty::V4F, {1.0, 1.0, 1.0, 1.0}));
+        }
+        Val bw{}, qo{};
+        if (fmt != Q4Fmt::GgufQ4_0) {
+            bw = b * BW;
+            qo = (bw + 1) + w0;
+        }
+        for (uint32_t r = 0; r < R; ++r) {
+            Val d{}, mn{};
+            Val qw[WPL];
+            if (fmt == Q4Fmt::GgufQ4_0) {
+                const Val g = rbase[r] + b;      // global block index
+                const Val g9 = g * 9u;
+                const Val wi = g9 >> 1;          // word holding d (byte 18g = 4*wi + 2*(g&1))
+                const Val odd = g & 1u;
+                const Val s16 = odd << 4;        // 0 or 16: bit offset of the block inside word wi
+                const Val ns = 16.0 - s16;       // 16 or 0
+                const Val dw = m.load(W[wi]);
+                const Val dh = dw >> s16;
+                const Val dv = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {dh});
+                d = dv[0];
+                const Val wb = wi + w0;
+                Val words[WPL + 1];
+                for (uint32_t k = 0; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
+                for (uint32_t j = 0; j < WPL; ++j) {
+                    // qs word j of this lane = bytes [2 + 4*(w0+j), 6 + 4*(w0+j)) of the block
+                    const Val lo16 = words[j] >> 16u;
+                    const Val lo = lo16 >> s16;
+                    const Val hi = words[j + 1] << ns;
+                    qw[j] = lo | hi;
+                }
+            } else {
+                const Val hdr = m.load(W[rbase[r] + bw]);
+                if (fmt == Q4Fmt::F32Scale) {
+                    d = m.bitcast_f32(hdr);
+                } else {
+                    const Val dm = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {hdr});
+                    d = dm[0];
+                    mn = dm[1];
+                }
+            }
+            Val t{};
+            for (uint32_t j = 0; j < WPL; ++j) {
+                if (fmt != Q4Fmt::GgufQ4_0) {  // word-aligned qs: load just before unpacking
+                    const Val ro = rbase[r] + qo;
+                    qw[j] = m.load(W[ro + j]);
+                }
+                const Val q = qw[j];
+                const Val qv = m.vec(Ty::V4U, {q, q, q, q});
+                Val lo = m.to_f32((qv >> sh_lo) & mask);
+                if (fmt != Q4Fmt::GgufQ4_1) lo = lo - eight;
+                Val hi = m.to_f32((qv >> sh_hi) & mask);
+                if (fmt != Q4Fmt::GgufQ4_1) hi = hi - eight;
+                const Val dl = m.dot(lo, xs[j][0]);
+                const Val dh = m.dot(hi, xs[j][1]);
+                const Val tj = dl + dh;
+                t = j == 0 ? tj : t + tj;
+            }
+            Val a = accs[r].get();
+            if (fmt == Q4Fmt::GgufQ4_1) a = m.ext(glsl::Fma, Ty::F32, {mn, sx, a});
+            accs[r].set(m.ext(glsl::Fma, Ty::F32, {d, t, a}));
+        }
+    });
+    for (uint32_t r = 0; r < R; ++r) {
+        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+        m.store(dst, accs[r].get());
+    }
+    m.barrier();
+    // stage 1: lane t sums row t/T's partials p, p+T, ..., p+(R-1)T (p = t%T) -> sh2[t]
+    const Val rr = lid >> log2u(T);
+    const Val p = lid & (T - 1);
+    const Val base = (rr * STRIDE) + p;
+    Val s = m.load(sh[base]);
+    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+    m.store(sh2[lid], s);
+    m.barrier();
+    // stage 2: lane r < R sums the T stage-1 sums of row row0 + r
+    const Val row = row0 + lid;
+    const Val c1 = lid < R;
+    const Val c2 = row < pc[0];
+    m.if_(c1 & c2, [&] {
+        const Val b2 = lid * T;
+        Val tot = m.load(sh2[b2]);
+        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+        const Val c = m.ne(pc[2], 0);
+        const Val yv = m.load(y[row]);
+        const Val prev = m.select(c, yv, 0.0);
+        const Ptr dst = y[row];
+        m.store(dst, tot + prev);
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline std::vector<uint32_t> k_softmax_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("softmax_f32");
+    const Buffer x = m.buffer(0, Ty::F32, "x", true);
+    const Buffer y = m.buffer(1, Ty::F32, "y");
+    const auto pc = m.push_constants({{"ncols", Ty::U32}});
+    const Shared sh = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val row = m.builtin(builtin::WorkgroupId)[0];
+    const Val n = pc[0];
+    const Val base = row * n;
+    const Var mx = m.var(Ty::F32, kNegBig);
+    m.for_range(lid, n, kLocalSize, [&](Val i) {
+        const Val cur = mx.get();
+        const Val v = m.load(x[base + i]);
+        mx.set(m.ext(glsl::FMax, Ty::F32, {cur, v}));
+    });
+    const Val gmax = m.reduce(sh, lid, mx.get(), false);
+    const Var sm = m.var(Ty::F32, 0.0);
+    m.for_range(lid, n, kLocalSize, [&](Val i) {
+        const Val cur = sm.get();
+        const Val v = m.load(x[base + i]);
+        const Val e = m.ext(glsl::Exp, Ty::F32, {v - gmax});
+        sm.set(cur + e);
+    });
+    const Val total = m.reduce(sh, lid, sm.get(), true);
+    const Val inv = 1.0 / total;
+    m.for_range(lid, n, kLocalSize, [&](Val i) {
+        const Ptr dst = y[base + i];
+        const Val v = m.load(x[base + i]);
+        const Val e = m.ext(glsl::Exp, Ty::F32, {v - gmax});
+        m.store(dst, e * inv);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// Single-token GQA decode attention, one workgroup per query head, online softmax over tiles of
+// kLocalSize cached positions (one KV pass).
+//   Q[n_heads, D], K/V[seq_len, n_kv_heads, D], O[n_heads, D]; D % 4 == 0, D <= 256.
+//   kv_head = h / (n_heads / n_kv_heads).
+inline std::vector<uint32_t> k_attn_decode_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    Module m("attn_decode_f32");
+    const Buffer Q = m.buffer(0, Ty::V4F, "Q", true);
+    const Buffer K = m.buffer(1, Ty::V4F, "K", true);
+    const Buffer V = m.buffer(2, Ty::F32, "V", true);
+    const Buffer O = m.buffer(3, Ty::F32, "O");
+    const auto pc = m.push_constants({{"seq_len", Ty::U32}, {"n_heads", Ty::U32}, {"n_kv_heads", Ty::U32},
+                                      {"head_dim", Ty::U32}, {"scale", Ty::F32}});
+    const Shared qsh = m.shared(Ty::V4F, kAttnMaxHeadDim / 4, "q_sh");
+    const Shared psh = m.shared(Ty::F32, kLocalSize, "p_sh");
+    const Shared red = m.shared(Ty::F32, kLocalSize, "red");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val h = m.builtin(builtin::WorkgroupId)[0];
+    const Val D = pc[3];
+    const Val S = pc[0];
+    const Val nkv = pc[2];
+    const Val d4 = D >> 2;
+    const Val group = m.udiv(pc[1], nkv);
+    const Val kvh = m.udiv(h, group);
+    m.for_range(lid, d4, kLocalSize, [&](Val i) {
+        const Ptr dst = qsh[i];
+        const Val hq = h * d4;
+        const Val q = m.load(Q[hq + i]);
+        m.store(dst, q * pc[4]);
+    });
+    m.barrier();
+    const Var m_run = m.var(Ty::F32, kNegBig);
+    const Var l_run = m.var(Ty::F32, 0.0);
+    const Var acc0 = m.var(Ty::F32, 0.0);
+    const Var acc1 = m.var(Ty::F32, 0.0);
+    const Val d0 = lid;
+    const Val d1 = lid + kLocalSize;
+    m.for_range(0u, S, kLocalSize, [&](Val t0) {
+        const Val s = t0 + lid;
+        const Val valid = s < S;
+        const Var sc = m.var(Ty::F32, kNegBig);
+        m.if_(valid, [&] {
+            const Val sk = s * nkv;
+            const Val kb = (sk + kvh) * d4;
+            const Var dsum = m.var(Ty::F32, 0.0);
+            m.for_range(0u, d4, 1u, [&](Val j) {
+                const Val a = dsum.get();
+                const Val kv = m.load(K[kb + j]);
+                const Val qv = m.load(qsh[j]);
+                const Val d = m.dot(kv, qv);
+                dsum.set(a + d);
+            });
+            sc.set(dsum.get());
+        });
+        const Val score = sc.get();
+        const Val tile_max = m.reduce(red, lid, score, false);
+        const Val m_old = m_run.get();
+        const Val m_new = m.ext(glsl::FMax, Ty::F32, {m_old, tile_max});
+        const Val e = m.ext(glsl::Exp, Ty::F32, {score - m_new});
+        const Val p = m.select(valid, e, 0.0);
+        m.store(psh[lid], p);
+        const Val tile_sum = m.reduce(red, lid, p, true);  // its barriers also publish psh
+        const Val corr = m.ext(glsl::Exp, Ty::F32, {m_old - m_new});
+        const Val lr = l_run.get();
+        l_run.set(m.ext(glsl::Fma, Ty::F32, {lr, corr, tile_sum}));
+        acc0.set(acc0.get() * corr);
+        acc1.set(acc1.get() * corr);
+        const Val rem = S - t0;
+        const Val loc = m.cu(kLocalSize);
+        const Val cnt = m.ext(glsl::UMin, Ty::U32, {rem, loc});
+        m.for_range(0u, cnt, 1u, [&](Val jj) {
+            const Val pj = m.load(psh[jj]);
+            const Val tj = t0 + jj;
+            const Val tk = tj * nkv;
+            const Val vb = (tk + kvh) * D;
+            m.if_(d0 < D, [&] {
+                const Val v = m.load(V[vb + d0]);
+                const Val a = acc0.get();
+                acc0.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
+            });
+            m.if_(d1 < D, [&] {
+                const Val v = m.load(V[vb + d1]);
+                const Val a = acc1.get();
+                acc1.set(m.ext(glsl::Fma, Ty::F32, {pj, v, a}));
+            });
+        });
+        m_run.set(m_new);
+        m.barrier();  // psh is rewritten by the next tile
+    });
+    const Val inv_l = 1.0 / l_run.get();
+    m.if_(d0 < D, [&] {
+        const Val hd = h * D;
+        const Ptr dst = O[hd + d0];
+        m.store(dst, acc0.get() * inv_l);
+    });
+    m.if_(d1 < D, [&] {
+        const Val hd = h * D;
+        const Ptr dst = O[hd + d1];
+        m.store(dst, acc1.get() * inv_l);
+    });
+    if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Kernel table
+// ---------------------------------------------------------------------------
+enum class Kernel : uint32_t {
+    rmsnorm_f32 = 0,
+    silu_mul_f32 = 1,
+    rope_f32 = 2,
+    gemv_f32 = 3,
+    gemv_q4_0 = 4,
+    softmax_f32 = 5,
+    attn_decode_f32 = 6,
+    gemv_q4_0_gguf = 7,
+    gemv_q4_1_gguf = 8,
+    count = 9,
+};
+
+struct Shader {
+    const char* name;
+    std::vector<uint32_t> code;
+    uint32_t num_bindings;
+    uint32_t push_constant_bytes;
+};
+
+inline const char* kernel_name(Kernel k) {
+    static constexpr const char* names[] = {"rmsnorm_f32", "silu_mul_f32",    "rope_f32",
+                                            "gemv_f32",    "gemv_q4_0",       "softmax_f32",
+                                            "attn_decode_f32", "gemv_q4_0_gguf", "gemv_q4_1_gguf"};
+    return names[static_cast<uint32_t>(k)];
+}
+
+// Builds every kernel (uncached). ~0.2-0.5 ms for all nine on a desktop CPU.
+inline std::vector<Shader> build_all() {
+    std::vector<Shader> out(static_cast<size_t>(Kernel::count));
+    for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
+        Shader& s = out[i];
+        s.name = kernel_name(static_cast<Kernel>(i));
+        uint32_t* nb = &s.num_bindings;
+        uint32_t* pb = &s.push_constant_bytes;
+        switch (static_cast<Kernel>(i)) {
+            case Kernel::rmsnorm_f32: s.code = k_rmsnorm_f32(nb, pb); break;
+            case Kernel::silu_mul_f32: s.code = k_silu_mul_f32(nb, pb); break;
+            case Kernel::rope_f32: s.code = k_rope_f32(nb, pb); break;
+            case Kernel::gemv_f32: s.code = k_gemv_f32(nb, pb); break;
+            case Kernel::gemv_q4_0: s.code = k_gemv_q4(Q4Fmt::F32Scale, nb, pb); break;
+            case Kernel::softmax_f32: s.code = k_softmax_f32(nb, pb); break;
+            case Kernel::attn_decode_f32: s.code = k_attn_decode_f32(nb, pb); break;
+            case Kernel::gemv_q4_0_gguf: s.code = k_gemv_q4(Q4Fmt::GgufQ4_0, nb, pb); break;
+            case Kernel::gemv_q4_1_gguf: s.code = k_gemv_q4(Q4Fmt::GgufQ4_1, nb, pb); break;
+            case Kernel::count: break;
+        }
+    }
+    return out;
+}
+
+// Process-wide table, built once on first use (thread-safe static initialisation).
+inline const std::vector<Shader>& shaders() {
+    static const std::vector<Shader> table = build_all();
+    return table;
+}
+
+// ---------------------------------------------------------------------------
+// Structural validator (the subset of spirv-val that matters for these modules). Used by the tests;
+// never on the startup path. Returns an empty string when the module is well formed.
+// ---------------------------------------------------------------------------
+inline std::string validate(const std::vector<uint32_t>& w, uint32_t want_local_x = kLocalSize) {
+    if (w.size() < 5) return "module shorter than header";
+    if (w[0] != kMagic) return "bad magic";
+    if (w[1] != kVersion1_0) return "version != SPIR-V 1.0";
+    if (w[4] != 0) return "schema != 0";
+    const uint32_t bound = w[3];
+    std::vector<uint8_t> defined(bound, 0);
+    auto define = [&](uint32_t id) -> bool {
+        if (id == 0 || id >= bound || defined[id]) return false;
+        defined[id] = 1;
+        return true;
+    };
+    // logical layout sections: 0 Capability, 1 ExtInstImport, 2 MemoryModel, 3 EntryPoint,
+    // 4 ExecutionMode, 5 debug, 6 annotations, 7 types/constants/globals, 8 function
+    auto section_of = [](uint32_t opc) -> int {
+        switch (opc) {
+            case op::Capability: return 0;
+            case op::ExtInstImport: return 1;
+            case op::MemoryModel: return 2;
+            case op::EntryPoint: return 3;
+            case op::ExecutionMode: return 4;
+            case op::Name: case op::MemberName: return 5;
+            case op::Decorate: case op::MemberDecorate: return 6;
+            case op::Function: return 8;
+            default: return 7;
+        }
+    };
+    int section = 0;
+    bool in_fn = false, fn_seen = false, block_open = false, shader_cap = false, local_ok = false, entry = false;
+    uint32_t max_id = 0;
+    size_t i = 5;
+    while (i < w.size()) {
+        const uint32_t wc = w[i] >> 16, opc = w[i] & 0xFFFF;
+        if (wc == 0 || i + wc > w.size()) return "bad instruction word count";
+        const uint32_t* o = &w[i + 1];
+        const uint32_t n = wc - 1;
+        if (!in_fn) {
+            if (fn_seen) return "instruction after OpFunctionEnd";
+            const int s = section_of(opc);
+            if (s < section) return "logical layout order violated";
+            section = s;
+        }
+        switch (opc) {
+            case op::Capability: shader_cap |= n == 1 && o[0] == 1; break;
+            case op::EntryPoint: entry = n >= 3 && o[0] == kExecModelGLCompute; break;
+            case op::ExecutionMode: local_ok = n == 5 && o[1] == kExecModeLocalSize && o[2] == want_local_x && o[3] == 1 && o[4] == 1; break;
+            case op::Function: in_fn = true; if (!define(o[1])) return "bad function id"; max_id = std::max(max_id, o[1]); break;
+            case op::FunctionEnd: if (block_open) return "unterminated block"; in_fn = false; fn_seen = true; break;
+            case op::Label:
+                if (!in_fn || block_open) return "OpLabel outside function or inside open block";
+                block_open = true;
+                if (!define(o[0])) return "label id redefined/out of bound";
+                max_id = std::max(max_id, o[0]);
+                break;
+            case op::Branch: case op::BranchConditional: case op::Return:
+                if (!block_open) return "terminator outside block";
+                block_open = false;
+                break;
+            default: break;
+        }
+        if (in_fn && opc != op::Function && opc != op::Label && !block_open &&
+            opc != op::Branch && opc != op::BranchConditional && opc != op::Return)
+            return "instruction outside any block";
+        // result ids
+        uint32_t rid = 0;
+        switch (opc) {
+            case op::ExtInstImport: case op::TypeVoid: case op::TypeBool: case op::TypeInt: case op::TypeFloat:
+            case op::TypeVector: case op::TypeArray: case op::TypeRuntimeArray: case op::TypeStruct:
+            case op::TypePointer: case op::TypeFunction:
+                rid = o[0];
+                break;
+            case op::Name: case op::MemberName: case op::MemoryModel: case op::EntryPoint: case op::ExecutionMode:
+            case op::Capability: case op::Decorate: case op::MemberDecorate: case op::Store: case op::ControlBarrier:
+            case op::LoopMerge: case op::SelectionMerge: case op::Label: case op::Branch: case op::BranchConditional:
+            case op::Return: case op::FunctionEnd: case op::Function:
+                break;
+            default:
+                if (n < 2) return "result-typed instruction too short";
+                if (o[0] >= bound || !defined[o[0]]) return "result type used before definition";
+                rid = o[1];
+        }
+        if (rid) {
+            if (!define(rid)) return "result id redefined or out of bound";
+            max_id = std::max(max_id, rid);
+        }
+        i += wc;
+    }
+    if (in_fn || !fn_seen) return "missing or unterminated function";
+    if (!shader_cap) return "missing Capability Shader";
+    if (!entry) return "missing GLCompute entry point";
+    if (!local_ok) return "bad LocalSize";
+    if (max_id + 1 != bound) return "bound is not tight";
+    return {};
+}
+
+}  // namespace warpgrid::vulkan::spirv

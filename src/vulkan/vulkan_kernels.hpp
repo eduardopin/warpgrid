@@ -1,17 +1,20 @@
-// WarpGrid portable Vulkan LLM kernels: the 7 SPIR-V compute pipelines, Q4_0 packing,
-// double-precision CPU golden references and a single-token transformer-block benchmark.
+// WarpGrid portable Vulkan LLM kernels: the 9 SPIR-V compute pipelines (built at runtime in pure
+// C++20 by spv_builder.hpp), repacked Q4_0 and native GGUF Q4_0 / Q4_1 packing, double-precision CPU
+// golden references and a single-token transformer-block benchmark.
 #pragma once
 
-#include "spirv_shaders.hpp"
+#include "spv_builder.hpp"
 #include "vulkan_runtime.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -80,7 +83,121 @@ inline void dequantize_q4_0(const uint32_t* q, size_t M, size_t K, float* out) {
 }
 
 // ---------------------------------------------------------------------------
-// Push-constant blocks (must match scripts/gen_vulkan_spirv.py; all members 4 bytes)
+// Native GGUF / ggml Q4 blocks (byte-exact with src/gguf_loader.hpp kQ4_0Bytes / kQ4_1Bytes):
+//   Q4_0: 18 B = fp16 d | qs[16]           w = (q - 8) * d
+//   Q4_1: 20 B = fp16 d | fp16 m | qs[16]  w = q * d + m
+// Element j < 16 is the low nibble of qs[j], element j + 16 the high nibble. A row of K weights is K/32
+// consecutive blocks; rows are consecutive. The Vulkan kernels read a mmap'd GGUF tensor as-is (no
+// requantization); its device buffer only needs to be padded to a multiple of 4 bytes, because the
+// shader reads the 18-byte blocks with 32-bit aligned loads.
+// ---------------------------------------------------------------------------
+enum class GgufQ4 { Q4_0, Q4_1 };
+
+constexpr uint32_t gguf_block_bytes(GgufQ4 f) {
+    return f == GgufQ4::Q4_0 ? spirv::kGgufQ4_0BlockBytes : spirv::kGgufQ4_1BlockBytes;
+}
+inline size_t gguf_q4_bytes(GgufQ4 f, size_t M, size_t K) { return M * (K / kQ4Block) * gguf_block_bytes(f); }
+inline size_t pad4(size_t bytes) { return (bytes + 3) & ~size_t(3); }
+
+// IEEE fp16 <-> fp32. fp32 -> fp16 rounds to nearest even (same bit trick as ggml's reference
+// GGML_FP32_TO_FP16); fp16 -> fp32 is exact.
+inline float fp16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16, e = (h >> 10) & 0x1Fu, m = h & 0x3FFu;
+    float f;
+    if (e == 0) {
+        f = std::ldexp(static_cast<float>(m), -24);  // zero / subnormal
+        return sign ? -f : f;
+    }
+    const uint32_t bits = sign | (e == 31 ? 0x7F800000u | (m << 13) : ((e + 112u) << 23) | (m << 13));
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+inline uint16_t f32_to_fp16(float f) {
+    auto bits_of = [](float v) { uint32_t u; std::memcpy(&u, &v, 4); return u; };
+    auto from_bits = [](uint32_t u) { float v; std::memcpy(&v, &u, 4); return v; };
+    float base = (std::fabs(f) * 0x1.0p+112f) * 0x1.0p-110f;
+    const uint32_t w = bits_of(f), shl1_w = w + w, sign = w & 0x80000000u;
+    uint32_t bias = shl1_w & 0xFF000000u;
+    if (bias < 0x71000000u) bias = 0x71000000u;
+    base = from_bits((bias >> 1) + 0x07800000u) + base;
+    const uint32_t bits = bits_of(base);
+    const uint32_t nonsign = ((bits >> 13) & 0x00007C00u) + (bits & 0x00000FFFu);
+    return static_cast<uint16_t>((sign >> 16) | (shl1_w > 0xFF000000u ? 0x7E00u : nonsign));
+}
+
+// llama.cpp quantize_row_q4_0_ref / quantize_row_q4_1_ref, written to a buffer padded to 4 bytes.
+inline std::vector<uint8_t> quantize_gguf_q4(GgufQ4 f, const float* w, size_t M, size_t K) {
+    if (K % kQ4Block) throw std::invalid_argument("quantize_gguf_q4: K must be a multiple of 32");
+    const size_t nb = K / kQ4Block, bb = gguf_block_bytes(f);
+    std::vector<uint8_t> out(pad4(gguf_q4_bytes(f, M, K)), 0);
+    for (size_t r = 0; r < M; ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            const float* x = w + r * K + b * kQ4Block;
+            uint8_t* blk = out.data() + (r * nb + b) * bb;
+            uint8_t* qs = blk + (f == GgufQ4::Q4_0 ? 2 : 4);
+            if (f == GgufQ4::Q4_0) {
+                float amax = 0.0f, maxv = 0.0f;
+                for (uint32_t j = 0; j < kQ4Block; ++j)
+                    if (std::fabs(x[j]) > amax) amax = std::fabs(x[j]), maxv = x[j];
+                const float d = maxv / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+                const uint16_t dh = f32_to_fp16(d);
+                std::memcpy(blk, &dh, 2);
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const int q0 = std::clamp(static_cast<int>(x[j] * id + 8.5f), 0, 15);
+                    const int q1 = std::clamp(static_cast<int>(x[j + 16] * id + 8.5f), 0, 15);
+                    qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                }
+            } else {
+                float mn = FLT_MAX, mx = -FLT_MAX;
+                for (uint32_t j = 0; j < kQ4Block; ++j) mn = std::min(mn, x[j]), mx = std::max(mx, x[j]);
+                const float d = (mx - mn) / 15.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+                const uint16_t dh = f32_to_fp16(d), mh = f32_to_fp16(mn);
+                std::memcpy(blk, &dh, 2);
+                std::memcpy(blk + 2, &mh, 2);
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const int q0 = std::clamp(static_cast<int>((x[j] - mn) * id + 0.5f), 0, 15);
+                    const int q1 = std::clamp(static_cast<int>((x[j + 16] - mn) * id + 0.5f), 0, 15);
+                    qs[j] = static_cast<uint8_t>(q0 | (q1 << 4));
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Same arithmetic as src/gguf_loader.hpp dequant_block_q4_0 / dequant_block_q4_1.
+inline void dequantize_gguf_q4(GgufQ4 f, const uint8_t* q, size_t M, size_t K, float* out) {
+    const size_t nb = K / kQ4Block, bb = gguf_block_bytes(f);
+    for (size_t g = 0; g < M * nb; ++g) {
+        const uint8_t* blk = q + g * bb;
+        uint16_t dh, mh = 0;
+        std::memcpy(&dh, blk, 2);
+        if (f == GgufQ4::Q4_1) std::memcpy(&mh, blk + 2, 2);
+        const float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+        const uint8_t* qs = blk + (f == GgufQ4::Q4_0 ? 2 : 4);
+        float* y = out + g * kQ4Block;
+        for (uint32_t j = 0; j < 16; ++j) {
+            if (f == GgufQ4::Q4_0) {
+                y[j] = d * static_cast<float>(static_cast<int>(qs[j] & 0xF) - 8);
+                y[j + 16] = d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8);
+            } else {
+                y[j] = static_cast<float>(qs[j] & 0xF) * d + m;
+                y[j + 16] = static_cast<float>(qs[j] >> 4) * d + m;
+            }
+        }
+    }
+}
+
+// Device buffer holding a raw GGUF Q4 tensor exactly as stored in the file (e.g. a pointer into the
+// mmap'd model): copied verbatim, zero requantization, size padded to a multiple of 4 bytes.
+inline VkBuf make_gguf_weight_buffer(VkContext& ctx, const void* raw, size_t bytes) {
+    VkBuf b(ctx, pad4(bytes));
+    b.upload(raw, bytes);
+    return b;
+}
+
+// ---------------------------------------------------------------------------
+// Push-constant blocks (must match spv_builder.hpp; all members 4 bytes)
 // ---------------------------------------------------------------------------
 struct PcRmsNorm { uint32_t n; float eps; };
 struct PcN { uint32_t n; };
@@ -92,21 +209,24 @@ static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcGemv) =
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 7);
-        const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)}, {Kernel::silu_mul_f32, sizeof(PcN)},
-                                 {Kernel::rope_f32, sizeof(PcRope)},       {Kernel::gemv_f32, sizeof(PcGemv)},
-                                 {Kernel::gemv_q4_0, sizeof(PcGemv)},      {Kernel::softmax_f32, sizeof(PcN)},
-                                 {Kernel::attn_decode_f32, sizeof(PcAttn)}};
+        static_assert(static_cast<uint32_t>(Kernel::count) == 9);
+        const auto& shaders = spirv::shaders();  // built once per process, < 1 ms
+        const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},  {Kernel::silu_mul_f32, sizeof(PcN)},
+                                 {Kernel::rope_f32, sizeof(PcRope)},        {Kernel::gemv_f32, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_0, sizeof(PcGemv)},       {Kernel::softmax_f32, sizeof(PcN)},
+                                 {Kernel::attn_decode_f32, sizeof(PcAttn)}, {Kernel::gemv_q4_0_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_1_gguf, sizeof(PcGemv)}};
         for (const auto& p : push) {
-            const auto& s = spirv::kShaders[static_cast<uint32_t>(p.k)];
+            const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
                 throw std::logic_error(std::string(s.name) + ": host push-constant struct out of sync with SPIR-V");
         }
         if (ctx.info().max_wg_invocations < spirv::kLocalSize || ctx.info().max_wg_size[0] < spirv::kLocalSize)
             throw std::runtime_error("device cannot run workgroups of " + std::to_string(spirv::kLocalSize));
         for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
-            const auto& s = spirv::kShaders[i];
-            pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code, s.words, s.num_bindings, s.push_constant_bytes);
+            const auto& s = shaders[i];
+            pipes_[i] = std::make_unique<VkComputePipeline>(ctx, s.name, s.code.data(), s.code.size(), s.num_bindings,
+                                                            s.push_constant_bytes);
         }
     }
 
@@ -150,6 +270,27 @@ public:
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::gemv_q4_0), {Wq, x, y}, &pc, g.first, g.second);
     }
+    // y[M] (+)= dequant(W)[M, K] x[K] straight from a native GGUF Q4_0 (18 B) or Q4_1 (20 B) tensor
+    // (K % 32 == 0). The bound range of W must cover pad4(gguf_q4_bytes(fmt, M, K)) bytes.
+    void gemv_gguf_q4(VkBatch& b, GgufQ4 fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
+                      bool accumulate = false) const {
+        if (K % kQ4Block) throw std::invalid_argument("gemv_gguf_q4: K must be a multiple of 32");
+        if (!W.buf) throw std::invalid_argument("gemv_gguf_q4: null weight buffer");
+        const uint64_t need = pad4(gguf_q4_bytes(fmt, M, K));
+        const uint64_t have = W.range != VK_WHOLE_SIZE ? W.range : W.buf->size() - std::min(W.offset, W.buf->size());
+        if (have < need) throw std::invalid_argument("gemv_gguf_q4: weight binding smaller than the padded GGUF tensor");
+        PcGemv pc{M, K, accumulate ? 1u : 0u};
+        const uint32_t R = spirv::kQ4_0RowsPerGroup;
+        auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(fmt == GgufQ4::Q4_0 ? Kernel::gemv_q4_0_gguf : Kernel::gemv_q4_1_gguf), {W, x, y}, &pc,
+                   g.first, g.second);
+    }
+    void gemv_q4_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false) const {
+        gemv_gguf_q4(b, GgufQ4::Q4_0, W, x, y, M, K, acc);
+    }
+    void gemv_q4_1_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false) const {
+        gemv_gguf_q4(b, GgufQ4::Q4_1, W, x, y, M, K, acc);
+    }
     // y[r, :] = softmax(x[r, :])
     void softmax(VkBatch& b, BufView x, BufView y, uint32_t rows, uint32_t ncols) const {
         PcN pc{ncols};
@@ -176,10 +317,13 @@ public:
         }
         return t;
     }
+    // Thread-safe: the cache is guarded by rope_mu_; map nodes (and the VkBuf behind each unique_ptr) are
+    // never moved or erased, so the returned reference stays valid for the lifetime of VkKernels.
     const VkBuf& rope_freqs(uint32_t head_dim, float theta) const {
         uint32_t tbits;
         std::memcpy(&tbits, &theta, 4);
         const uint64_t key = (static_cast<uint64_t>(head_dim) << 32) | tbits;
+        std::lock_guard<std::mutex> lk(rope_mu_);
         auto it = rope_freqs_.find(key);
         if (it == rope_freqs_.end()) {
             auto buf = std::make_unique<VkBuf>(*ctx_, head_dim * sizeof(float));
@@ -196,6 +340,7 @@ private:
     };
     VkContext* ctx_;
     std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(Kernel::count)> pipes_;
+    mutable std::mutex rope_mu_;  // guards rope_freqs_ (lazily filled from const methods)
     mutable std::map<uint64_t, std::unique_ptr<VkBuf>> rope_freqs_;
 };
 
@@ -238,6 +383,32 @@ inline void gemv(const float* W, const float* x, float* y, size_t M, size_t K, b
         double acc = 0.0;
         const float* w = W + r * K;
         for (size_t k = 0; k < K; ++k) acc += static_cast<double>(w[k]) * x[k];
+        y[r] = static_cast<float>(acc + (accumulate ? y[r] : 0.0));
+    }
+}
+
+// Exact golden straight from the raw GGUF Q4 bytes: every weight ((q - 8) * d or q * d + m with the
+// fp16 d/m decoded exactly) and every product/sum in double.
+inline void gemv_gguf_q4(GgufQ4 f, const uint8_t* q, const float* x, float* y, size_t M, size_t K,
+                         bool accumulate = false) {
+    const size_t nb = K / kQ4Block, bb = gguf_block_bytes(f);
+    for (size_t r = 0; r < M; ++r) {
+        double acc = 0.0;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = q + (r * nb + b) * bb;
+            uint16_t dh, mh = 0;
+            std::memcpy(&dh, blk, 2);
+            if (f == GgufQ4::Q4_1) std::memcpy(&mh, blk + 2, 2);
+            const double d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+            const uint8_t* qs = blk + (f == GgufQ4::Q4_0 ? 2 : 4);
+            const float* xb = x + b * kQ4Block;
+            for (uint32_t j = 0; j < 16; ++j) {
+                const double q0 = qs[j] & 0xF, q1 = qs[j] >> 4;
+                const double w0 = f == GgufQ4::Q4_0 ? (q0 - 8.0) * d : q0 * d + m;
+                const double w1 = f == GgufQ4::Q4_0 ? (q1 - 8.0) * d : q1 * d + m;
+                acc += w0 * xb[j] + w1 * xb[j + 16];
+            }
+        }
         y[r] = static_cast<float>(acc + (accumulate ? y[r] : 0.0));
     }
 }
@@ -334,10 +505,23 @@ struct BlockShape {
     uint64_t largest_matrix_bytes() const { return uint64_t(ffn) * hidden * 4; }
 };
 
+// Weight storage of the benchmarked block: FP32, repacked Q4_0 (f32 scale, 20 B), or native GGUF
+// Q4_0 (18 B) / Q4_1 (20 B) tensors consumed as-is.
+enum class WeightFormat { F32, Q4_0, GGUF_Q4_0, GGUF_Q4_1 };
+
+inline const char* weight_format_name(WeightFormat f) {
+    switch (f) {
+        case WeightFormat::F32: return "FP32";
+        case WeightFormat::Q4_0: return "Q4_0";
+        case WeightFormat::GGUF_Q4_0: return "GGUF-Q4_0(18B)";
+        default: return "GGUF-Q4_1(20B)";
+    }
+}
+
 struct BlockResult {
-    bool q4 = false;
+    WeightFormat fmt = WeightFormat::F32;
     bool verified = false;
-    double max_err = 0.0;          // GPU block output vs CPU golden (dequantized weights for Q4_0)
+    double max_err = 0.0;          // GPU block output vs CPU golden (dequantized weights for Q4 formats)
     double ms_gpu = -1.0;          // per layer, GPU timestamps (median)
     double ms_wall = 0.0;          // per layer, host wall clock incl. submit (median)
     double bytes = 0.0;            // bytes streamed per layer (weights + KV cache + activations)
@@ -347,16 +531,16 @@ struct BlockResult {
 
 // Runs RMSNorm -> Q/K/V GEMV (K,V written straight into the KV-cache slot) -> RoPE(q,k) -> GQA decode
 // attention over ctx positions -> O-proj (+residual) -> RMSNorm -> gate/up GEMV -> SiLU*up -> down GEMV
-// (+residual), in FP32 or Q4_0 weights. Verifies one layer against the CPU golden reference, then times
+// (+residual), with `fmt` weights. Verifies one layer against the CPU golden reference, then times
 // `layers_per_submit` layers per command buffer over `iters` submissions.
-inline BlockResult bench_transformer_block(VkContext& ctx, const VkKernels& k, const BlockShape& S, bool q4, int iters,
-                                           uint32_t layers_per_submit = 8, uint64_t seed = 1234) {
+inline BlockResult bench_transformer_block(VkContext& ctx, const VkKernels& k, const BlockShape& S, WeightFormat fmt,
+                                           int iters, uint32_t layers_per_submit = 8, uint64_t seed = 1234) {
     const DeviceInfo& di = ctx.info();
     const uint64_t H = S.hidden, QD = S.q_dim(), KVD = S.kv_dim(), F = S.ffn;
     const uint32_t pos = S.ctx - 1;
     if ((KVD * 4 * pos) % di.min_storage_offset_align) throw std::runtime_error("KV slot offset misaligned for device");
     BlockResult res;
-    res.q4 = q4;
+    res.fmt = fmt;
     Rng rng(seed);
 
     struct Mat {
@@ -374,12 +558,19 @@ inline BlockResult bench_transformer_block(VkContext& ctx, const VkKernels& k, c
         m.w.resize(m.M * m.K);
         const float a = m.scale * std::sqrt(3.0f / static_cast<float>(m.K));
         rng.fill(m.w, -a, a);
-        if (q4) {
+        if (fmt == WeightFormat::Q4_0) {
             std::vector<uint32_t> qw = quantize_q4_0(m.w.data(), m.M, m.K);
             dequantize_q4_0(qw.data(), m.M, m.K, m.w.data());  // CPU golden uses exactly the GPU's weights
             m.buf = VkBuf(ctx, qw.size() * 4);
             m.buf.upload(qw);
             weight_bytes += static_cast<double>(qw.size()) * 4;
+        } else if (fmt == WeightFormat::GGUF_Q4_0 || fmt == WeightFormat::GGUF_Q4_1) {
+            const GgufQ4 gf = fmt == WeightFormat::GGUF_Q4_0 ? GgufQ4::Q4_0 : GgufQ4::Q4_1;
+            std::vector<uint8_t> qb = quantize_gguf_q4(gf, m.w.data(), m.M, m.K);
+            dequantize_gguf_q4(gf, qb.data(), m.M, m.K, m.w.data());  // golden = exact GPU weights
+            const size_t raw = gguf_q4_bytes(gf, m.M, m.K);
+            m.buf = make_gguf_weight_buffer(ctx, qb.data(), raw);
+            weight_bytes += static_cast<double>(raw);
         } else {
             m.buf = VkBuf(ctx, m.w.size() * 4);
             m.buf.upload(m.w);
@@ -405,8 +596,12 @@ inline BlockResult bench_transformer_block(VkContext& ctx, const VkKernels& k, c
     const float scale = 1.0f / std::sqrt(static_cast<float>(S.head_dim));
 
     auto gemv = [&](VkBatch& b, const Mat& m, BufView x, BufView y, bool acc) {
-        if (q4) k.gemv_q4_0(b, m.buf, x, y, m.M, m.K, acc);
-        else k.gemv_f32(b, m.buf, x, y, m.M, m.K, acc);
+        switch (fmt) {
+            case WeightFormat::Q4_0: k.gemv_q4_0(b, m.buf, x, y, m.M, m.K, acc); break;
+            case WeightFormat::GGUF_Q4_0: k.gemv_q4_0_gguf(b, m.buf, x, y, m.M, m.K, acc); break;
+            case WeightFormat::GGUF_Q4_1: k.gemv_q4_1_gguf(b, m.buf, x, y, m.M, m.K, acc); break;
+            default: k.gemv_f32(b, m.buf, x, y, m.M, m.K, acc);
+        }
     };
     auto record_layer = [&](VkBatch& b) {
         k.rmsnorm(b, b_hidden, b_attn_norm, b_xn, 1, H, S.eps);
