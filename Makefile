@@ -43,7 +43,7 @@ src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/
 $(TARGET): src/main.o src/metal/model_metal.o
 	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/cpu_moe.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR)
@@ -100,7 +100,7 @@ src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/rocm/rocm_arch.hpp src/sampling.hpp

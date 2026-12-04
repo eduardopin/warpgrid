@@ -65,6 +65,31 @@ __device__ __forceinline__ float4 load_bf16x4_f32(const __nv_bfloat16* p) {
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
+// Zero-I2F Q3/Q2 dot4 helpers with the EXACT unbiased code q (no overflow on finite inputs):
+// For an integer q in [0..2^23), IEEE-754 float(0x4B000000 | q) == 2^23 + q exactly, so
+// `__uint_as_float(0x4B000000u | q) - 8388608.0f` is the exact float q via 1 FADD (full-rate FP32
+// pipe) instead of a quarter-rate I2F. Unlike the old biased (q + 8) * x - 8 * x fold, a zero code
+// contributes exactly 0 * x == 0 even for huge finite BF16 x (e.g. 2^126), never inf - inf = NaN.
+__device__ __forceinline__ float q_code_f32(uint32_t q) {
+    return __uint_as_float(0x4B000000u | q) - 8388608.0f;
+}
+
+__device__ __forceinline__ float q3_dot4(uint32_t bgb, uint32_t hgb, float4 xv) {
+    float q0 = q_code_f32((bgb & 3u) | ((hgb & 1u) << 2));
+    float q1 = q_code_f32(((bgb >> 2) & 3u) | ((hgb & 2u) << 1));
+    float q2 = q_code_f32(((bgb >> 4) & 3u) | (hgb & 4u));
+    float q3 = q_code_f32(((bgb >> 6) & 3u) | ((hgb & 8u) >> 1));
+    return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+}
+
+__device__ __forceinline__ float q2_dot4(uint32_t bgb, float4 xv) {
+    float q0 = q_code_f32(bgb & 3u);
+    float q1 = q_code_f32((bgb >> 2) & 3u);
+    float q2 = q_code_f32((bgb >> 4) & 3u);
+    float q3 = q_code_f32((bgb >> 6) & 3u);
+    return fmaf(q0, xv.x, fmaf(q1, xv.y, fmaf(q2, xv.z, q3 * xv.w)));
+}
+
 // ============================================================================
 // 1. Rowwise FP8 E4M3 -> BF16 dequant (for --low-mem cuBLAS dense prefill)
 // ============================================================================
@@ -239,14 +264,8 @@ __global__ void moe_q3_w13_kernel(
                 uint32_t hgb = (hg_bits >> (h * 16 + q * 4)) & 0xFu;
                 uint32_t hub = (hu_bits >> (h * 16 + q * 4)) & 0xFu;
 
-                qg_x += (float)((bgb & 3u) | ((hgb & 1u) << 2)) * xv.x
-                      + (float)(((bgb >> 2) & 3u) | ((hgb & 2u) << 1)) * xv.y
-                      + (float)(((bgb >> 4) & 3u) | (hgb & 4u)) * xv.z
-                      + (float)(((bgb >> 6) & 3u) | ((hgb & 8u) >> 1)) * xv.w;
-                qu_x += (float)((bub & 3u) | ((hub & 1u) << 2)) * xv.x
-                      + (float)(((bub >> 2) & 3u) | ((hub & 2u) << 1)) * xv.y
-                      + (float)(((bub >> 4) & 3u) | (hub & 4u)) * xv.z
-                      + (float)(((bub >> 6) & 3u) | ((hub & 8u) >> 1)) * xv.w;
+                qg_x += q3_dot4(bgb, hgb, xv);
+                qu_x += q3_dot4(bub, hub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
@@ -310,10 +329,7 @@ __global__ void moe_q3_w2_kernel(
                     float4 av = ar4[hg * 8 + h * 4 + q];
                     uint32_t b = (pw >> (q * 8)) & 0xFFu;
                     uint32_t hb = (hw >> (h * 16 + q * 4)) & 0xFu;
-                    qa += (float)((b & 3u) | ((hb & 1u) << 2)) * av.x
-                        + (float)(((b >> 2) & 3u) | ((hb & 2u) << 1)) * av.y
-                        + (float)(((b >> 4) & 3u) | (hb & 4u)) * av.z
-                        + (float)(((b >> 6) & 3u) | ((hb & 8u) >> 1)) * av.w;
+                    qa += q3_dot4(b, hb, av);
                     sa += (av.x + av.y + av.z + av.w);
                 }
             }
@@ -378,10 +394,8 @@ __global__ void moe_q2_w13_kernel(
                 float4 xv = load_bf16x4_f32(xr + (hg * 32 + h * 16 + q * 4));
                 uint32_t bgb = (pg >> (q * 8)) & 0xFFu;
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
-                qg_x += (float)(bgb & 3u) * xv.x + (float)((bgb >> 2) & 3u) * xv.y
-                      + (float)((bgb >> 4) & 3u) * xv.z + (float)((bgb >> 6) & 3u) * xv.w;
-                qu_x += (float)(bub & 3u) * xv.x + (float)((bub >> 2) & 3u) * xv.y
-                      + (float)((bub >> 4) & 3u) * xv.z + (float)((bub >> 6) & 3u) * xv.w;
+                qg_x += q2_dot4(bgb, xv);
+                qu_x += q2_dot4(bub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
@@ -440,8 +454,7 @@ __global__ void moe_q2_w2_kernel(
                 for (int q = 0; q < 4; ++q) {
                     float4 av = ar4[hg * 8 + h * 4 + q];
                     uint32_t b = (pw >> (q * 8)) & 0xFFu;
-                    qa += (float)(b & 3u) * av.x + (float)((b >> 2) & 3u) * av.y
-                        + (float)((b >> 4) & 3u) * av.z + (float)((b >> 6) & 3u) * av.w;
+                    qa += q2_dot4(b, av);
                     sa += (av.x + av.y + av.z + av.w);
                 }
             }
@@ -516,14 +529,8 @@ __global__ void moe_single_q3_w13_kernel(
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
                 uint32_t hgb = (hg_bits >> (h * 16 + q * 4)) & 0xFu;
                 uint32_t hub = (hu_bits >> (h * 16 + q * 4)) & 0xFu;
-                qg_x += (float)((bgb & 3u) | ((hgb & 1u) << 2)) * xv.x
-                      + (float)(((bgb >> 2) & 3u) | ((hgb & 2u) << 1)) * xv.y
-                      + (float)(((bgb >> 4) & 3u) | (hgb & 4u)) * xv.z
-                      + (float)(((bgb >> 6) & 3u) | ((hgb & 8u) >> 1)) * xv.w;
-                qu_x += (float)((bub & 3u) | ((hub & 1u) << 2)) * xv.x
-                      + (float)(((bub >> 2) & 3u) | ((hub & 2u) << 1)) * xv.y
-                      + (float)(((bub >> 4) & 3u) | (hub & 4u)) * xv.z
-                      + (float)(((bub >> 6) & 3u) | ((hub & 8u) >> 1)) * xv.w;
+                qg_x += q3_dot4(bgb, hgb, xv);
+                qu_x += q3_dot4(bub, hub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
@@ -584,10 +591,7 @@ __global__ void moe_single_q3_w2_kernel(
                 float4 av = ar4[hg * 8 + h * 4 + q];
                 uint32_t b = (pw >> (q * 8)) & 0xFFu;
                 uint32_t hb = (hw >> (h * 16 + q * 4)) & 0xFu;
-                qa += (float)((b & 3u) | ((hb & 1u) << 2)) * av.x
-                    + (float)(((b >> 2) & 3u) | ((hb & 2u) << 1)) * av.y
-                    + (float)(((b >> 4) & 3u) | (hb & 4u)) * av.z
-                    + (float)(((b >> 6) & 3u) | ((hb & 8u) >> 1)) * av.w;
+                qa += q3_dot4(b, hb, av);
                 sa += (av.x + av.y + av.z + av.w);
             }
         }
@@ -648,10 +652,8 @@ __global__ void moe_single_q2_w13_kernel(
                 float4 xv = load_bf16x4_f32(xr + (hg * 32 + h * 16 + q * 4));
                 uint32_t bgb = (pg >> (q * 8)) & 0xFFu;
                 uint32_t bub = (pu >> (q * 8)) & 0xFFu;
-                qg_x += (float)(bgb & 3u) * xv.x + (float)((bgb >> 2) & 3u) * xv.y
-                      + (float)((bgb >> 4) & 3u) * xv.z + (float)((bgb >> 6) & 3u) * xv.w;
-                qu_x += (float)(bub & 3u) * xv.x + (float)((bub >> 2) & 3u) * xv.y
-                      + (float)((bub >> 4) & 3u) * xv.z + (float)((bub >> 6) & 3u) * xv.w;
+                qg_x += q2_dot4(bgb, xv);
+                qu_x += q2_dot4(bub, xv);
                 sx += (xv.x + xv.y + xv.z + xv.w);
             }
         }
@@ -707,8 +709,7 @@ __global__ void moe_single_q2_w2_kernel(
             for (int q = 0; q < 4; ++q) {
                 float4 av = ar4[hg * 8 + h * 4 + q];
                 uint32_t b = (pw >> (q * 8)) & 0xFFu;
-                qa += (float)(b & 3u) * av.x + (float)((b >> 2) & 3u) * av.y
-                    + (float)((b >> 4) & 3u) * av.z + (float)((b >> 6) & 3u) * av.w;
+                qa += q2_dot4(b, av);
                 sa += (av.x + av.y + av.z + av.w);
             }
         }
@@ -761,14 +762,14 @@ __global__ void moe_single_nvfp4_w13_kernel(
             uint32_t pg = (h == 0) ? bg.x : bg.y;
             uint32_t pu = (h == 0) ? bu.x : bu.y;
             #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                float2 gf = e2m1x2_q((pg >> (b * 8)) & 0xFFu);
-                float2 uf = e2m1x2_q((pu >> (b * 8)) & 0xFFu);
-                int col = blk * 16 + h * 8 + b * 2;
-                float x0 = __bfloat162float(xr[col]);
-                float x1 = __bfloat162float(xr[col + 1]);
-                lg = fmaf(gf.x, x0, fmaf(gf.y, x1, lg));
-                lu = fmaf(uf.x, x0, fmaf(uf.y, x1, lu));
+            for (int p = 0; p < 2; ++p) {
+                float4 xv = load_bf16x4_f32(xr + (blk * 16 + h * 8 + p * 4));
+                float2 gf0 = e2m1x2_q((pg >> (p * 16)) & 0xFFu);
+                float2 gf1 = e2m1x2_q((pg >> (p * 16 + 8)) & 0xFFu);
+                float2 uf0 = e2m1x2_q((pu >> (p * 16)) & 0xFFu);
+                float2 uf1 = e2m1x2_q((pu >> (p * 16 + 8)) & 0xFFu);
+                lg = fmaf(gf0.x, xv.x, fmaf(gf0.y, xv.y, fmaf(gf1.x, xv.z, fmaf(gf1.y, xv.w, lg))));
+                lu = fmaf(uf0.x, xv.x, fmaf(uf0.y, xv.y, fmaf(uf1.x, xv.z, fmaf(uf1.y, xv.w, lu))));
             }
         }
         acc_g = fmaf(lg, scg, acc_g);
@@ -805,7 +806,7 @@ __global__ void moe_single_nvfp4_w2_kernel(
     int64_t sb_I = inter >> 4;
     const uint2* w2p = reinterpret_cast<const uint2*>(w2_u8 + (int64_t)d * half_I);
     const uint8_t* s2r = w2_scale + (int64_t)d * sb_I;
-    const float* ar = act_in + (int64_t)m * inter;
+    const float4* ar4 = reinterpret_cast<const float4*>(act_in + (int64_t)m * inter);
 
     float acc = 0.0f;
     for (int blk = lane; blk < (int)sb_I; blk += 32) {
@@ -816,10 +817,11 @@ __global__ void moe_single_nvfp4_w2_kernel(
         for (int h = 0; h < 2; ++h) {
             uint32_t pw = (h == 0) ? bw.x : bw.y;
             #pragma unroll
-            for (int b = 0; b < 4; ++b) {
-                float2 wf = e2m1x2_q((pw >> (b * 8)) & 0xFFu);
-                int c = blk * 16 + h * 8 + b * 2;
-                loc = fmaf(wf.x, ar[c], fmaf(wf.y, ar[c + 1], loc));
+            for (int p = 0; p < 2; ++p) {
+                float4 av = ar4[blk * 4 + h * 2 + p];
+                float2 wf0 = e2m1x2_q((pw >> (p * 16)) & 0xFFu);
+                float2 wf1 = e2m1x2_q((pw >> (p * 16 + 8)) & 0xFFu);
+                loc = fmaf(wf0.x, av.x, fmaf(wf0.y, av.y, fmaf(wf1.x, av.z, fmaf(wf1.y, av.w, loc))));
             }
         }
         acc = fmaf(loc, sc, acc);
