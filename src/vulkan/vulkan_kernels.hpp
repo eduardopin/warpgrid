@@ -146,7 +146,8 @@ public:
     void gemv_q4_0(VkBatch& b, BufView Wq, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false) const {
         if (K % kQ4Block) throw std::invalid_argument("gemv_q4_0: K must be a multiple of 32");
         PcGemv pc{M, K, accumulate ? 1u : 0u};
-        auto g = grid_2d(M, ctx_->info().max_wg_count[0]);
+        const uint32_t R = spirv::kQ4_0RowsPerGroup;
+        auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::gemv_q4_0), {Wq, x, y}, &pc, g.first, g.second);
     }
     // y[r, :] = softmax(x[r, :])
