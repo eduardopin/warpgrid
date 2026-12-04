@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import struct
 import sys
 from dataclasses import dataclass
@@ -724,8 +725,15 @@ def k_rope_f32() -> Module:
             f_h, f_l = split(hi)
             pe = (((p_h * f_h - ph) + p_h * f_l) + p_l * f_h) + p_l * f_l  # p*hi == ph + pe exactly
             ang_lo = pe + p * lo
+            def reduce(k: Val) -> Val:
+                return ((ph - k * TWO_PI_C1) - k * TWO_PI_C2) + (ang_lo - k * TWO_PI_C3)
+            # fp32 ph * (1/2pi) is off by up to ~1/64 of a period near 2^21, so floor() can pick
+            # the adjacent k and leave |r| up to ~0.1 rad past pi: step k once and reduce again.
             k = m.ext(GLSL.Floor, "f32", ph * TWO_PI_INV + 0.5)
-            r = ((ph - k * TWO_PI_C1) - k * TWO_PI_C2) + (ang_lo - k * TWO_PI_C3)
+            r0 = reduce(k)
+            k = m.select(r0 > math.pi, k + 1.0, k)
+            k = m.select(r0 < -math.pi, k - 1.0, k)
+            r = reduce(k)
         c = m.ext(GLSL.Cos, "f32", r)
         s = m.ext(GLSL.Sin, "f32", r)
         x0 = m.load(x[base])
@@ -1281,6 +1289,9 @@ def selftest() -> int:
     n_nc = sum(1 for op, ops in parse(rope) if op == Op.Decorate and ops[1] == Dec.NoContraction)
     expect(n_nc >= 20, f"rope_f32: double-float angle ops decorated NoContraction ({n_nc})")
     expect(GLSL.Pow not in validate(rope, "rope_f32")["glsl_ops"], "rope_f32: no fp32 Pow (host double inv_freq)")
+    rope_ops = [op for op, _ in parse(rope)]
+    expect(rope_ops.count(Op.Select) == 2 and Op.FOrdGreaterThan in rope_ops and Op.FOrdLessThan in rope_ops,
+           "rope_f32: k wrap-corrected so Sin/Cos see |r| <= pi (2 OpSelect on FOrdGreaterThan/FOrdLessThan)")
     good = dict((n, w) for n, _, w in mods)["gemv_f32"]
     bad = list(good); bad[0] = 0x03022307
     rejects(bad, "byte-swapped magic")

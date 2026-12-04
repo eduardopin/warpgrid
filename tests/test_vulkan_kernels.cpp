@@ -179,7 +179,9 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
     struct RopeCase { uint32_t pos, hd, heads; float theta; };
     for (auto c : {RopeCase{0, 64, 4, 10000.0f}, RopeCase{7, 128, 8, 10000.0f}, RopeCase{123, 64, 32, 500000.0f},
                    RopeCase{1023, 128, 8, 500000.0f}, RopeCase{32767, 128, 2, 1000000.0f},
-                   RopeCase{131071, 128, 4, 10000000.0f}, RopeCase{spirv::kRopeMaxPos - 1, 64, 2, 10000.0f}}) {
+                   RopeCase{131071, 128, 4, 10000000.0f}, RopeCase{spirv::kRopeMaxPos - 1, 64, 2, 10000.0f},
+                   // fp32 floor(ph/2pi + 0.5) picks the adjacent period here (r = -3.1698 before the wrap fix)
+                   RopeCase{1647492, 128, 4, 10000.0f}, RopeCase{1647492, 128, 4, 500000.0f}}) {
         auto x = rand_vec(rng, size_t(c.heads) * c.hd, -2.0f, 2.0f);
         auto want = x;
         ref::rope(want.data(), c.pos, c.hd, c.heads, c.theta);
