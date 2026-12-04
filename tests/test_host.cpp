@@ -42,6 +42,7 @@ inline int32_t vaddvq_s32(int32x4_t a) { return a.v[0] + a.v[1] + a.v[2] + a.v[3
 #include "../src/sampling.hpp"
 #include "../src/ssd_prefix_cache.hpp"
 #include "metal/metal_smallbox.hpp"
+#include "rocm/rocm_arch.hpp"
 #include "../src/telemetry.hpp"
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
@@ -95,6 +96,63 @@ static void run_test(const char* name, void (*fn)()) {
     } else {
         printf("[FAIL] %s\n", name);
     }
+}
+
+static void expect_rocm_arch(
+    const char* name, ink::RocmArchFamily family, int wave_size,
+    bool mfma_bf16, bool mfma_fp8, bool wmma_bf16, bool wmma_fp8,
+    bool fp8_native, int lds_kb)
+{
+    const ink::RocmArchInfo info = ink::parse_rocm_arch(name);
+    EXPECT_EQ(info.family, family);
+    EXPECT_EQ(info.wave_size, wave_size);
+    EXPECT_EQ(info.has_mfma_bf16, mfma_bf16);
+    EXPECT_EQ(info.has_mfma_fp8, mfma_fp8);
+    EXPECT_EQ(info.has_wmma_bf16, wmma_bf16);
+    EXPECT_EQ(info.has_wmma_fp8, wmma_fp8);
+    EXPECT_EQ(info.has_fp8_native, fp8_native);
+    EXPECT_EQ(info.lds_per_cu_kb, lds_kb);
+    EXPECT_TRUE(info.recommended_block_threads >= wave_size);
+    EXPECT_EQ(info.recommended_block_threads % wave_size, 0);
+    EXPECT_TRUE(info.recommended_block_threads <= 1024);
+    EXPECT_TRUE(!(info.has_mfma_bf16 && info.has_wmma_bf16));
+    EXPECT_TRUE(!info.has_mfma_fp8 || (info.has_mfma_bf16 && info.has_fp8_native));
+    EXPECT_TRUE(!info.has_wmma_fp8 || (info.has_wmma_bf16 && info.has_fp8_native));
+}
+
+static void test_rocm_arch_classification() {
+    using F = ink::RocmArchFamily;
+    expect_rocm_arch("gfx90a", F::CDNA2, 64, true, false, false, false, false, 64);
+    expect_rocm_arch("gfx940", F::CDNA3, 64, true, true, false, false, true, 64);
+    expect_rocm_arch("gfx941", F::CDNA3, 64, true, true, false, false, true, 64);
+    expect_rocm_arch("gfx942", F::CDNA3, 64, true, true, false, false, true, 64);
+    expect_rocm_arch("gfx950", F::CDNA4, 64, true, true, false, false, true, 160);
+
+    expect_rocm_arch("gfx1030", F::RDNA2, 32, false, false, false, false, false, 64);
+    expect_rocm_arch("gfx1031", F::RDNA2, 32, false, false, false, false, false, 64);
+    expect_rocm_arch("gfx1032", F::RDNA2, 32, false, false, false, false, false, 64);
+    expect_rocm_arch("gfx1100", F::RDNA3, 32, false, false, true, false, false, 64);
+    expect_rocm_arch("gfx1101", F::RDNA3, 32, false, false, true, false, false, 64);
+    expect_rocm_arch("gfx1102", F::RDNA3, 32, false, false, true, false, false, 64);
+    expect_rocm_arch("gfx1103", F::RDNA3, 32, false, false, true, false, false, 64);
+    expect_rocm_arch("gfx1200", F::RDNA4, 32, false, false, true, true, true, 64);
+    expect_rocm_arch("gfx1201", F::RDNA4, 32, false, false, true, true, true, 64);
+
+    expect_rocm_arch("gfx90a:sramecc+:xnack-", F::CDNA2, 64, true, false, false, false, false, 64);
+    expect_rocm_arch("gfx942:sramecc-:xnack+", F::CDNA3, 64, true, true, false, false, true, 64);
+    expect_rocm_arch("gfx950:sramecc+:xnack-", F::CDNA4, 64, true, true, false, false, true, 160);
+    expect_rocm_arch("gfx1030:xnack-", F::RDNA2, 32, false, false, false, false, false, 64);
+    expect_rocm_arch("gfx1100:sramecc+:xnack-", F::RDNA3, 32, false, false, true, false, false, 64);
+    expect_rocm_arch("gfx1201:xnack-", F::RDNA4, 32, false, false, true, true, true, 64);
+
+    const ink::RocmArchInfo unknown = ink::parse_rocm_arch("gfx9999:xnack-");
+    EXPECT_EQ(unknown.family, F::Unknown);
+    EXPECT_EQ(unknown.wave_size, 0);
+    EXPECT_EQ(unknown.recommended_block_threads, 0);
+    EXPECT_EQ(ink::parse_rocm_arch(nullptr).family, F::Unknown);
+    EXPECT_EQ(ink::parse_rocm_arch("gfx11000").family, F::Unknown);
+    EXPECT_EQ(std::string(ink::rocm_arch_family_name(F::RDNA4)), std::string("RDNA4"));
+    EXPECT_EQ(std::string(ink::rocm_arch_family_name(F::Unknown)), std::string("Unknown"));
 }
 
 static void test_json_roundtrip_and_escaping() {
@@ -7643,7 +7701,34 @@ static void test_tokenizer_template_dispatch_decoupling() {
     EXPECT_TRUE(!itok.parse_tool_call("   \n\t  ", fname, fargs));
 }
 
+static void test_rocm_rdna35_apu_classification() {
+    using F = ink::RocmArchFamily;
+    for (const char* a : {"gfx1150", "gfx1151", "gfx1152", "gfx1151:xnack-", "gfx1150:sramecc+:xnack-"}) {
+        expect_rocm_arch(a, F::RDNA3, 32, false, false, true, false, false, 64);
+        const ink::RocmArchInfo info = ink::parse_rocm_arch(a);
+        EXPECT_TRUE(info.is_rdna35);
+        EXPECT_TRUE(info.is_apu);
+        EXPECT_EQ(info.recommended_block_threads, 256);
+        EXPECT_EQ(std::string(ink::rocm_arch_family_name(info.family)), std::string("RDNA3"));
+    }
+    // RDNA3 dGPUs are neither RDNA 3.5 nor APUs; Phoenix / Hawk Point (gfx1103) is an RDNA3 APU.
+    for (const char* a : {"gfx1100", "gfx1101", "gfx1102"}) {
+        EXPECT_TRUE(!ink::parse_rocm_arch(a).is_rdna35);
+        EXPECT_TRUE(!ink::parse_rocm_arch(a).is_apu);
+    }
+    EXPECT_TRUE(ink::parse_rocm_arch("gfx1103").is_apu && !ink::parse_rocm_arch("gfx1103").is_rdna35);
+    EXPECT_TRUE(!ink::parse_rocm_arch("gfx1201").is_apu && !ink::parse_rocm_arch("gfx942").is_rdna35);
+    // Near-miss tokens stay Unknown (no prefix matching).
+    for (const char* a : {"gfx115", "gfx1153", "gfx11510", "gfx1151x", "gfx1151-"}) {
+        const ink::RocmArchInfo u = ink::parse_rocm_arch(a);
+        EXPECT_EQ(u.family, F::Unknown);
+        EXPECT_TRUE(!u.is_rdna35 && !u.is_apu && u.wave_size == 0);
+    }
+}
+
 int main() {
+    run_test("test_rocm_arch_classification", test_rocm_arch_classification);
+    run_test("test_rocm_rdna35_apu_classification", test_rocm_rdna35_apu_classification);
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);

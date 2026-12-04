@@ -3,6 +3,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
 #include <cstdint>
+#include "rocm/rocm_arch.hpp"
 
 namespace ink {
 

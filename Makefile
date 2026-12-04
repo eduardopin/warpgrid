@@ -49,7 +49,7 @@ src/models/qwen4/metal/model.o: src/models/qwen4/metal/model.mm src/models/qwen4
 $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o
 	$(CXX) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/rocm/rocm_arch.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
@@ -69,15 +69,24 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
-ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
-ifeq ($(ROCM_ARCH),)
+# Consumer multi-target preset; override ROCM_ARCH with a comma- or
+# space-separated list to build a different fat binary.
+ROCM_PROFILE ?=
+ifeq ($(ROCM_PROFILE),consumer)
+ROCM_ARCH ?= gfx1030,gfx1100,gfx1201
+else
+ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{arch=$$2; sub(/:.*/, "", arch); print arch; exit}')
+endif
+ifeq ($(strip $(ROCM_ARCH)),)
 ROCM_ARCH := gfx950
 endif
+comma := ,
+ROCM_ARCH_LIST := $(strip $(subst $(comma), ,$(ROCM_ARCH)))
 CXXFLAGS := -O3 -std=c++20 -Isrc -DWARPGRID_ROCM -DHIPBLAS_V2 -Wall -Wno-unused-function -pthread
-HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
+HIPFLAGS := $(CXXFLAGS) $(addprefix --offload-arch=,$(ROCM_ARCH_LIST))
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp
+ROCM_HDRS := src/models/inkling/rocm/model.hpp src/models/inkling/rocm/kernels.hpp src/models/inkling/rocm/dspark.hpp src/models/qwen4/rocm/model.hpp src/models/qwen4/rocm/kernels.hpp src/rocm/rocm_arch.hpp
 ROCM_OBJS := src/main_rocm.o src/models/inkling/rocm/model.o src/models/inkling/rocm/kernels.o src/models/inkling/rocm/dspark.o src/models/qwen4/rocm/model.o src/models/qwen4/rocm/kernels.o
 
 all: $(TARGET)
@@ -88,7 +97,7 @@ src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
 src/models/inkling/rocm/model.o: src/models/inkling/rocm/model.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/model.hip -o src/models/inkling/rocm/model.o
 
-src/models/inkling/rocm/kernels.o: src/models/inkling/rocm/kernels.hip src/models/inkling/rocm/kernels.hpp src/sampling.hpp
+src/models/inkling/rocm/kernels.o: src/models/inkling/rocm/kernels.hip src/models/inkling/rocm/kernels.hpp src/rocm/rocm_arch.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/models/inkling/rocm/kernels.hip -o src/models/inkling/rocm/kernels.o
 
 src/models/inkling/rocm/dspark.o: src/models/inkling/rocm/dspark.hip $(COMMON_HDRS) $(ROCM_HDRS)
@@ -103,10 +112,10 @@ src/models/qwen4/rocm/kernels.o: src/models/qwen4/rocm/kernels.hip src/models/qw
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/rocm/rocm_arch.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/sampling.hpp
+tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/rocm/rocm_arch.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
@@ -139,7 +148,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+tests/test_host: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/rocm/rocm_arch.hpp src/cpu_moe.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)

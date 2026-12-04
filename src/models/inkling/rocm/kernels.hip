@@ -63,17 +63,11 @@ __constant__ float kE4M3Lut[256] = {
 };
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v += __shfl_down(v, offset);
-    }
-    return v;
+    return wg_wave_reduce_sum(v);
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {
-    for (int offset = warpSize >> 1; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_down(v, offset));
-    }
-    return v;
+    return wg_wave_reduce_max(v);
 }
 
 __device__ __forceinline__ float block_reduce_sum(float v) {
@@ -2736,6 +2730,75 @@ __global__ void qrgs_prep_rel_fused_wave64_kernel(
     }
 }
 
+// Wave32 fallback for the fused QRGS preparation.  A Q head contains 128
+// scalars, so reducing it as 64 bf16x2 values is only correct for Wave64.
+// This scalar version deliberately uses the block reducer across all 128
+// lanes and keeps the existing Wave64 kernel untouched.
+__global__ void qrgs_prep_rel_fused_wave32_kernel(
+    const __hip_bfloat16* __restrict__ qrgs,
+    const __hip_bfloat16* __restrict__ q_scale,
+    const __hip_bfloat16* __restrict__ r_scale,
+    const __hip_bfloat16* __restrict__ rel_proj,
+    __hip_bfloat16* __restrict__ Q_out,
+    __hip_bfloat16* __restrict__ gate_out,
+    __hip_bfloat16* __restrict__ sinks_out,
+    __hip_bfloat16* __restrict__ rel_logits_out,
+    int start_pos, const int32_t* __restrict__ d_pos, int T, bool is_local,
+    int n_heads, int d_rel, int rel_extent,
+    float qk_clip, float rel_clip, float log_n_floor, float log_alpha)
+{
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    if (h >= n_heads || t >= T) return;
+    int tid = threadIdx.x;
+
+    int pos = (d_pos ? *d_pos : start_pos) + t;
+    float tau = 1.0f;
+    if (!is_local) {
+        float ratio = fmaxf(1.0f, (float)(pos + 1) / log_n_floor);
+        tau = 1.0f + log_alpha * logf(ratio);
+    }
+
+    int q_dim = n_heads * 128;
+    int r_dim = n_heads * d_rel;
+    int qrgs_dim = 2 * q_dim + r_dim + n_heads;
+    const __hip_bfloat16* row = qrgs + (int64_t)t * qrgs_dim;
+
+    float qv = 0.0f;
+    if (tid < 128) {
+        qv = __bfloat162float(row[(int64_t)h * 128 + tid]) *
+             __bfloat162float(q_scale[(int64_t)h * 128 + tid]);
+    }
+    float q_sq = block_reduce_sum(qv * qv);
+    float q_sc = fminf(1.0f, qk_clip / (sqrtf(q_sq) + 1e-6f)) * tau;
+    if (tid < 128) {
+        Q_out[((int64_t)t * n_heads + h) * 128 + tid] = __float2bfloat16(qv * q_sc);
+        gate_out[((int64_t)t * n_heads + h) * 128 + tid] =
+            row[q_dim + r_dim + (int64_t)h * 128 + tid];
+    }
+    if (tid == 0) sinks_out[(int64_t)t * n_heads + h] = row[2 * q_dim + r_dim + h];
+
+    float rv = 0.0f;
+    if (tid < d_rel) {
+        rv = __bfloat162float(row[q_dim + (int64_t)h * d_rel + tid]) *
+             __bfloat162float(r_scale[(int64_t)h * d_rel + tid]);
+    }
+    float r_sq = block_reduce_sum(rv * rv);
+    float r_sc = fminf(1.0f, rel_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
+    __shared__ float s_r[64];
+    if (tid < d_rel) s_r[tid] = __bfloat162float(__float2bfloat16(rv * r_sc));
+    __syncthreads();
+
+    __hip_bfloat16* rl_dst = rel_logits_out + ((int64_t)t * n_heads + h) * rel_extent;
+    for (int c = tid; c < rel_extent; c += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < d_rel; ++k) {
+            acc = fmaf(s_r[k], __bfloat162float(rel_proj[(int64_t)k * rel_extent + c]), acc);
+        }
+        rl_dst[c] = __float2bfloat16(acc);
+    }
+}
+
 void launch_qrgs_prep_rel_fused(
     const __hip_bfloat16* qrgs,
     const __hip_bfloat16* q_scale,
@@ -2751,10 +2814,17 @@ void launch_qrgs_prep_rel_fused(
     hipStream_t stream)
 {
     int threads = (rel_extent >= 256) ? 256 : 64;
-    hipLaunchKernelGGL(qrgs_prep_rel_fused_wave64_kernel, dim3(n_heads, T), dim3(threads), 0, stream,
-                       qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
-                       start_pos, d_pos, T, is_local, n_heads, d_rel, rel_extent,
-                       qk_clip, rel_clip, log_n_floor, log_alpha);
+    if (has_wave64()) {
+        hipLaunchKernelGGL(qrgs_prep_rel_fused_wave64_kernel, dim3(n_heads, T), dim3(threads), 0, stream,
+                           qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                           start_pos, d_pos, T, is_local, n_heads, d_rel, rel_extent,
+                           qk_clip, rel_clip, log_n_floor, log_alpha);
+    } else {
+        hipLaunchKernelGGL(qrgs_prep_rel_fused_wave32_kernel, dim3(n_heads, T), dim3(256), 0, stream,
+                           qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                           start_pos, d_pos, T, is_local, n_heads, d_rel, rel_extent,
+                           qk_clip, rel_clip, log_n_floor, log_alpha);
+    }
 }
 
 __global__ void kv_sconv_prep_fused_wave64_kernel(
@@ -2877,6 +2947,116 @@ __global__ void kv_sconv_prep_fused_wave64_kernel(
     sv[0 * kv_dim + c1] = __float2bfloat16(vs0b); sv[1 * kv_dim + c1] = __float2bfloat16(vs1b); sv[2 * kv_dim + c1] = __float2bfloat16(vs2b);
 }
 
+template <bool RoundBeforeNorm>
+__global__ void kv_sconv_prep_fused_wave32_kernel(
+    const __hip_bfloat16* __restrict__ kv_in,
+    const __hip_bfloat16* __restrict__ v_in,
+    const __hip_bfloat16* __restrict__ wk,
+    __hip_bfloat16* __restrict__ sk,
+    const __hip_bfloat16* __restrict__ wv,
+    __hip_bfloat16* __restrict__ sv,
+    __hip_bfloat16* __restrict__ k_cache,
+    __hip_bfloat16* __restrict__ v_cache,
+    uint8_t* __restrict__ k_cache_fp8,
+    uint8_t* __restrict__ v_cache_fp8,
+    float* __restrict__ k_scale_fp8,
+    float* __restrict__ v_scale_fp8,
+    __hip_bfloat16* __restrict__ snap_k,
+    __hip_bfloat16* __restrict__ snap_v,
+    int start_pos, const int32_t* __restrict__ d_pos, int T, int cache_cap,
+    int n_kv_heads, float qk_clip, float eps)
+{
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+    if (h >= n_kv_heads) return;
+    int kv_dim = n_kv_heads * 128;
+    int c = h * 128 + d;
+    int base_pos = d_pos ? *d_pos : start_pos;
+
+    float kw0 = __bfloat162float(wk[c * 4 + 0]);
+    float kw1 = __bfloat162float(wk[c * 4 + 1]);
+    float kw2 = __bfloat162float(wk[c * 4 + 2]);
+    float kw3 = __bfloat162float(wk[c * 4 + 3]);
+    float vw0 = __bfloat162float(wv[c * 4 + 0]);
+    float vw1 = __bfloat162float(wv[c * 4 + 1]);
+    float vw2 = __bfloat162float(wv[c * 4 + 2]);
+    float vw3 = __bfloat162float(wv[c * 4 + 3]);
+    float ks0 = __bfloat162float(sk[0 * kv_dim + c]);
+    float ks1 = __bfloat162float(sk[1 * kv_dim + c]);
+    float ks2 = __bfloat162float(sk[2 * kv_dim + c]);
+    float vs0 = __bfloat162float(sv[0 * kv_dim + c]);
+    float vs1 = __bfloat162float(sv[1 * kv_dim + c]);
+    float vs2 = __bfloat162float(sv[2 * kv_dim + c]);
+    const float inv_sqrt5 = 0.44721359549995793f;
+
+    for (int t = 0; t < T; ++t) {
+        const __hip_bfloat16* krow;
+        const __hip_bfloat16* vrow;
+        if (v_in) {
+            krow = kv_in + (int64_t)t * kv_dim;
+            vrow = v_in + (int64_t)t * kv_dim;
+        } else {
+            krow = kv_in + (int64_t)t * (2 * kv_dim);
+            vrow = krow + kv_dim;
+        }
+        float kf = __bfloat162float(krow[c]);
+        float vf = __bfloat162float(vrow[c]);
+        float ko = (fmaf(kw0, ks0, fmaf(kw1, ks1, fmaf(kw2, ks2, kw3 * kf))) + kf) * inv_sqrt5;
+        float vo = (fmaf(vw0, vs0, fmaf(vw1, vs1, fmaf(vw2, vs2, vw3 * vf))) + vf) * inv_sqrt5;
+        ks0 = ks1; ks1 = ks2; ks2 = kf;
+        vs0 = vs1; vs1 = vs2; vs2 = vf;
+
+        if (snap_k && t < 8) {
+            __hip_bfloat16* sn = snap_k + (int64_t)t * 3 * kv_dim;
+            sn[0 * kv_dim + c] = __float2bfloat16(ks0);
+            sn[1 * kv_dim + c] = __float2bfloat16(ks1);
+            sn[2 * kv_dim + c] = __float2bfloat16(ks2);
+        }
+        if (snap_v && t < 8) {
+            __hip_bfloat16* sn = snap_v + (int64_t)t * 3 * kv_dim;
+            sn[0 * kv_dim + c] = __float2bfloat16(vs0);
+            sn[1 * kv_dim + c] = __float2bfloat16(vs1);
+            sn[2 * kv_dim + c] = __float2bfloat16(vs2);
+        }
+
+        if (RoundBeforeNorm) {
+            ko = __bfloat162float(__float2bfloat16(ko));
+            vo = __bfloat162float(__float2bfloat16(vo));
+        }
+        float k_sq = block_reduce_sum(ko * ko);
+        float v_sq = block_reduce_sum(vo * vo);
+        float k_sc = fminf(1.0f, qk_clip / (sqrtf(k_sq) + 1e-6f));
+        float v_rstd = rsqrtf(v_sq * (1.0f / 128.0f) + eps);
+        float kn = ko * k_sc;
+        float vn = vo * v_rstd;
+        int slot_pos = (base_pos + t) % cache_cap;
+
+        if (k_cache_fp8) {
+            float k_amax = block_reduce_max(fabsf(kn));
+            float v_amax = block_reduce_max(fabsf(vn));
+            float ks_val = fmaxf(k_amax / 448.0f, 1e-12f);
+            float vs_val = fmaxf(v_amax / 448.0f, 1e-12f);
+            int64_t sc_idx = (int64_t)slot_pos * n_kv_heads + h;
+            if (d == 0) {
+                k_scale_fp8[sc_idx] = ks_val;
+                v_scale_fp8[sc_idx] = vs_val;
+            }
+            k_cache_fp8[sc_idx * 128 + d] = f32_to_e4m3(kn / ks_val);
+            v_cache_fp8[sc_idx * 128 + d] = f32_to_e4m3(vn / vs_val);
+        } else {
+            k_cache[((int64_t)slot_pos * n_kv_heads + h) * 128 + d] = __float2bfloat16(kn);
+            v_cache[((int64_t)slot_pos * n_kv_heads + h) * 128 + d] = __float2bfloat16(vn);
+        }
+    }
+
+    sk[0 * kv_dim + c] = __float2bfloat16(ks0);
+    sk[1 * kv_dim + c] = __float2bfloat16(ks1);
+    sk[2 * kv_dim + c] = __float2bfloat16(ks2);
+    sv[0 * kv_dim + c] = __float2bfloat16(vs0);
+    sv[1 * kv_dim + c] = __float2bfloat16(vs1);
+    sv[2 * kv_dim + c] = __float2bfloat16(vs2);
+}
+
 void launch_kv_sconv_prep_fused(
     const __hip_bfloat16* kv_in,
     const __hip_bfloat16* wk, __hip_bfloat16* sk,
@@ -2890,11 +3070,19 @@ void launch_kv_sconv_prep_fused(
     float* k_scale_fp8, float* v_scale_fp8,
     const __hip_bfloat16* v_in)
 {
-    hipLaunchKernelGGL(kv_sconv_prep_fused_wave64_kernel, dim3(n_kv_heads), dim3(64), 0, stream,
-                       kv_in, v_in, wk, sk, wv, sv, k_cache, v_cache,
-                       k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
-                       snap_k, snap_v, start_pos, d_pos, T, cache_cap,
-                       n_kv_heads, qk_clip, eps);
+    if (has_wave64()) {
+        hipLaunchKernelGGL(kv_sconv_prep_fused_wave64_kernel, dim3(n_kv_heads), dim3(64), 0, stream,
+                           kv_in, v_in, wk, sk, wv, sv, k_cache, v_cache,
+                           k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+                           snap_k, snap_v, start_pos, d_pos, T, cache_cap,
+                           n_kv_heads, qk_clip, eps);
+    } else {
+        hipLaunchKernelGGL((kv_sconv_prep_fused_wave32_kernel<true>), dim3(n_kv_heads), dim3(128), 0, stream,
+                           kv_in, v_in, wk, sk, wv, sv, k_cache, v_cache,
+                           k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+                           snap_k, snap_v, start_pos, d_pos, T, cache_cap,
+                           n_kv_heads, qk_clip, eps);
+    }
 }
 
 __global__ void qrgs_kv_local_prep_fused_wave64_kernel(
@@ -3112,13 +3300,26 @@ void launch_qrgs_kv_local_prep_fused(
 {
     (void)log_n_floor;
     (void)log_alpha;
-    int threads = (rel_extent >= 256) ? 256 : 64;
-    hipLaunchKernelGGL(qrgs_kv_local_prep_fused_wave64_kernel, dim3(n_heads * T + n_kv_heads), dim3(threads), 0, stream,
+    if (has_wave64()) {
+        int threads = (rel_extent >= 256) ? 256 : 64;
+        hipLaunchKernelGGL(qrgs_kv_local_prep_fused_wave64_kernel, dim3(n_heads * T + n_kv_heads), dim3(threads), 0, stream,
+                           qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                           kv_in, v_in, wk, sk, wv, sv, k_cache, v_cache,
+                           k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
+                           snap_k, snap_v, start_pos, d_pos, T, cache_cap,
+                           n_heads, n_kv_heads, d_rel, rel_extent, qk_clip, rel_clip, eps);
+        return;
+    }
+
+    hipLaunchKernelGGL(qrgs_prep_rel_fused_wave32_kernel, dim3(n_heads, T), dim3(256), 0, stream,
                        qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                       start_pos, d_pos, T, true, n_heads, d_rel, rel_extent,
+                       qk_clip, rel_clip, 1.0f, 0.0f);
+    hipLaunchKernelGGL((kv_sconv_prep_fused_wave32_kernel<false>), dim3(n_kv_heads), dim3(128), 0, stream,
                        kv_in, v_in, wk, sk, wv, sv, k_cache, v_cache,
                        k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8,
                        snap_k, snap_v, start_pos, d_pos, T, cache_cap,
-                       n_heads, n_kv_heads, d_rel, rel_extent, qk_clip, rel_clip, eps);
+                       n_kv_heads, qk_clip, eps);
 }
 
 __global__ void sconv_dyn_proj_kv_t1_wave64_kernel(
@@ -3155,6 +3356,28 @@ __global__ void sconv_dyn_proj_kv_t1_wave64_kernel(
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) out_kv[idx] = __float2bfloat16(acc);
+}
+
+__global__ void sconv_dyn_proj_kv_t1_wave32_kernel(
+    const __hip_bfloat16* __restrict__ k_in,
+    const __hip_bfloat16* __restrict__ wk_proj,
+    const __hip_bfloat16* __restrict__ v_in,
+    const __hip_bfloat16* __restrict__ wv_proj,
+    __hip_bfloat16* __restrict__ out_kv,
+    int dyn_dim, int D)
+{
+    int idx = blockIdx.x;
+    if (idx >= 2 * dyn_dim) return;
+    bool is_v = idx >= dyn_dim;
+    int r = is_v ? idx - dyn_dim : idx;
+    const __hip_bfloat16* x = is_v ? v_in : k_in;
+    const __hip_bfloat16* w = (is_v ? wv_proj : wk_proj) + (int64_t)r * D;
+    float acc = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        acc = fmaf(__bfloat162float(x[d]), __bfloat162float(w[d]), acc);
+    }
+    acc = block_reduce_sum(acc);
+    if (threadIdx.x == 0) out_kv[idx] = __float2bfloat16(acc);
 }
 
 __global__ void qrgs_kv_global_prep_fused_t1_wave64_kernel(
@@ -3320,6 +3543,85 @@ __global__ void qrgs_kv_global_prep_fused_t1_wave64_kernel(
     }
 }
 
+__global__ void kv_global_prep_fused_t1_wave32_kernel(
+    const __hip_bfloat16* __restrict__ d_K,
+    const __hip_bfloat16* __restrict__ d_V,
+    const __hip_bfloat16* __restrict__ dyn_w_kv,
+    const __hip_bfloat16* __restrict__ wk,
+    __hip_bfloat16* __restrict__ sk,
+    const __hip_bfloat16* __restrict__ wv,
+    __hip_bfloat16* __restrict__ sv,
+    __hip_bfloat16* __restrict__ k_cache,
+    __hip_bfloat16* __restrict__ v_cache,
+    uint8_t* __restrict__ k_cache_fp8,
+    uint8_t* __restrict__ v_cache_fp8,
+    float* __restrict__ k_scale_fp8,
+    float* __restrict__ v_scale_fp8,
+    const int32_t* __restrict__ block_table,
+    int start_pos, const int32_t* __restrict__ d_pos,
+    int n_kv_heads, float qk_clip, float eps)
+{
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+    if (h >= n_kv_heads) return;
+    int pos = d_pos ? *d_pos : start_pos;
+    int kv_dim = n_kv_heads * 128;
+    int c = h * 128 + d;
+    int dyn_dim = n_kv_heads * 4;
+    const __hip_bfloat16* dwk = dyn_w_kv + h * 4;
+    const __hip_bfloat16* dwv = dyn_w_kv + dyn_dim + h * 4;
+    float kf = __bfloat162float(d_K[c]);
+    float vf = __bfloat162float(d_V[c]);
+
+    float ks0 = __bfloat162float(sk[0 * kv_dim + c]);
+    float ks1 = __bfloat162float(sk[1 * kv_dim + c]);
+    float ks2 = __bfloat162float(sk[2 * kv_dim + c]);
+    float vs0 = __bfloat162float(sv[0 * kv_dim + c]);
+    float vs1 = __bfloat162float(sv[1 * kv_dim + c]);
+    float vs2 = __bfloat162float(sv[2 * kv_dim + c]);
+    const float inv_3 = 1.0f / 3.0f;
+    float ko = ((__bfloat162float(wk[0 * kv_dim + c]) + __bfloat162float(dwk[0])) * kf +
+                (__bfloat162float(wk[1 * kv_dim + c]) + __bfloat162float(dwk[1])) * ks2 +
+                (__bfloat162float(wk[2 * kv_dim + c]) + __bfloat162float(dwk[2])) * ks1 +
+                (__bfloat162float(wk[3 * kv_dim + c]) + __bfloat162float(dwk[3])) * ks0 + kf) * inv_3;
+    float vo = ((__bfloat162float(wv[0 * kv_dim + c]) + __bfloat162float(dwv[0])) * vf +
+                (__bfloat162float(wv[1 * kv_dim + c]) + __bfloat162float(dwv[1])) * vs2 +
+                (__bfloat162float(wv[2 * kv_dim + c]) + __bfloat162float(dwv[2])) * vs1 +
+                (__bfloat162float(wv[3 * kv_dim + c]) + __bfloat162float(dwv[3])) * vs0 + vf) * inv_3;
+
+    sk[0 * kv_dim + c] = __float2bfloat16(ks1);
+    sk[1 * kv_dim + c] = __float2bfloat16(ks2);
+    sk[2 * kv_dim + c] = __float2bfloat16(kf);
+    sv[0 * kv_dim + c] = __float2bfloat16(vs1);
+    sv[1 * kv_dim + c] = __float2bfloat16(vs2);
+    sv[2 * kv_dim + c] = __float2bfloat16(vf);
+
+    ko = __bfloat162float(__float2bfloat16(ko));
+    vo = __bfloat162float(__float2bfloat16(vo));
+    float k_sq = block_reduce_sum(ko * ko);
+    float v_sq = block_reduce_sum(vo * vo);
+    float kn = ko * fminf(1.0f, qk_clip / (sqrtf(k_sq) + 1e-6f));
+    float vn = vo * rsqrtf(v_sq * (1.0f / 128.0f) + eps);
+    int64_t slot = block_table ? paged_kv_pos(block_table, pos) : (int64_t)pos;
+
+    if (k_cache_fp8) {
+        float k_amax = block_reduce_max(fabsf(kn));
+        float v_amax = block_reduce_max(fabsf(vn));
+        float ks_val = fmaxf(k_amax / 448.0f, 1e-12f);
+        float vs_val = fmaxf(v_amax / 448.0f, 1e-12f);
+        int64_t sc_idx = slot * n_kv_heads + h;
+        if (d == 0) {
+            k_scale_fp8[sc_idx] = ks_val;
+            v_scale_fp8[sc_idx] = vs_val;
+        }
+        k_cache_fp8[sc_idx * 128 + d] = f32_to_e4m3(kn / ks_val);
+        v_cache_fp8[sc_idx * 128 + d] = f32_to_e4m3(vn / vs_val);
+    } else {
+        k_cache[(slot * n_kv_heads + h) * 128 + d] = __float2bfloat16(kn);
+        v_cache[(slot * n_kv_heads + h) * 128 + d] = __float2bfloat16(vn);
+    }
+}
+
 void launch_qrgs_kv_global_prep_fused(
     const __hip_bfloat16* k_in, const __hip_bfloat16* k_sconv_proj,
     const __hip_bfloat16* v_in_act, const __hip_bfloat16* v_sconv_proj,
@@ -3345,15 +3647,30 @@ void launch_qrgs_kv_global_prep_fused(
     const int32_t* block_table)
 {
     int dyn_dim = n_kv_heads * 4;
-    hipLaunchKernelGGL(sconv_dyn_proj_kv_t1_wave64_kernel, dim3((2 * dyn_dim + 3) / 4), dim3(256), 0, stream,
+    if (has_wave64()) {
+        hipLaunchKernelGGL(sconv_dyn_proj_kv_t1_wave64_kernel, dim3((2 * dyn_dim + 3) / 4), dim3(256), 0, stream,
+                           k_in, k_sconv_proj, v_in_act, v_sconv_proj, dyn_w_buf, dyn_dim, D);
+        int threads = (rel_extent >= 256) ? 256 : 64;
+        hipLaunchKernelGGL(qrgs_kv_global_prep_fused_t1_wave64_kernel, dim3(n_heads + n_kv_heads), dim3(threads), 0, stream,
+                           qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                           d_K, d_V, dyn_w_buf, wk, sk, wv, sv, k_cache, v_cache,
+                           k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8, block_table,
+                           start_pos, d_pos, cache_cap, n_heads, n_kv_heads, d_rel, rel_extent,
+                           qk_clip, rel_clip, log_n_floor, log_alpha, eps);
+        return;
+    }
+
+    hipLaunchKernelGGL(sconv_dyn_proj_kv_t1_wave32_kernel, dim3(2 * dyn_dim), dim3(256), 0, stream,
                        k_in, k_sconv_proj, v_in_act, v_sconv_proj, dyn_w_buf, dyn_dim, D);
-    int threads = (rel_extent >= 256) ? 256 : 64;
-    hipLaunchKernelGGL(qrgs_kv_global_prep_fused_t1_wave64_kernel, dim3(n_heads + n_kv_heads), dim3(threads), 0, stream,
+    hipLaunchKernelGGL(qrgs_prep_rel_fused_wave32_kernel, dim3(n_heads, 1), dim3(256), 0, stream,
                        qrgs, q_scale, r_scale, rel_proj, Q_out, gate_out, sinks_out, rel_logits_out,
+                       start_pos, d_pos, 1, false, n_heads, d_rel, rel_extent,
+                       qk_clip, rel_clip, log_n_floor, log_alpha);
+    hipLaunchKernelGGL(kv_global_prep_fused_t1_wave32_kernel, dim3(n_kv_heads), dim3(128), 0, stream,
                        d_K, d_V, dyn_w_buf, wk, sk, wv, sv, k_cache, v_cache,
                        k_cache_fp8, v_cache_fp8, k_scale_fp8, v_scale_fp8, block_table,
-                       start_pos, d_pos, cache_cap, n_heads, n_kv_heads, d_rel, rel_extent,
-                       qk_clip, rel_clip, log_n_floor, log_alpha, eps);
+                       start_pos, d_pos, n_kv_heads, qk_clip, eps);
+    (void)cache_cap;
 }
 
 void launch_attn_prep_kv_only(
@@ -4455,7 +4772,7 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
     int n_heads, int n_kv_heads, int rel_extent,
     const int32_t* __restrict__ block_table)
 {
-#if defined(__gfx950__) || defined(__gfx942__) || defined(__gfx940__) || defined(__gfx941__)
+#if WG_ROCM_HAS_MFMA
     int h = blockIdx.x;
     int t_block = blockIdx.y * 64;
     if (h >= n_heads || t_block >= T) return;
@@ -4630,8 +4947,8 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
                         s_acc1[i] = -3.402823466e38f;
                     }
                 }
-                loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 16));
-                loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 32));
+                loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 16));
+                loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 32));
 
                 float m_new = fmaxf(m_val, loc_max);
                 const float kLog2E = 1.4426950408889634f;
@@ -4656,8 +4973,8 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
                     s_P[wid][q_local][k_grp * 4 + i] = *reinterpret_cast<const short*>(&pb0);
                     s_P[wid][q_local][16 + k_grp * 4 + i] = *reinterpret_cast<const short*>(&pb1);
                 }
-                loc_sum += __shfl_xor(loc_sum, 16);
-                loc_sum += __shfl_xor(loc_sum, 32);
+                loc_sum += wg_shfl_xor(loc_sum, 16);
+                loc_sum += wg_shfl_xor(loc_sum, 32);
                 l_val += loc_sum;
                 m_val = m_new;
 
@@ -4709,8 +5026,8 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
                     s_acc[i] = -3.402823466e38f;
                 }
             }
-            loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 16));
-            loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 32));
+            loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 16));
+            loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 32));
 
             float m_new = fmaxf(m_val, loc_max);
             float alpha = expf(m_val - m_new);
@@ -4732,8 +5049,8 @@ __global__ void attention_fa2_mfma_gfx950_kernel(
                 __hip_bfloat16 pb = __float2bfloat16(p);
                 p_reg[i] = *reinterpret_cast<const short*>(&pb);
             }
-            loc_sum += __shfl_xor(loc_sum, 16);
-            loc_sum += __shfl_xor(loc_sum, 32);
+            loc_sum += wg_shfl_xor(loc_sum, 16);
+            loc_sum += wg_shfl_xor(loc_sum, 32);
             l_val += loc_sum;
             m_val = m_new;
 
@@ -4776,7 +5093,7 @@ static bool has_gfx950() {
     if (cached < 0) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-            cached = (strstr(prop.gcnArchName, "gfx950") != nullptr) ? 1 : 0;
+            cached = (parse_rocm_arch(prop.gcnArchName).family == RocmArchFamily::CDNA4) ? 1 : 0;
         } else {
             cached = 0;
         }
@@ -4793,8 +5110,8 @@ static bool has_cdna_mfma_bf16() {
     if (cached < 0) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, 0) == hipSuccess) {
-            cached = (strstr(prop.gcnArchName, "gfx950") != nullptr ||
-                      strstr(prop.gcnArchName, "gfx94") != nullptr) ? 1 : 0;
+            const RocmArchInfo arch = parse_rocm_arch(prop.gcnArchName);
+            cached = (arch.has_mfma_bf16 && prop.warpSize == 64) ? 1 : 0;
         } else {
             cached = 0;
         }
@@ -5408,8 +5725,8 @@ __global__ void attention_batched_mfma_gfx950_kernel(
                 s_acc1[i] = -3.402823466e38f;
             }
         }
-        loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 16));
-        loc_max = fmaxf(loc_max, __shfl_xor(loc_max, 32));
+        loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 16));
+        loc_max = fmaxf(loc_max, wg_shfl_xor(loc_max, 32));
 
         float m_new = fmaxf(m_val, loc_max);
         const float kLog2E = 1.4426950408889634f;
@@ -5434,8 +5751,8 @@ __global__ void attention_batched_mfma_gfx950_kernel(
             s_P[wid][q_local][k_grp * 4 + i] = *reinterpret_cast<const short*>(&pb0);
             s_P[wid][q_local][16 + k_grp * 4 + i] = *reinterpret_cast<const short*>(&pb1);
         }
-        loc_sum += __shfl_xor(loc_sum, 16);
-        loc_sum += __shfl_xor(loc_sum, 32);
+        loc_sum += wg_shfl_xor(loc_sum, 16);
+        loc_sum += wg_shfl_xor(loc_sum, 32);
         l_val += loc_sum;
         m_val = m_new;
 
@@ -7143,24 +7460,34 @@ void launch_moe_mxfp8_grouped_mfma(
 }
 
 template <bool UseIdx>
-__global__ void quantize_bf16_to_fp8_128_wave64_kernel(
+__global__ void quantize_bf16_to_fp8_128_kernel(
     const __hip_bfloat16* __restrict__ src,
     const int32_t* __restrict__ idx,
     uint8_t* __restrict__ dst_fp8,
     uint8_t* __restrict__ dst_sc,
     int M, int K)
 {
-    int wid = threadIdx.x >> 6;
-    int lane = threadIdx.x & 63;
-    int k128 = blockIdx.x * 4 + wid;
+    int wid = threadIdx.x / WG_ROCM_WAVE_SIZE;
+    int lane = threadIdx.x & (WG_ROCM_WAVE_SIZE - 1);
+    int waves_per_block = blockDim.x / WG_ROCM_WAVE_SIZE;
+    int k128 = blockIdx.x * waves_per_block + wid;
     int K128 = K >> 7;
     int m = blockIdx.y;
     if (m >= M || k128 >= K128) return;
 
     int src_row = UseIdx ? idx[m] : m;
     const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(src + (int64_t)src_row * K + (int64_t)k128 * 128);
-    float2 v = bf16x2_u32_to_f32x2(src_u32[lane]);
-    float amax = fmaxf(fabsf(v.x), fabsf(v.y));
+    float2 vals[2];
+    int pair_idx[2];
+    int count = 0;
+    float amax = 0.0f;
+    for (int i = lane; i < 64; i += WG_ROCM_WAVE_SIZE) {
+        float2 v = bf16x2_u32_to_f32x2(src_u32[i]);
+        vals[count] = v;
+        pair_idx[count] = i;
+        ++count;
+        amax = fmaxf(amax, fmaxf(fabsf(v.x), fabsf(v.y)));
+    }
     amax = warp_reduce_max(amax);
     amax = __shfl(amax, 0);
 
@@ -7170,16 +7497,19 @@ __global__ void quantize_bf16_to_fp8_128_wave64_kernel(
         dst_sc[(int64_t)m * K128 + k128] = sc;
     }
 
-    float a = v.x * inv_sc;
-    float b = v.y * inv_sc;
-    uint16_t packed;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(dst_fp8 + (int64_t)m * K + (int64_t)k128 * 128);
+    for (int item = 0; item < count; ++item) {
+        float a = vals[item].x * inv_sc;
+        float b = vals[item].y * inv_sc;
+        uint16_t packed;
 #if defined(__gfx950__)
-    uint32_t r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
-    packed = (uint16_t)(r & 0xFFFFu);
+        uint32_t r = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
+        packed = (uint16_t)(r & 0xFFFFu);
 #else
-    packed = (uint16_t)f32_to_e4m3(a) | ((uint16_t)f32_to_e4m3(b) << 8);
+        packed = (uint16_t)f32_to_e4m3(a) | ((uint16_t)f32_to_e4m3(b) << 8);
 #endif
-    reinterpret_cast<uint16_t*>(dst_fp8 + (int64_t)m * K + (int64_t)k128 * 128)[lane] = packed;
+        dst[pair_idx[item]] = packed;
+    }
 }
 
 void launch_gather_bf16_to_fp8_128(
@@ -7188,8 +7518,9 @@ void launch_gather_bf16_to_fp8_128(
 {
     if (M <= 0 || D <= 0) return;
     int K128 = D >> 7;
-    hipLaunchKernelGGL((quantize_bf16_to_fp8_128_wave64_kernel<true>),
-                       dim3((K128 + 3) / 4, M), dim3(256), 0, stream,
+    int waves_per_block = has_wave64() ? 4 : 8;
+    hipLaunchKernelGGL((quantize_bf16_to_fp8_128_kernel<true>),
+                       dim3((K128 + waves_per_block - 1) / waves_per_block, M), dim3(256), 0, stream,
                        src, idx, dst_fp8, dst_sc, M, D);
 }
 
@@ -7198,8 +7529,9 @@ void launch_quantize_bf16_to_fp8_128(
 {
     if (M <= 0 || K <= 0) return;
     int K128 = K >> 7;
-    hipLaunchKernelGGL((quantize_bf16_to_fp8_128_wave64_kernel<false>),
-                       dim3((K128 + 3) / 4, M), dim3(256), 0, stream,
+    int waves_per_block = has_wave64() ? 4 : 8;
+    hipLaunchKernelGGL((quantize_bf16_to_fp8_128_kernel<false>),
+                       dim3((K128 + waves_per_block - 1) / waves_per_block, M), dim3(256), 0, stream,
                        src, nullptr, dst_fp8, dst_sc, M, K);
 }
 

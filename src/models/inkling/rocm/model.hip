@@ -25,6 +25,12 @@
 
 namespace ink {
 
+static const char* rocm_active_kernel_tier(const RocmArchInfo& arch, bool fp8_mfma_enabled) {
+    if (fp8_mfma_enabled) return "CDNA4 FP8/BF16 MFMA";
+    if (arch.has_mfma_bf16) return "CDNA BF16 MFMA + hipBLAS";
+    return "BF16/FP16 hipBLAS + VALU";
+}
+
 struct LayerWeightsRocm {
     bool is_local = true;
     bool is_loop_core = false;
@@ -231,6 +237,8 @@ struct Inkling2Model::Impl {
 
     std::vector<void*> gpu_allocs;
     bool save_conv_snaps = false;
+    RocmArchInfo arch_info{};
+    bool use_fp8_mfma = false;
 
     double prof_attn_res_ctrl_ms = 0.0;
     double prof_dense_proj_ms = 0.0;
@@ -493,7 +501,7 @@ struct Inkling2Model::Impl {
         int TK = T * K;
         int max_tiles = TK / 64 + E;
 
-        if (rocm_is_gfx950() && (D & 127) == 0 && (inter & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
+        if (use_fp8_mfma && (D & 127) == 0 && (inter & 127) == 0 && d_moe_x_fp8 && d_moe_inv_idx) {
             int mt = (!lw.is_mxfp8 && T >= 1024) ? 128 : ((!lw.is_mxfp8 && T <= 16) ? 16 : ((!lw.is_mxfp8 && T <= 256) ? 32 : 64));
             int mt_max = std::min(TK, TK / mt + E);
             launch_moe_build_tiles_gpu(
@@ -923,8 +931,8 @@ struct Inkling2Model::Impl {
 
             mark_start();
             bool fused_mlp_sconv = false;
-            if (T >= 128 || (T >= 2 && rocm_is_gfx950() && !lw.is_mxfp8 && d_moe_x_fp8 && d_moe_inv_idx)) {
-                if (rocm_is_gfx950()) {
+            if (T >= 128 || (T >= 2 && use_fp8_mfma && !lw.is_mxfp8 && d_moe_x_fp8 && d_moe_inv_idx)) {
+                if (use_fp8_mfma) {
                     run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
                 } else {
                     run_moe_prefill_hipblas(lw, d_mlp_in, d_mlp_raw, T, cfg);
@@ -1242,8 +1250,8 @@ struct Inkling2Model::Impl {
                     T, D, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.route_scale, stream);
             }
 
-            if (T >= 128 || (T >= 2 && rocm_is_gfx950() && !lw.is_mxfp8 && d_moe_x_fp8 && d_moe_inv_idx)) {
-                if (rocm_is_gfx950()) {
+            if (T >= 128 || (T >= 2 && use_fp8_mfma && !lw.is_mxfp8 && d_moe_x_fp8 && d_moe_inv_idx)) {
+                if (use_fp8_mfma) {
                     run_moe_grouped_prefill(lw, d_mlp_in, d_mlp_raw, T, cfg);
                 } else {
                     run_moe_prefill_hipblas(lw, d_mlp_in, d_mlp_raw, T, cfg);
@@ -1315,9 +1323,17 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
 
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
-    fprintf(stderr, "[warpgrid-rocm] Device: %s (%s, warpSize=%d, HBM=%.1f GiB)\n",
-            prop.name, prop.gcnArchName, prop.warpSize,
-            (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
+    impl_->arch_info = parse_rocm_arch(prop.gcnArchName);
+    if (impl_->arch_info.wave_size == 0) impl_->arch_info.wave_size = prop.warpSize;
+    impl_->use_fp8_mfma =
+        impl_->arch_info.family == RocmArchFamily::CDNA4 &&
+        impl_->arch_info.has_mfma_fp8 && prop.warpSize == 64;
+    fprintf(stderr,
+            "[warpgrid-rocm] Device: %s (%s, family=%s, wave=%d, HBM=%.1f GiB, tier=%s, FP8-MFMA=%s)\n",
+            prop.name, prop.gcnArchName, rocm_arch_family_name(impl_->arch_info.family), prop.warpSize,
+            (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0),
+            rocm_active_kernel_tier(impl_->arch_info, impl_->use_fp8_mfma),
+            impl_->use_fp8_mfma ? "enabled" : "disabled");
 
     impl_->use_gemv = use_bf16_gemv;
     CHECK_HIP(hipStreamCreate(&impl_->stream));
@@ -1656,17 +1672,23 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         impl_->d_moe_w2_pool[s] = (__hip_bfloat16*)impl_->alloc_gpu((size_t)D * cfg.intermediate_size * sizeof(__hip_bfloat16));
     }
     impl_->d_moe_x_gather = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
-    impl_->d_moe_x_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * D);
-    impl_->d_moe_x_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((D + 127) / 128));
+    if (impl_->use_fp8_mfma) {
+        impl_->d_moe_x_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * D);
+        impl_->d_moe_x_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((D + 127) / 128));
+    }
     impl_->d_moe_gu = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * 2 * cfg.intermediate_size * sizeof(__hip_bfloat16));
     impl_->d_moe_act_bf16 = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size * sizeof(__hip_bfloat16));
-    impl_->d_moe_act_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size);
-    impl_->d_moe_act_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((cfg.intermediate_size + 127) / 128));
+    if (impl_->use_fp8_mfma) {
+        impl_->d_moe_act_fp8 = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * cfg.intermediate_size);
+        impl_->d_moe_act_sc = (uint8_t*)impl_->alloc_gpu((size_t)max_TK * ((cfg.intermediate_size + 127) / 128));
+    }
     impl_->d_moe_y_exp = (__hip_bfloat16*)impl_->alloc_gpu((size_t)max_TK * D * sizeof(__hip_bfloat16));
     impl_->d_moe_out_fp32 = (float*)impl_->alloc_gpu((size_t)max_T * D * sizeof(float));
     int max_moe_tiles = max_TK / 16 + cfg.n_routed_experts + 16;
     impl_->d_moe_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
-    impl_->d_moe_inv_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
+    if (impl_->use_fp8_mfma) {
+        impl_->d_moe_inv_idx = (int32_t*)impl_->alloc_gpu((size_t)max_TK * sizeof(int32_t));
+    }
     impl_->d_moe_gammas = (float*)impl_->alloc_gpu((size_t)max_TK * sizeof(float));
     impl_->d_moe_tile_exp = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
     impl_->d_moe_tile_off = (int32_t*)impl_->alloc_gpu((size_t)max_moe_tiles * sizeof(int32_t));
@@ -2193,7 +2215,7 @@ void Inkling2Model::forward_batch_verify_greedy(
     int T = B * L;
     int max_logits_rows = std::max(max_slots * 8, 64);
     if (use_cuda_graph && !profile_stages && B >= 1 && B <= kMaxDFlash2Slots && L >= 1 && L <= 8 &&
-        T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
+        T <= max_logits_rows && (T < 128 || impl_->use_fp8_mfma)) {
         CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
@@ -2299,7 +2321,7 @@ void Inkling2Model::forward_batch_verify_sampled(
     }
 
     if (use_cuda_graph && !profile_stages && B >= 1 && B <= kMaxDFlash2Slots && L >= 1 && L <= 8 &&
-        T <= max_logits_rows && (T < 128 || rocm_is_gfx950())) {
+        T <= max_logits_rows && (T < 128 || impl_->use_fp8_mfma)) {
         CHECK_HIP(hipMemcpyAsync(impl_->d_tokens, h_tokens, (size_t)T * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_slot_ids, h_slots, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
         CHECK_HIP(hipMemcpyAsync(impl_->d_positions, h_positions, (size_t)B * sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream));
