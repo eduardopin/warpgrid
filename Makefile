@@ -43,7 +43,7 @@ src/metal/model_metal.o: src/metal/model_metal.mm src/metal/model_metal.hpp src/
 $(TARGET): src/main.o src/metal/model_metal.o
 	$(CXX) src/main.o src/metal/model_metal.o -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp $(METAL_EMBED_HDR)
@@ -63,15 +63,24 @@ USE_ROCM := $(if $(filter 1,$(ROCM)),1,$(if $(and $(filter 0,$(HAS_NVCC)),$(filt
 
 ifeq ($(USE_ROCM),1)
 HIPCC ?= hipcc
-ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{print $$2; exit}')
-ifeq ($(ROCM_ARCH),)
+# Consumer multi-target preset; override ROCM_ARCH with a comma- or
+# space-separated list to build a different fat binary.
+ROCM_PROFILE ?=
+ifeq ($(ROCM_PROFILE),consumer)
+ROCM_ARCH ?= gfx1030,gfx1100,gfx1201
+else
+ROCM_ARCH ?= $(shell rocminfo 2>/dev/null | awk '/Name:[[:space:]]+gfx/{arch=$$2; sub(/:.*/, "", arch); print arch; exit}')
+endif
+ifeq ($(strip $(ROCM_ARCH)),)
 ROCM_ARCH := gfx950
 endif
+comma := ,
+ROCM_ARCH_LIST := $(strip $(subst $(comma), ,$(ROCM_ARCH)))
 CXXFLAGS := -O3 -std=c++20 -DWARPGRID_ROCM -Wall -Wno-unused-function -pthread
-HIPFLAGS := $(CXXFLAGS) --offload-arch=$(ROCM_ARCH)
+HIPFLAGS := $(CXXFLAGS) $(addprefix --offload-arch=,$(ROCM_ARCH_LIST))
 LDFLAGS := -lhipblas -lhipblaslt -lamdhip64 -lpthread -ldl
 
-ROCM_HDRS := src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp
+ROCM_HDRS := src/rocm/model_rocm.hpp src/rocm/kernels_rocm.hpp src/rocm/dspark_rocm.hpp src/rocm/rocm_arch.hpp
 ROCM_OBJS := src/main_rocm.o src/rocm/model_rocm.o src/rocm/kernels_rocm.o src/rocm/dspark_rocm.o
 
 all: $(TARGET)
@@ -82,7 +91,7 @@ src/main_rocm.o: src/main.cpp $(COMMON_HDRS) $(ROCM_HDRS)
 src/rocm/model_rocm.o: src/rocm/model_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/model_rocm.hip -o src/rocm/model_rocm.o
 
-src/rocm/kernels_rocm.o: src/rocm/kernels_rocm.hip src/rocm/kernels_rocm.hpp src/sampling.hpp
+src/rocm/kernels_rocm.o: src/rocm/kernels_rocm.hip src/rocm/kernels_rocm.hpp src/rocm/rocm_arch.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/kernels_rocm.hip -o src/rocm/kernels_rocm.o
 
 src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
@@ -91,10 +100,10 @@ src/rocm/dspark_rocm.o: src/rocm/dspark_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
-	g++ -O3 -std=c++20 -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp
+	g++ -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
-tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/sampling.hpp
+tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/rocm/kernels_rocm.o src/rocm/kernels_rocm.hpp src/rocm/rocm_arch.hpp src/sampling.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip tests/test_rocm_kernels.hip -x none src/rocm/kernels_rocm.o -o tests/test_rocm_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_rocm_kernels
@@ -123,8 +132,8 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) src/kernels.cuh src/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/dspark.hpp src/vision.hpp src/qwen4_config.hpp src/qwen4_model.hpp src/qwen4_kernels.cuh src/qwen4_dflash2.hpp
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
-	g++ -O3 -std=c++20 -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+tests/test_host: tests/test_host.cpp src/auth.hpp src/config.hpp src/dashboard_html.hpp src/json.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/metal/metal_smallbox.hpp src/rocm/rocm_arch.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/tokenizer.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/cpu_moe.hpp
+	g++ -O3 -std=c++20 -pthread -Wall -Wno-unused-function $(HOST_SIMD_FLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu src/sealkv.cu src/dspark.hpp src/kernels.cuh src/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/vision.hpp $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/dspark.cu src/kernels.cu src/quant_q3_q2.cu src/vision.cu src/sealkv.cu -o tests/test_dflash2_cuda $(LDFLAGS)

@@ -1,4 +1,5 @@
 #include "../src/rocm/kernels_rocm.hpp"
+#include "../src/rocm/rocm_arch.hpp"
 #include "../src/sampling.hpp"
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -2260,8 +2261,20 @@ static void test_wave4_fused_kernels() {
 int main() {
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
-    printf("=== ROCm Kernel Tests on %s (%s, warpSize=%d) ===\n",
-           prop.name, prop.gcnArchName, prop.warpSize);
+    const ink::RocmArchInfo arch = ink::parse_rocm_arch(prop.gcnArchName);
+    printf("=== ROCm Kernel Tests on %s (%s, family=%s, wave=%d) ===\n",
+           prop.name, prop.gcnArchName, ink::rocm_arch_family_name(arch.family), prop.warpSize);
+    if (arch.family != ink::RocmArchFamily::Unknown) {
+        check_true("runtime_wave_matches_rocm_arch", prop.warpSize == arch.wave_size);
+    }
+    const bool is_rdna =
+        arch.family == ink::RocmArchFamily::RDNA2 ||
+        arch.family == ink::RocmArchFamily::RDNA3 ||
+        arch.family == ink::RocmArchFamily::RDNA4;
+    if (is_rdna) {
+        check_true("rdna_uses_wave32", prop.warpSize == 32);
+        check_true("rdna_never_enables_mfma", !arch.has_mfma_bf16 && !arch.has_mfma_fp8);
+    }
 
     test_rmsnorm();
     test_sconv_static_and_dynamic();
@@ -2279,7 +2292,7 @@ int main() {
     test_qrgs_and_kv_sconv_prep_fused();
     test_rollback_conv_states_batch();
     test_dflash2_singlepass_topk16_and_indexed();
-    bool is_gfx950 = std::strstr(prop.gcnArchName, "gfx950") != nullptr;
+    bool is_gfx950 = arch.family == ink::RocmArchFamily::CDNA4 && arch.has_mfma_fp8;
     test_moe_fp8_mfma_and_reduce(is_gfx950);
     test_nvfp4_gemv_dual();
     test_dflash2_topk16_part_merge_large_v();
