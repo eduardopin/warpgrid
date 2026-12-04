@@ -149,6 +149,10 @@ int main(int argc, char** argv) {
 
     if (model_dir.empty()) {
         fprintf(stderr, "Usage: %s --model <snapshot_dir> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n", argv[0]);
+        fprintf(stderr, "       [--ssd-cache <dir>[,<dir2>,...]] [--ssd-cache-gb 8]\n"
+                        "       --ssd-cache: persistent NVMe prefix cache dir; a comma-separated list (e.g.\n"
+                        "       /mnt/nvme0/wg,/mnt/nvme1/wg) stripes large entries across all dirs with parallel I/O.\n"
+                        "       --ssd-cache-gb is the total quota across all dirs.\n");
         return 1;
     }
 
