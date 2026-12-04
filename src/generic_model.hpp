@@ -1,0 +1,998 @@
+#pragma once
+// GenericTransformerModel: portable, zero-dependency CPU engine for standard decoder-only transformers
+// loaded from a single GGUF file (src/gguf_loader.hpp).
+//
+// Architecture covered (per layer):
+//   x += Wo * Attn(RoPE(norm_q(Wq*n(x) + bq)), RoPE(norm_k(Wk*n(x) + bk)), Wv*n(x) + bv)    (GQA, causal)
+//   x += Wdown * (silu(Wgate*n(x)) * Wup*n(x))                                                (SwiGLU)
+// with RMSNorm everywhere, optional Q/K bias (Qwen2/2.5, DeepSeek-R1-Distill-Qwen), optional per-head Q/K
+// RMSNorm (Qwen3), RoPE in GGML "norm" (llama) or "neox" (qwen) layout, partial rotary, linear / YaRN /
+// llama3 (rope_freqs tensor or rope.scaling.type metadata) scaling. Weights stay memory-mapped in their GGUF encoding
+// (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) and are consumed by the fused vec_dot kernels (AVX2/FMA when built
+// with -mavx2 -mfma, scalar otherwise).
+//
+// KV cache: paged per slot (pages are allocated as positions advance, so a 128K max context costs nothing
+// until used), stored as F16 (default), Q8_0 (INT8, ~1.9x smaller) or Q4_0 (INT4, ~3.6x smaller).
+//
+// The public surface mirrors what OpenAIServer<ModelT> (src/server.hpp) and main.cpp expect from
+// Qwen4Model; speculative decoding / vision / paged prefix cache hooks are inert stubs.
+#include "gguf_loader.hpp"
+#include "model_family.hpp"
+#include "prefix_cache.hpp"
+#include "sampling.hpp"
+#include "tokenizer.hpp"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ink {
+
+// ---------------------------------------------------------------------------
+// Minimal persistent thread pool: run(n_tasks, fn(task, thread)) with dynamic task stealing.
+// The calling thread participates; run() returns after every task finished.
+// ---------------------------------------------------------------------------
+class CpuThreadPool {
+public:
+    using Fn = std::function<void(int, int)>;
+    explicit CpuThreadPool(int n_threads = 0) { resize(n_threads); }
+    CpuThreadPool(const CpuThreadPool&) = delete;
+    CpuThreadPool& operator=(const CpuThreadPool&) = delete;
+    ~CpuThreadPool() { stop(); }
+
+    int size() const { return n_threads_; }
+
+    void resize(int n_threads) {
+        stop();
+        if (n_threads <= 0) n_threads = (int)std::max(1u, std::thread::hardware_concurrency());
+        n_threads_ = n_threads;
+        quit_ = false;
+        for (int i = 1; i < n_threads_; ++i) workers_.emplace_back([this, i] { worker(i); });
+    }
+
+    void run(int n_tasks, const Fn& fn) {
+        if (n_tasks <= 0) return;
+        if (n_threads_ == 1 || n_tasks == 1) {
+            for (int t = 0; t < n_tasks; ++t) fn(t, 0);
+            return;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        fn_ = &fn;
+        n_tasks_ = n_tasks;
+        next_.store(0, std::memory_order_relaxed);
+        ++generation_;
+        lk.unlock();
+        cv_.notify_all();
+        drain(fn, n_tasks, 0);
+        lk.lock();
+        // Every worker that joined this generation must leave before fn/next_ can be reused.
+        done_cv_.wait(lk, [&] { return active_ == 0; });
+        fn_ = nullptr;
+    }
+
+private:
+    int n_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_, done_cv_;
+    const Fn* fn_ = nullptr;
+    int n_tasks_ = 0;
+    int active_ = 0;
+    uint64_t generation_ = 0;
+    bool quit_ = false;
+    std::atomic<int> next_{0};
+
+    void drain(const Fn& fn, int n_tasks, int tid) {
+        for (;;) {
+            int t = next_.fetch_add(1, std::memory_order_relaxed);
+            if (t >= n_tasks) break;
+            fn(t, tid);
+        }
+    }
+
+    void worker(int tid) {
+        uint64_t seen = 0;
+        for (;;) {
+            const Fn* fn = nullptr;
+            int n = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return quit_ || generation_ != seen; });
+                if (quit_) return;
+                seen = generation_;
+                if (!fn_) continue;
+                fn = fn_;
+                n = n_tasks_;
+                ++active_;
+            }
+            drain(*fn, n, tid);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--active_ == 0) done_cv_.notify_all();
+            }
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) w.join();
+        workers_.clear();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Config / weights
+// ---------------------------------------------------------------------------
+enum class KvCacheType { F16, Q8, Q4 };
+
+inline const char* kv_cache_type_name(KvCacheType t) {
+    return t == KvCacheType::Q8 ? "Q8_0 (INT8)" : t == KvCacheType::Q4 ? "Q4_0 (INT4)" : "F16";
+}
+
+inline uint32_t kv_cache_ggml_type(KvCacheType t) {
+    return t == KvCacheType::Q8 ? gguf::GGML_Q8_0 : t == KvCacheType::Q4 ? gguf::GGML_Q4_0 : gguf::GGML_F16;
+}
+
+constexpr int kGenericMaxContext = 131072;
+
+struct GenericConfig {
+    std::string arch;
+    std::string name;
+    ModelFamily family = ModelFamily::Unknown;
+    int vocab_size = 0;          // rows of the LM head (stride of logits buffers)
+    int unpadded_vocab_size = 0; // == vocab_size (OpenAIServer uses it as the logits stride)
+    int n_vocab_tokens = 0;      // tokens known to the tokenizer (<= vocab_size); logits above are masked
+    int hidden_size = 0;
+    int num_layers = 0;
+    int num_heads = 0;
+    int num_kv_heads = 0;
+    int head_dim = 0;
+    int intermediate_size = 0;
+    float rms_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+    int rope_dim = 0;
+    bool rope_neox = false;
+    int64_t context_length = 0;
+    std::string rope_scaling_type; // "", "none", "linear", "yarn", "llama3"
+    float rope_scaling_factor = 1.0f;
+    int64_t rope_orig_ctx = 0;
+    // Llama-3 ("llama3") frequency-dependent scaling; defaults are Llama 3.1's (read_config fills them).
+    float rope_low_freq_factor = 1.0f;
+    float rope_high_freq_factor = 4.0f;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    float yarn_ext_factor = -1.0f; // <0: auto (1 for yarn, 0 otherwise)
+    float yarn_attn_factor = 1.0f;
+    bool qkv_bias = false;
+    bool qk_norm = false;
+    bool tied_embeddings = false;
+    // Fields read by OpenAIServer (inert for this engine)
+    int sliding_window_size = 0;
+    int rel_extent = 0;
+    float final_logit_softcapping = 0.0f;
+};
+
+struct GgufMatrix {
+    uint32_t type = 0;
+    const uint8_t* data = nullptr;
+    int64_t K = 0; // inner (row length)
+    int64_t N = 0; // rows (outputs)
+    size_t row_bytes = 0;
+    const uint8_t* row(int64_t n) const { return data + (size_t)n * row_bytes; }
+};
+
+struct GenericLayer {
+    std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, bq, bk, bv;
+    GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
+};
+
+// Llama-3 RoPE frequency scaling (Meta's apply_scaling / HF rope_type "llama3"): high-frequency pairs
+// (wavelength < orig_ctx / high_freq_factor) are kept, low-frequency pairs (wavelength > orig_ctx /
+// low_freq_factor) are divided by `factor`, and the band in between is interpolated smoothly.
+inline double llama3_scaled_inv_freq(double inv_freq, double factor, double low_freq_factor, double high_freq_factor,
+                                     double orig_ctx) {
+    const double kTwoPi = 2.0 * 3.14159265358979323846;
+    const double wavelen = kTwoPi / inv_freq;
+    const double high_freq_wavelen = orig_ctx / high_freq_factor;
+    const double low_freq_wavelen = orig_ctx / low_freq_factor;
+    if (wavelen < high_freq_wavelen) return inv_freq;
+    if (wavelen > low_freq_wavelen || high_freq_factor <= low_freq_factor) return inv_freq / factor;
+    const double smooth = (orig_ctx / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+    return (1.0 - smooth) * (inv_freq / factor) + smooth * inv_freq;
+}
+
+// Precomputed RoPE frequencies (YaRN/linear/llama3 folded into an effective inverse frequency per pair).
+struct RopeTable {
+    std::vector<float> inv_freq; // [rope_dim / 2]
+    float mscale = 1.0f;
+
+    void build(const GenericConfig& c, const std::vector<float>* freq_factors) {
+        int half = c.rope_dim / 2;
+        inv_freq.assign((size_t)half, 0.0f);
+        mscale = 1.0f;
+        std::string st = c.rope_scaling_type;
+        float factor = c.rope_scaling_factor > 0.0f ? c.rope_scaling_factor : 1.0f;
+        // rope_freqs.weight already encodes the llama3 per-pair factors (llama.cpp convert): never apply both.
+        const bool has_freq_factors = freq_factors && !freq_factors->empty();
+        const bool llama3 = st == "llama3" && !has_freq_factors && factor != 1.0f;
+        const double llama3_orig_ctx = c.rope_orig_ctx > 0 ? (double)c.rope_orig_ctx : 8192.0;
+        bool scaled = (st == "linear" || st == "yarn") && factor != 1.0f;
+        float freq_scale = scaled ? 1.0f / factor : 1.0f;
+        float ext = c.yarn_ext_factor >= 0.0f ? c.yarn_ext_factor : (st == "yarn" ? 1.0f : 0.0f);
+        if (st != "yarn") ext = 0.0f;
+        float corr0 = 0.0f, corr1 = 0.0f;
+        if (ext != 0.0f) {
+            double n_ctx_orig = (double)(c.rope_orig_ctx > 0 ? c.rope_orig_ctx : c.context_length);
+            if (n_ctx_orig <= 0) n_ctx_orig = 4096;
+            auto corr_dim = [&](double n_rot) {
+                return c.rope_dim * std::log(n_ctx_orig / (n_rot * 2.0 * 3.14159265358979323846)) / (2.0 * std::log((double)c.rope_theta));
+            };
+            corr0 = (float)std::max(0.0, std::floor(corr_dim(c.yarn_beta_fast)));
+            corr1 = (float)std::min((double)(c.rope_dim - 1), std::ceil(corr_dim(c.yarn_beta_slow)));
+            mscale = c.yarn_attn_factor * (1.0f + 0.1f * std::log(1.0f / freq_scale));
+        } else {
+            mscale = c.yarn_attn_factor;
+        }
+        for (int i = 0; i < half; ++i) {
+            double base = std::pow((double)c.rope_theta, -2.0 * i / (double)c.rope_dim);
+            if (freq_factors && i < (int)freq_factors->size() && (*freq_factors)[i] > 0.0f) base /= (*freq_factors)[i];
+            if (llama3) {
+                base = llama3_scaled_inv_freq(base, factor, c.rope_low_freq_factor, c.rope_high_freq_factor,
+                                              llama3_orig_ctx);
+            }
+            double eff = base * freq_scale;
+            if (ext != 0.0f) {
+                double y = ((double)i - corr0) / std::max(0.001, (double)(corr1 - corr0));
+                double ramp = (1.0 - std::min(1.0, std::max(0.0, y))) * ext;
+                eff = base * (freq_scale * (1.0 - ramp) + ramp);
+            }
+            inv_freq[(size_t)i] = (float)eff;
+        }
+    }
+
+    // cs[2*i] = cos, cs[2*i+1] = sin for position p.
+    void angles(int64_t p, float* cs) const {
+        for (size_t i = 0; i < inv_freq.size(); ++i) {
+            double th = (double)p * (double)inv_freq[i];
+            cs[2 * i] = (float)std::cos(th) * mscale;
+            cs[2 * i + 1] = (float)std::sin(th) * mscale;
+        }
+    }
+
+    static void apply(float* x, const float* cs, int rope_dim, bool neox) {
+        int half = rope_dim / 2;
+        if (neox) {
+            for (int i = 0; i < half; ++i) {
+                float a = x[i], b = x[i + half], c = cs[2 * i], s = cs[2 * i + 1];
+                x[i] = a * c - b * s;
+                x[i + half] = a * s + b * c;
+            }
+        } else {
+            for (int i = 0; i < half; ++i) {
+                float a = x[2 * i], b = x[2 * i + 1], c = cs[2 * i], s = cs[2 * i + 1];
+                x[2 * i] = a * c - b * s;
+                x[2 * i + 1] = a * s + b * c;
+            }
+        }
+    }
+};
+
+inline void rms_norm_row(const float* x, const float* w, float* y, int n, float eps) {
+    double ss = 0.0;
+    for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+    float r = (float)(1.0 / std::sqrt(ss / n + eps));
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
+}
+
+inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
+    return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" || arch == "gemma" ||
+           arch == "gemma2" || arch == "gemma3" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
+}
+
+// Pick the .gguf to run inside a checkpoint directory (largest non-mmproj file); "" when none.
+inline std::string find_gguf_in_dir(const std::string& dir) {
+    std::error_code ec;
+    std::string best;
+    uintmax_t best_size = 0;
+    for (auto it = std::filesystem::directory_iterator(dir, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        std::string p = it->path().string();
+        std::string fn = it->path().filename().string();
+        if (fn.size() < 5 || fn.compare(fn.size() - 5, 5, ".gguf") != 0) continue;
+        if (detail::icontains(fn, "mmproj")) continue;
+        uintmax_t sz = it->file_size(ec);
+        if (sz > best_size) { best_size = sz; best = p; }
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer from GGUF metadata + chat template selection for the family
+// ---------------------------------------------------------------------------
+inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFamilyInfo& fam, Tokenizer& tok,
+                                          bool quiet = false) {
+    std::string model = g.get_str("tokenizer.ggml.model");
+    const auto* tokens = g.get_arr_str("tokenizer.ggml.tokens");
+    const auto* merges = g.get_arr_str("tokenizer.ggml.merges");
+    if (!tokens || tokens->empty()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens in " + g.path());
+    if (model != "gpt2") {
+        throw std::runtime_error("gguf: tokenizer model '" + model +
+                                 "' is not supported (only byte-level BPE 'gpt2' tokenizers: Qwen, Llama-3, DeepSeek)");
+    }
+    static const std::vector<std::string> kNoMerges;
+    tok.load_from_vocab(*tokens, g.get_arr_num("tokenizer.ggml.token_type"), merges ? *merges : kNoMerges, quiet);
+    const std::string pre = g.get_str("tokenizer.ggml.pre");
+    bool pre_known = true;
+    tok.pre_tokenizer = Tokenizer::pre_tokenizer_from_gguf(pre, &pre_known);
+    if (!pre_known && !quiet) {
+        fprintf(stderr, "[warpgrid] warning: unknown tokenizer.ggml.pre '%s', using the %s pre-tokenizer\n", pre.c_str(),
+                Tokenizer::pre_tokenizer_name(tok.pre_tokenizer));
+    }
+    const std::string& arch = fam.arch;
+    if (fam.family == ModelFamily::DeepSeekDistill) {
+        tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
+    } else if (tok.find_special_or_vocab("<|im_start|>", -1) >= 0) {
+        tok.chatml_think_mode = (arch == "qwen35" || arch == "qwen3_5") ? 2 : (arch.rfind("qwen3", 0) == 0 ? 1 : 0);
+        tok.set_chat_template(Tokenizer::ChatTemplate::ChatML);
+    } else if (tok.find_special_or_vocab("<|start_header_id|>", -1) >= 0) {
+        tok.set_chat_template(Tokenizer::ChatTemplate::Llama3);
+    } else {
+        throw std::runtime_error("gguf: cannot pick a chat template for '" + arch + "' (no ChatML/Llama-3/DeepSeek-R1 markers)");
+    }
+    int64_t eos = g.get_int("tokenizer.ggml.eos_token_id", -1);
+    if (eos >= 0 && eos < (int64_t)tokens->size() && eos != tok.eos_id && tok.eos_alt_id < 0) tok.eos_alt_id = (int32_t)eos;
+}
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+class GenericTransformerModel {
+public:
+    GenericConfig cfg;
+    ModelFamilyInfo family_info;
+    gguf::GgufFile gguf;
+
+    // Knobs matching OpenAIServer / main.cpp expectations (same names as Qwen4Model)
+    int max_slots = 4;
+    int max_seq_len = 32768;
+    int max_batch_tokens = 512;
+    // Logical KV block budget for OpenAIServer's block allocator (kKvBlockSize tokens per block). The engine
+    // keeps its own lazily-paged per-slot KV (set_slot_block_table is a no-op), but the server refuses to
+    // prefill/decode when its pool is empty, so size it for every slot at max_seq_len: set in load().
+    int num_kv_blocks = 0;
+    int num_snapshots = 0;
+    int draft_k = 0;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string dflash2_dir;
+    bool profile_stages = false;
+
+    // Engine options (set before load())
+    KvCacheType kv_type = KvCacheType::F16;
+    int n_threads = 0;            // 0 = hardware_concurrency
+    int kv_page_tokens = 256;     // KV page granularity (tokens)
+    int attn_split_min_len = 512; // split-K attention only for spans longer than this
+    bool quiet = false;
+
+    // Weights
+    GgufMatrix tok_embd, output;
+    std::vector<float> output_norm;
+    std::vector<GenericLayer> layers;
+    RopeTable rope;
+
+    GenericTransformerModel() = default;
+    GenericTransformerModel(const GenericTransformerModel&) = delete;
+    GenericTransformerModel& operator=(const GenericTransformerModel&) = delete;
+
+    // ---- loading ----
+    void load(const std::string& path, int max_seq = 32768, int max_chunk = 512, int n_slots = 4) {
+        std::string file = path;
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            file = find_gguf_in_dir(path);
+            if (file.empty()) {
+                throw std::runtime_error("generic engine: no .gguf file in " + path +
+                                         " (safetensors checkpoints of this family must be converted to GGUF first)");
+            }
+        }
+        gguf.open(file);
+        rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
+        family_info = detect_from_gguf(gguf);
+        if (!family_info.runnable_generic) {
+            throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
+                                     model_family_name(family_info.family) + "): " +
+                                     (family_info.note.empty() ? std::string("unsupported architecture") : family_info.note));
+        }
+        read_config();
+        load_weights();
+        rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
+
+        if (max_seq <= 0) max_seq = 4096;
+        if (max_seq > kGenericMaxContext) {
+            if (!quiet) fprintf(stderr, "[generic] --max-seq-len %d clamped to %d\n", max_seq, kGenericMaxContext);
+            max_seq = kGenericMaxContext;
+        }
+        if (cfg.context_length > 0 && max_seq > cfg.context_length && !quiet) {
+            fprintf(stderr, "[generic] warning: max_seq_len %d exceeds the model's trained context %lld%s\n", max_seq,
+                    (long long)cfg.context_length, cfg.rope_scaling_type.empty() ? " (no RoPE scaling in GGUF metadata)" : "");
+        }
+        max_seq_len = max_seq;
+        max_batch_tokens = std::max(1, max_chunk);
+        max_slots = std::max(1, n_slots);
+        num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+        if (kv_page_tokens <= 0) kv_page_tokens = 256;
+        if (kv_type != KvCacheType::F16 && cfg.head_dim % 32 != 0) {
+            if (!quiet) fprintf(stderr, "[generic] head_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", cfg.head_dim);
+            kv_type = KvCacheType::F16;
+        }
+        kv_row_type_ = kv_cache_ggml_type(kv_type);
+        kv_row_bytes_ = gguf::row_bytes(kv_row_type_, cfg.head_dim);
+        slots_.clear();
+        slots_.resize((size_t)max_slots);
+        pool_.resize(n_threads);
+        if (!quiet) {
+            fprintf(stderr,
+                    "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s\n",
+                    cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
+                    cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.intermediate_size, cfg.vocab_size,
+                    cfg.rope_neox ? "neox" : "norm", cfg.rope_theta, cfg.qkv_bias ? " +qkv_bias" : "",
+                    cfg.qk_norm ? " +qk_norm" : "", cfg.tied_embeddings ? " +tied_head" : "");
+            fprintf(stderr, "[generic] weights %s (%.2f GB mmap), KV %s %.1f KB/token (%.2f GB at %d ctx/slot), %d slots, %d threads\n",
+                    weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
+                    kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
+                    max_slots, pool_.size());
+        }
+    }
+
+    size_t kv_bytes_per_token() const {
+        return (size_t)cfg.num_layers * 2 * (size_t)cfg.num_kv_heads * kv_row_bytes_;
+    }
+    size_t kv_bytes_allocated() const {
+        size_t n = 0;
+        for (const auto& s : slots_) for (const auto& p : s.pages) if (p) n += page_bytes();
+        return n;
+    }
+
+    void reset_cache(int slot_id = 0) {
+        if (slot_id < 0 || slot_id >= (int)slots_.size()) return;
+        slots_[(size_t)slot_id].pages.clear();
+    }
+
+    // ---- forward entry points ----
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+        run_sequence(h_tokens, T, start_pos, slot_id);
+        return argmax_row(logits_.data());
+    }
+
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
+        run_sequence(h_tokens, T, start_pos, slot_id);
+        h_logits.assign(logits_.begin(), logits_.begin() + cfg.vocab_size);
+    }
+
+    // All-position logits [T, vocab] (used by tests / perplexity tooling).
+    void forward_all_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0) {
+        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
+        std::vector<int> rows((size_t)T);
+        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
+        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
+        h_logits.assign(logits_.begin(), logits_.begin() + (size_t)T * cfg.vocab_size);
+    }
+
+    void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                     int B, int32_t* h_out_tokens) {
+        run_batch(h_tokens, h_slots, h_positions, B);
+        for (int b = 0; b < B; ++b) h_out_tokens[b] = argmax_row(logits_.data() + (size_t)b * cfg.vocab_size);
+    }
+
+    void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
+                                     int B, std::vector<float>& h_logits_flat) {
+        run_batch(h_tokens, h_slots, h_positions, B);
+        h_logits_flat.assign(logits_.begin(), logits_.begin() + (size_t)B * cfg.vocab_size);
+    }
+
+    // ---- OpenAIServer compatibility hooks (no speculative decoding / vision / paged prefix cache) ----
+    bool has_vision() const { return false; }
+    bool ssd_cache_enabled() const { return false; }
+    bool supports_ragged_prefill() const { return false; }
+    int max_dspark_slots() const { return 0; }
+    template <typename... Args> void clear_slot_vision(Args&&...) {}
+    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    template <typename... Args> void set_slot_block_table(Args&&...) {}
+    void set_common_prefix_pages(int) {}
+    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
+    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
+    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
+    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    template <typename... Args> void commit_dspark_context(Args&&...) {}
+    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
+    template <typename... Args> void draft_tokens(Args&&...) { unsupported("draft_tokens"); }
+    template <typename... Args> void draft_tokens_batch(Args&&...) { unsupported("draft_tokens_batch"); }
+    template <typename... Args> void forward_verify_greedy(Args&&...) { unsupported("forward_verify_greedy"); }
+    template <typename... Args> void forward_batch_verify_greedy(Args&&...) { unsupported("forward_batch_verify_greedy"); }
+    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) {
+        unsupported("forward_verify_sampled");
+        return SpecVerifyResult{};
+    }
+    template <typename... Args> void forward_batch_verify_sampled(Args&&...) { unsupported("forward_batch_verify_sampled"); }
+    template <typename... Args> void rollback_conv_states(Args&&...) {}
+    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) { unsupported("forward_ragged_prefill_greedy"); }
+    void reset_profile() { prof_ = StageProfile{}; }
+    void print_profile() const {
+        double tot = prof_.proj_ms + prof_.attn_ms + prof_.ffn_ms + prof_.head_ms;
+        fprintf(stderr, "[generic-profile] steps=%d proj=%.1fms attn=%.1fms ffn=%.1fms head=%.1fms total=%.1fms\n",
+                prof_.steps, prof_.proj_ms, prof_.attn_ms, prof_.ffn_ms, prof_.head_ms, tot);
+    }
+    void shutdown_tp_workers() {}
+
+private:
+    struct SlotKv {
+        std::vector<std::unique_ptr<uint8_t[]>> pages;
+    };
+    struct StageProfile {
+        double proj_ms = 0, attn_ms = 0, ffn_ms = 0, head_ms = 0;
+        int steps = 0;
+    } prof_;
+
+    CpuThreadPool pool_{1};
+    std::vector<SlotKv> slots_;
+    uint32_t kv_row_type_ = gguf::GGML_F16;
+    size_t kv_row_bytes_ = 0;
+    std::vector<float> rope_freq_factors_;
+
+    // Scratch
+    std::vector<float> x_, xn_, q_, k_, v_, att_, gate_, up_, logits_, cs_, tmp_d_;
+    std::vector<float> part_;                    // split-K partials
+    std::vector<std::vector<float>> thr_scores_; // per-thread score buffers
+    std::vector<std::vector<float>> thr_vrow_;   // per-thread V row dequant buffer
+    std::vector<std::vector<float>> thr_ml_;     // per-thread running max / sum
+
+    [[noreturn]] static void unsupported(const char* what) {
+        throw std::runtime_error(std::string("GenericTransformerModel: ") + what + " is not supported (no speculative decoding)");
+    }
+
+    // ---- config / weights ----
+    void read_config() {
+        const auto& g = gguf;
+        cfg = GenericConfig{};
+        cfg.arch = g.arch();
+        cfg.name = family_info.name.empty() ? cfg.arch : family_info.name;
+        cfg.family = family_info.family;
+        cfg.hidden_size = (int)g.arch_int("embedding_length", 0);
+        cfg.num_layers = (int)g.arch_int("block_count", 0);
+        cfg.num_heads = (int)g.arch_int("attention.head_count", 0);
+        cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
+        cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
+        if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
+            cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
+            throw std::runtime_error("gguf: missing/invalid hyper-parameters for arch '" + cfg.arch + "'");
+        }
+        cfg.head_dim = (int)g.arch_int("attention.key_length", cfg.hidden_size / cfg.num_heads);
+        int vdim = (int)g.arch_int("attention.value_length", cfg.head_dim);
+        if (vdim != cfg.head_dim || cfg.head_dim <= 0 || cfg.head_dim % 2 != 0) {
+            throw std::runtime_error("gguf: unsupported head dims k=" + std::to_string(cfg.head_dim) + " v=" + std::to_string(vdim));
+        }
+        cfg.rms_eps = (float)g.arch_f("attention.layer_norm_rms_epsilon", 1e-6);
+        cfg.rope_theta = (float)g.arch_f("rope.freq_base", 10000.0);
+        cfg.rope_dim = (int)g.arch_int("rope.dimension_count", cfg.head_dim);
+        if (cfg.rope_dim <= 0 || cfg.rope_dim > cfg.head_dim || cfg.rope_dim % 2 != 0) cfg.rope_dim = cfg.head_dim;
+        cfg.rope_neox = gguf_arch_uses_neox_rope(cfg.arch);
+        cfg.context_length = g.arch_int("context_length", 0);
+        cfg.rope_scaling_type = g.get_str(cfg.arch + ".rope.scaling.type");
+        const bool llama3_rope = cfg.rope_scaling_type == "llama3";
+        cfg.rope_scaling_factor = (float)g.arch_f("rope.scaling.factor", llama3_rope ? 8.0 : 1.0);
+        if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
+        cfg.rope_orig_ctx = g.arch_int("rope.scaling.original_context_length", llama3_rope ? 8192 : 0);
+        cfg.rope_low_freq_factor = (float)g.arch_f("rope.scaling.low_freq_factor", 1.0);
+        cfg.rope_high_freq_factor = (float)g.arch_f("rope.scaling.high_freq_factor", 4.0);
+        if (cfg.rope_low_freq_factor <= 0.0f) cfg.rope_low_freq_factor = 1.0f;
+        if (cfg.rope_high_freq_factor <= 0.0f) cfg.rope_high_freq_factor = 4.0f;
+        cfg.yarn_beta_fast = (float)g.arch_f("rope.scaling.yarn_beta_fast", 32.0);
+        cfg.yarn_beta_slow = (float)g.arch_f("rope.scaling.yarn_beta_slow", 1.0);
+        cfg.yarn_ext_factor = (float)g.arch_f("rope.scaling.yarn_ext_factor", -1.0);
+        cfg.yarn_attn_factor = (float)g.arch_f("rope.scaling.attn_factor", 1.0);
+        if (cfg.yarn_attn_factor <= 0.0f) cfg.yarn_attn_factor = 1.0f;
+        if (const auto* toks = g.get_arr_str("tokenizer.ggml.tokens")) cfg.n_vocab_tokens = (int)toks->size();
+    }
+
+    GgufMatrix mat(const std::string& name, int64_t K, int64_t N, bool required = true) const {
+        const gguf::GgufTensor* t = gguf.tensor(name);
+        if (!t) {
+            if (required) throw std::runtime_error("gguf: missing tensor " + name);
+            return {};
+        }
+        if (!gguf::type_supported_compute(t->type)) {
+            throw std::runtime_error("gguf: tensor " + name + " has type " + gguf::type_traits(t->type).name +
+                                     " (supported: F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K)");
+        }
+        if (t->ne[0] != K || (N > 0 && t->ne[1] != N) || t->ne[2] != 1 || t->ne[3] != 1) {
+            throw std::runtime_error("gguf: tensor " + name + " has shape [" + std::to_string(t->ne[0]) + "," +
+                                     std::to_string(t->ne[1]) + "], expected [" + std::to_string(K) + "," + std::to_string(N) + "]");
+        }
+        GgufMatrix m;
+        m.type = t->type;
+        m.data = t->data;
+        m.K = t->ne[0];
+        m.N = t->ne[1];
+        m.row_bytes = t->row_size();
+        return m;
+    }
+
+    std::vector<float> vec(const std::string& name, int64_t n, bool required = true) const {
+        const gguf::GgufTensor* t = gguf.tensor(name);
+        if (!t) {
+            if (required) throw std::runtime_error("gguf: missing tensor " + name);
+            return {};
+        }
+        if (t->nelements() != n) {
+            throw std::runtime_error("gguf: tensor " + name + " has " + std::to_string(t->nelements()) +
+                                     " elements, expected " + std::to_string(n));
+        }
+        if (!gguf::type_supported_compute(t->type)) throw std::runtime_error("gguf: unsupported type for " + name);
+        std::vector<float> out((size_t)n);
+        gguf::dequant_row(t->type, t->data, out.data(), n);
+        return out;
+    }
+
+    void load_weights() {
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
+        const int qd = cfg.num_heads * hd, kvd = cfg.num_kv_heads * hd;
+        const gguf::GgufTensor* te = gguf.tensor("token_embd.weight");
+        if (!te) throw std::runtime_error("gguf: missing token_embd.weight");
+        tok_embd = mat("token_embd.weight", D, 0);
+        output = mat("output.weight", D, 0, false);
+        cfg.tied_embeddings = output.data == nullptr;
+        if (cfg.tied_embeddings) output = tok_embd;
+        cfg.vocab_size = (int)output.N;
+        cfg.unpadded_vocab_size = cfg.vocab_size;
+        if (cfg.n_vocab_tokens <= 0 || cfg.n_vocab_tokens > cfg.vocab_size) cfg.n_vocab_tokens = cfg.vocab_size;
+        if (tok_embd.N < cfg.n_vocab_tokens) throw std::runtime_error("gguf: token_embd has fewer rows than the vocabulary");
+        output_norm = vec("output_norm.weight", D);
+        if (gguf.tensor("rope_freqs.weight")) rope_freq_factors_ = vec("rope_freqs.weight", cfg.rope_dim / 2);
+
+        layers.assign((size_t)cfg.num_layers, GenericLayer{});
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            GenericLayer& L = layers[(size_t)l];
+            L.attn_norm = vec(p + "attn_norm.weight", D);
+            L.ffn_norm = gguf.tensor(p + "ffn_norm.weight") ? vec(p + "ffn_norm.weight", D)
+                                                            : vec(p + "post_attention_norm.weight", D);
+            L.wq = mat(p + "attn_q.weight", D, qd);
+            L.wk = mat(p + "attn_k.weight", D, kvd);
+            L.wv = mat(p + "attn_v.weight", D, kvd);
+            L.wo = mat(p + "attn_output.weight", qd, D);
+            L.bq = vec(p + "attn_q.bias", qd, false);
+            L.bk = vec(p + "attn_k.bias", kvd, false);
+            L.bv = vec(p + "attn_v.bias", kvd, false);
+            L.q_norm = vec(p + "attn_q_norm.weight", hd, false);
+            L.k_norm = vec(p + "attn_k_norm.weight", hd, false);
+            L.w_gate = mat(p + "ffn_gate.weight", D, I);
+            L.w_up = mat(p + "ffn_up.weight", D, I);
+            L.w_down = mat(p + "ffn_down.weight", I, D);
+            if (l == 0) {
+                cfg.qkv_bias = !L.bq.empty();
+                cfg.qk_norm = !L.q_norm.empty();
+            }
+        }
+    }
+
+    std::string weight_types_summary() const {
+        int counts[64] = {};
+        auto add = [&](const GgufMatrix& m) { if (m.data && m.type < 64) ++counts[m.type]; };
+        for (const auto& L : layers) { add(L.wq); add(L.wk); add(L.wv); add(L.wo); add(L.w_gate); add(L.w_up); add(L.w_down); }
+        std::string s;
+        for (int t = 0; t < 64; ++t) {
+            if (!counts[t]) continue;
+            if (!s.empty()) s += "+";
+            s += gguf::type_traits((uint32_t)t).name;
+        }
+        return s.empty() ? "?" : s;
+    }
+
+    // ---- KV pages ----
+    size_t page_bytes() const {
+        return (size_t)cfg.num_layers * 2 * (size_t)kv_page_tokens * (size_t)cfg.num_kv_heads * kv_row_bytes_;
+    }
+    uint8_t* kv_row(int slot, int layer, int kv, int pos, int head) const {
+        const SlotKv& s = slots_[(size_t)slot];
+        uint8_t* page = s.pages[(size_t)(pos / kv_page_tokens)].get();
+        size_t idx = (((size_t)layer * 2 + (size_t)kv) * (size_t)kv_page_tokens + (size_t)(pos % kv_page_tokens)) *
+                         (size_t)cfg.num_kv_heads + (size_t)head;
+        return page + idx * kv_row_bytes_;
+    }
+    void ensure_pages(int slot, int last_pos) {
+        SlotKv& s = slots_[(size_t)slot];
+        size_t need = (size_t)(last_pos / kv_page_tokens) + 1;
+        if (s.pages.size() < need) s.pages.resize(need);
+        for (size_t i = 0; i < need; ++i) {
+            if (!s.pages[i]) s.pages[i].reset(new uint8_t[page_bytes()]);
+        }
+    }
+
+    // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
+    void matmul(const GgufMatrix& W, const float* x, int T, float* y, const std::vector<float>* bias = nullptr) {
+        const int64_t N = W.N, K = W.K;
+        const int nthr = pool_.size();
+        int64_t chunk = std::max<int64_t>(8, (N + (int64_t)nthr * 4 - 1) / ((int64_t)nthr * 4));
+        if (T > 1) chunk = std::min<int64_t>(chunk, 64); // keep the weight tile in L2 across token blocks
+        const int n_tasks = (int)((N + chunk - 1) / chunk);
+        constexpr int kTokBlock = 16;
+        const bool has_bias = bias && !bias->empty();
+        pool_.run(n_tasks, [&](int task, int) {
+            const int64_t n0 = (int64_t)task * chunk, n1 = std::min(N, n0 + chunk);
+            for (int tb = 0; tb < T; tb += kTokBlock) {
+                const int te = std::min(T, tb + kTokBlock);
+                for (int64_t n = n0; n < n1; ++n) {
+                    const uint8_t* row = W.row(n);
+                    const float b = has_bias ? (*bias)[(size_t)n] : 0.0f;
+                    for (int t = tb; t < te; ++t)
+                        y[(size_t)t * N + n] = gguf::vec_dot(W.type, row, x + (size_t)t * K, K) + b;
+                }
+            }
+        });
+    }
+
+    void store_kv_row(const float* src, uint8_t* dst) const { gguf::quantize_row(kv_row_type_, src, dst, cfg.head_dim); }
+
+    void dequant_kv_row(const uint8_t* src, float* dst) const {
+#if WG_GGUF_AVX2 && defined(__F16C__)
+        if (kv_row_type_ == gguf::GGML_F16) {
+            int i = 0;
+            for (; i + 8 <= cfg.head_dim; i += 8)
+                _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i))));
+            for (; i < cfg.head_dim; ++i) dst[i] = gguf::rd_f16(src + 2 * i);
+            return;
+        }
+#endif
+        gguf::dequant_row(kv_row_type_, src, dst, cfg.head_dim);
+    }
+
+    // ---- attention over the KV cache for every (token, kv-head, split) ----
+    void attention(int layer, const int32_t* slots, const int32_t* pos, int T) {
+        const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads, hd = cfg.head_dim, G = Hq / Hkv;
+        const float scale = 1.0f / std::sqrt((float)hd);
+        const int nthr = pool_.size();
+        int max_len = 0;
+        for (int t = 0; t < T; ++t) max_len = std::max(max_len, pos[t] + 1);
+        int nsplit = 1;
+        if (T * Hkv < nthr * 2 && max_len > attn_split_min_len) {
+            nsplit = std::min((nthr * 2 + T * Hkv - 1) / (T * Hkv), (max_len + attn_split_min_len - 1) / attn_split_min_len);
+            nsplit = std::max(1, nsplit);
+        }
+        const size_t part_stride = (size_t)G * (hd + 2); // per task: G x (m, l, o[hd])
+        const int n_tasks = T * Hkv * nsplit;
+        if (nsplit > 1) part_.resize((size_t)n_tasks * part_stride);
+        if ((int)thr_scores_.size() < nthr) {
+            thr_scores_.resize((size_t)nthr);
+            thr_vrow_.resize((size_t)nthr);
+            thr_ml_.resize((size_t)nthr);
+        }
+
+        pool_.run(n_tasks, [&](int task, int tid) {
+            const int split = task % nsplit;
+            const int kvh = (task / nsplit) % Hkv;
+            const int t = task / (nsplit * Hkv);
+            const int len = pos[t] + 1;
+            const int span = (len + nsplit - 1) / nsplit;
+            const int j0 = std::min(len, split * span), j1 = std::min(len, j0 + span);
+            const int n = j1 - j0;
+            const int slot = slots[t];
+            auto& sc = thr_scores_[(size_t)tid];
+            auto& vrow = thr_vrow_[(size_t)tid];
+            if (sc.size() < (size_t)G * (size_t)std::max(n, 1)) sc.resize((size_t)G * (size_t)std::max(n, 1));
+            if (vrow.size() < (size_t)hd) vrow.resize((size_t)hd);
+            const float* qbase = q_.data() + (size_t)t * Hq * hd + (size_t)kvh * G * hd;
+            auto& ml = thr_ml_[(size_t)tid];
+            if (ml.size() < (size_t)G * 2) ml.resize((size_t)G * 2);
+            float* mm = ml.data();
+            float* ll = ml.data() + G;
+            for (int g = 0; g < G; ++g) mm[g] = -std::numeric_limits<float>::infinity();
+            for (int j = 0; j < n; ++j) {
+                const uint8_t* krow = kv_row(slot, layer, 0, j0 + j, kvh);
+                for (int g = 0; g < G; ++g) {
+                    float s = gguf::vec_dot(kv_row_type_, krow, qbase + (size_t)g * hd, hd) * scale;
+                    sc[(size_t)g * n + j] = s;
+                    mm[g] = std::max(mm[g], s);
+                }
+            }
+            float* out = nullptr;
+            float* att_out = att_.data() + (size_t)t * Hq * hd + (size_t)kvh * G * hd;
+            float* part = nsplit > 1 ? part_.data() + (size_t)task * part_stride : nullptr;
+            for (int g = 0; g < G; ++g) {
+                out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
+                std::fill(out, out + hd, 0.0f);
+                double l = 0.0;
+                for (int j = 0; j < n; ++j) {
+                    float p = std::exp(sc[(size_t)g * n + j] - mm[g]);
+                    sc[(size_t)g * n + j] = p;
+                    l += p;
+                }
+                ll[g] = (float)l;
+            }
+            for (int j = 0; j < n; ++j) {
+                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data());
+                for (int g = 0; g < G; ++g) {
+                    float p = sc[(size_t)g * n + j];
+                    out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
+                    for (int d = 0; d < hd; ++d) out[d] += p * vrow[(size_t)d];
+                }
+            }
+            for (int g = 0; g < G; ++g) {
+                if (part) {
+                    part[(size_t)g * (hd + 2)] = mm[g];
+                    part[(size_t)g * (hd + 2) + 1] = ll[g];
+                } else {
+                    float inv = ll[g] > 0.0f ? 1.0f / ll[g] : 0.0f;
+                    out = att_out + (size_t)g * hd;
+                    for (int d = 0; d < hd; ++d) out[d] *= inv;
+                }
+            }
+        });
+
+        if (nsplit > 1) {
+            // Combine split partials: O = sum_i e^{m_i - M} o_i / sum_i e^{m_i - M} l_i
+            for (int t = 0; t < T; ++t) {
+                for (int kvh = 0; kvh < Hkv; ++kvh) {
+                    for (int g = 0; g < G; ++g) {
+                        float M = -std::numeric_limits<float>::infinity();
+                        for (int s = 0; s < nsplit; ++s) {
+                            const float* p = part_.data() + ((size_t)(t * Hkv + kvh) * nsplit + s) * part_stride + (size_t)g * (hd + 2);
+                            if (p[1] > 0.0f) M = std::max(M, p[0]);
+                        }
+                        float* out = att_.data() + (size_t)t * Hq * hd + ((size_t)kvh * G + g) * hd;
+                        std::fill(out, out + hd, 0.0f);
+                        double L = 0.0;
+                        for (int s = 0; s < nsplit; ++s) {
+                            const float* p = part_.data() + ((size_t)(t * Hkv + kvh) * nsplit + s) * part_stride + (size_t)g * (hd + 2);
+                            if (p[1] <= 0.0f) continue;
+                            float w = std::exp(p[0] - M);
+                            L += (double)w * p[1];
+                            for (int d = 0; d < hd; ++d) out[d] += w * p[2 + d];
+                        }
+                        float inv = L > 0.0 ? (float)(1.0 / L) : 0.0f;
+                        for (int d = 0; d < hd; ++d) out[d] *= inv;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- full forward for T tokens with per-token (slot, pos); logits for the listed rows ----
+    void forward_core(const int32_t* toks, const int32_t* slots, const int32_t* pos, int T, const int* logit_rows, int n_logits) {
+        if (T <= 0) throw std::runtime_error("GenericTransformerModel: empty forward");
+        if (layers.empty()) throw std::runtime_error("GenericTransformerModel: model not loaded");
+        const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
+        const int Hq = cfg.num_heads, Hkv = cfg.num_kv_heads;
+        const size_t qd = (size_t)Hq * hd, kvd = (size_t)Hkv * hd;
+        for (int t = 0; t < T; ++t) {
+            if (slots[t] < 0 || slots[t] >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
+            if (pos[t] < 0 || pos[t] >= max_seq_len) {
+                throw std::runtime_error("GenericTransformerModel: position " + std::to_string(pos[t]) +
+                                         " exceeds max_seq_len " + std::to_string(max_seq_len));
+            }
+            if (toks[t] < 0 || toks[t] >= tok_embd.N) throw std::runtime_error("GenericTransformerModel: token id out of range");
+        }
+        for (int t = 0; t < T; ++t) ensure_pages(slots[t], pos[t]);
+
+        x_.resize((size_t)T * D);
+        xn_.resize((size_t)T * D);
+        q_.resize((size_t)T * qd);
+        k_.resize((size_t)T * kvd);
+        v_.resize((size_t)T * kvd);
+        att_.resize((size_t)T * qd);
+        gate_.resize((size_t)T * I);
+        up_.resize((size_t)T * I);
+        tmp_d_.resize((size_t)T * D);
+        cs_.resize((size_t)T * cfg.rope_dim);
+
+        for (int t = 0; t < T; ++t) {
+            gguf::dequant_row(tok_embd.type, tok_embd.row(toks[t]), x_.data() + (size_t)t * D, D);
+            rope.angles(pos[t], cs_.data() + (size_t)t * cfg.rope_dim);
+        }
+
+        using clk = std::chrono::steady_clock;
+        auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            const GenericLayer& L = layers[(size_t)l];
+            auto t0 = clk::now();
+            for (int t = 0; t < T; ++t)
+                rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
+            matmul(L.wq, xn_.data(), T, q_.data(), &L.bq);
+            matmul(L.wk, xn_.data(), T, k_.data(), &L.bk);
+            matmul(L.wv, xn_.data(), T, v_.data(), &L.bv);
+            for (int t = 0; t < T; ++t) {
+                const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
+                for (int h = 0; h < Hq; ++h) {
+                    float* qh = q_.data() + (size_t)t * qd + (size_t)h * hd;
+                    if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps);
+                    RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
+                }
+                for (int h = 0; h < Hkv; ++h) {
+                    float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
+                    if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps);
+                    RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
+                    store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h));
+                    store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h));
+                }
+            }
+            auto t1 = clk::now();
+            attention(l, slots, pos, T);
+            auto t2 = clk::now();
+            matmul(L.wo, att_.data(), T, tmp_d_.data());
+            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+            for (int t = 0; t < T; ++t)
+                rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
+            auto t3 = clk::now();
+            matmul(L.w_gate, xn_.data(), T, gate_.data());
+            matmul(L.w_up, xn_.data(), T, up_.data());
+            for (size_t i = 0; i < (size_t)T * I; ++i) {
+                float gv = gate_[i];
+                gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
+            }
+            matmul(L.w_down, gate_.data(), T, tmp_d_.data());
+            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
+            auto t4 = clk::now();
+            if (profile_stages) {
+                prof_.proj_ms += ms(t0, t1) + ms(t2, t3);
+                prof_.attn_ms += ms(t1, t2);
+                prof_.ffn_ms += ms(t3, t4);
+            }
+        }
+
+        auto th0 = clk::now();
+        std::vector<float> hn((size_t)n_logits * D);
+        for (int i = 0; i < n_logits; ++i)
+            rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
+        logits_.resize((size_t)n_logits * cfg.vocab_size);
+        matmul(output, hn.data(), n_logits, logits_.data());
+        for (int i = 0; i < n_logits; ++i) {
+            float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
+            for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();
+        }
+        if (profile_stages) {
+            prof_.head_ms += ms(th0, clk::now());
+            prof_.steps += 1;
+        }
+    }
+
+    void run_sequence(const int32_t* toks, int T, int start_pos, int slot_id) {
+        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
+        for (int t = 0; t < T; ++t) pos[(size_t)t] = start_pos + t;
+        int last = T - 1;
+        forward_core(toks, slots.data(), pos.data(), T, &last, 1);
+    }
+
+    void run_batch(const int32_t* toks, const int32_t* slots, const int32_t* pos, int B) {
+        std::vector<int> rows((size_t)B);
+        for (int b = 0; b < B; ++b) rows[(size_t)b] = b;
+        forward_core(toks, slots, pos, B, rows.data(), B);
+    }
+
+    int32_t argmax_row(const float* l) const {
+        int best = 0;
+        float bv = l[0];
+        for (int i = 1; i < cfg.n_vocab_tokens; ++i) {
+            if (l[i] > bv) { bv = l[i]; best = i; }
+        }
+        return best;
+    }
+};
+
+} // namespace ink

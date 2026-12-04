@@ -1,4 +1,6 @@
 #include "model.hpp"
+#include "generic_model.hpp"
+#include "model_family.hpp"
 #if !defined(WARPGRID_METAL) && !defined(WARPGRID_ROCM)
 #include "qwen4_model.hpp"
 #endif
@@ -11,6 +13,129 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+
+namespace {
+
+struct GenericRunOptions {
+    std::string model_path;
+    std::string served_name;
+    int port = 8888;
+    int max_seq = 32768;
+    int max_chunk = 512;
+    int max_slots = 8;
+    int cpu_threads = 0;
+    bool kv_int4 = false;
+    bool kv_q8 = false;
+    bool bench_mode = false;
+    bool profile_mode = false;
+    int bench_tokens = 128;
+    int bench_prefill = 0;
+    std::string bench_prompt;
+    std::string otlp_endpoint;
+    std::string api_key;
+    float default_temp = 0.0f, default_top_p = 0.0f, default_min_p = 0.0f;
+    float default_dry_multiplier = 0.0f, default_dry_base = 0.0f;
+    int default_dry_allowed_length = 0, default_dry_penalty_last_n = 0;
+    int default_thinking_budget = 0;
+    bool verbose = false, loop_stop = true, dashboard = false;
+    std::string dashboard_cors_origin;
+};
+
+// GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
+int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
+    ink::GenericTransformerModel model;
+    model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
+    model.n_threads = o.cpu_threads;
+    model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
+
+    ink::Tokenizer tok;
+    ink::configure_tokenizer_from_gguf(model.gguf, model.family_info, tok);
+    if (o.served_name.empty() || o.served_name == "Inkling-2-Mini") o.served_name = model.cfg.name;
+    fprintf(stderr, "[warpgrid] Generic engine: family=%s (detected from %s as %s), chat template=%d\n",
+            ink::model_family_name(model.family_info.family),
+            fam.source == ink::ModelSource::Gguf ? "GGUF" : "config.json", ink::model_family_name(fam.family),
+            (int)tok.chat_template);
+
+    if (o.bench_prefill > 0) {
+        std::vector<int32_t> ptoks(o.bench_prefill);
+        int vocab = std::max(2, model.cfg.n_vocab_tokens);
+        for (int i = 0; i < o.bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+        model.reset_cache();
+        if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
+        auto t0 = std::chrono::steady_clock::now();
+        int pos = 0;
+        while (pos < o.bench_prefill) {
+            int n = std::min(model.max_batch_tokens, o.bench_prefill - pos);
+            model.forward_and_greedy(ptoks.data() + pos, n, pos);
+            pos += n;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        if (o.profile_mode) model.print_profile();
+        double s = std::chrono::duration<double>(t1 - t0).count();
+        printf("Prefill %d tokens (chunk=%d): %.3f s -> %.1f tok/s, KV %.1f MB\n", o.bench_prefill,
+               model.max_batch_tokens, s, o.bench_prefill / s, model.kv_bytes_allocated() / 1e6);
+        return 0;
+    }
+
+    if (o.bench_mode) {
+        json::Value req;
+        req["reasoning_effort"] = json::Value{json::Value::String, false, 0, "low"};
+        req["messages"].type = json::Value::Array;
+        json::Value m;
+        m["role"] = json::Value{json::Value::String, false, 0, "user"};
+        m["content"] = json::Value{json::Value::String, false, 0, o.bench_prompt};
+        req["messages"].arr.push_back(std::move(m));
+        auto ids = tok.encode_chat(req);
+        fprintf(stderr, "[bench-generic] Prompt tokens: %zu\n", ids.size());
+        if ((int)ids.size() >= model.max_seq_len) throw std::runtime_error("prompt longer than --max-seq-len");
+
+        model.reset_cache();
+        if (o.profile_mode) { model.reset_profile(); model.profile_stages = true; }
+        auto t0 = std::chrono::steady_clock::now();
+        int32_t next_tok = 0;
+        for (int p = 0; p < (int)ids.size();) {
+            int n = std::min(model.max_batch_tokens, (int)ids.size() - p);
+            next_tok = model.forward_and_greedy(ids.data() + p, n, p);
+            p += n;
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double prefill_s = std::chrono::duration<double>(t1 - t0).count();
+
+        std::vector<int32_t> gen{next_tok};
+        int pos = (int)ids.size();
+        auto td0 = std::chrono::steady_clock::now();
+        for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
+            if (tok.is_stop_token(next_tok)) break;
+            next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+            gen.push_back(next_tok);
+        }
+        auto td1 = std::chrono::steady_clock::now();
+        if (o.profile_mode) model.print_profile();
+        double dec_s = std::chrono::duration<double>(td1 - td0).count();
+        int dec_n = (int)gen.size() - 1;
+        printf("=== OUTPUT (%zu tokens) ===\n%s\n", gen.size(), tok.decode(gen, false).c_str());
+        printf("=== METRICS ===\n");
+        printf("Prefill: %zu tokens in %.3f s (%.1f tok/s)\n", ids.size(), prefill_s, ids.size() / prefill_s);
+        if (dec_n > 0) {
+            printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n", dec_n, dec_s, dec_n / dec_s,
+                   (dec_s * 1000.0) / dec_n);
+        }
+        printf("KV     : %s, %.1f MB allocated (%.1f KB/token)\n", ink::kv_cache_type_name(model.kv_type),
+               model.kv_bytes_allocated() / 1e6, model.kv_bytes_per_token() / 1024.0);
+        return 0;
+    }
+
+    ink::OpenAIServer<ink::GenericTransformerModel> server(
+        model, tok, o.served_name, o.port, o.otlp_endpoint, o.api_key,
+        o.default_temp, o.default_top_p, o.verbose, o.loop_stop, o.default_thinking_budget,
+        o.default_min_p, o.default_dry_multiplier, o.default_dry_base,
+        o.default_dry_allowed_length, o.default_dry_penalty_last_n, o.dashboard,
+        o.dashboard_cors_origin);
+    server.run();
+    return 0;
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::string model_dir;
@@ -31,6 +156,7 @@ int main(int argc, char** argv) {
     bool moe_nvfp4 = false;
     bool local_kv_fp8 = true;
     bool kv_int4 = false;
+    bool kv_q8 = false;
     bool low_mem = false;
     bool disable_vision = false;
     bool hybrid_moe = false;
@@ -75,7 +201,7 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--served-model-name" && i + 1 < argc) served_name = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-        else if (a == "--max-seq-len" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
+        else if ((a == "--max-seq-len" || a == "--max-seq") && i + 1 < argc) max_seq = std::stoi(argv[++i]);
         else if (a == "--max-chunk" && i + 1 < argc) { max_chunk = std::stoi(argv[++i]); max_chunk_explicit = true; }
         else if (a == "--max-slots" && i + 1 < argc) { max_slots = std::stoi(argv[++i]); max_slots_explicit = true; }
         else if (a == "--bench") bench_mode = true;
@@ -122,6 +248,7 @@ int main(int argc, char** argv) {
         else if (a == "--local-kv-fp8") local_kv_fp8 = true;
         else if (a == "--no-local-kv-fp8") local_kv_fp8 = false;
         else if (a == "--kv-int4") kv_int4 = true;
+        else if (a == "--kv-q8") kv_q8 = true;
         else if (a == "--low-mem") low_mem = true;
         else if (a == "--no-vision") disable_vision = true;
         else if (a == "--hybrid") hybrid_moe = true;
@@ -148,11 +275,12 @@ int main(int argc, char** argv) {
     }
 
     if (model_dir.empty()) {
-        fprintf(stderr, "Usage: %s --model <snapshot_dir> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n", argv[0]);
-        fprintf(stderr, "       [--ssd-cache <dir>[,<dir2>,...]] [--ssd-cache-gb 8]\n"
+        fprintf(stderr, "Usage: %s --model <snapshot_dir|model.gguf> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n"
+                        "       GGUF / Qwen2-3 / DeepSeek-R1-Distill / Llama: [--kv-q8 | --kv-int4] [--cpu-threads N] [--prompt TEXT]\n"
+                        "       [--ssd-cache <dir>[,<dir2>,...]] [--ssd-cache-gb 8]\n"
                         "       --ssd-cache: persistent NVMe prefix cache dir; a comma-separated list (e.g.\n"
                         "       /mnt/nvme0/wg,/mnt/nvme1/wg) stripes large entries across all dirs with parallel I/O.\n"
-                        "       --ssd-cache-gb is the total quota across all dirs.\n");
+                        "       --ssd-cache-gb is the total quota across all dirs.\n", argv[0]);
         return 1;
     }
 
@@ -311,6 +439,43 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        {
+            const ink::ModelFamilyInfo fam = ink::detect_model_family(model_dir);
+            if (ink::routes_to_generic(fam)) {
+                if (tp_size > 1) throw std::runtime_error("--tp-size > 1 is not supported by the generic CPU engine");
+                if (!dry_multiplier_explicit) default_dry_multiplier = 0.0f;
+                GenericRunOptions o;
+                o.model_path = model_dir;
+                o.served_name = served_name;
+                o.port = port;
+                o.max_seq = max_seq;
+                o.max_chunk = max_chunk;
+                o.max_slots = max_slots;
+                o.cpu_threads = cpu_threads;
+                o.kv_int4 = kv_int4;
+                o.kv_q8 = kv_q8;
+                o.bench_mode = bench_mode;
+                o.profile_mode = profile_mode;
+                o.bench_tokens = bench_tokens;
+                o.bench_prefill = bench_prefill;
+                o.bench_prompt = bench_prompt;
+                o.otlp_endpoint = otlp_endpoint;
+                o.api_key = api_key;
+                o.default_temp = default_temp;
+                o.default_top_p = default_top_p;
+                o.default_min_p = default_min_p;
+                o.default_dry_multiplier = default_dry_multiplier;
+                o.default_dry_base = default_dry_base;
+                o.default_dry_allowed_length = default_dry_allowed_length;
+                o.default_dry_penalty_last_n = default_dry_penalty_last_n;
+                o.default_thinking_budget = default_thinking_budget;
+                o.verbose = verbose;
+                o.loop_stop = loop_stop;
+                o.dashboard = dashboard;
+                o.dashboard_cors_origin = dashboard_cors_origin;
+                return run_generic_model(std::move(o), fam);
+            }
+        }
         ink::Tokenizer tok;
         tok.load(model_dir + "/tokenizer.json");
 

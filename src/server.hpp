@@ -1484,8 +1484,11 @@ class OpenAIServer {
                 finish_reason = tool_calls.empty() ? "stop" : "tool_calls";
                 break;
             }
-            if (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4) {
-                if (completion_tokens == 1 && !st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id) {
+            if (tok_.uses_think_tags()) {
+                const bool opens_think = (tok_.chat_template == Tokenizer::ChatTemplate::Qwen4)
+                    ? (!st->prompt_ids.empty() && st->prompt_ids.back() == tok_.thinking_id)
+                    : tok_.prompt_opens_thinking(st->prompt_ids);
+                if (completion_tokens == 1 && opens_think) {
                     set_mode(ParseMode::Thinking);
                 }
                 if (tid == tok_.thinking_id && tok_.thinking_id >= 0) {
