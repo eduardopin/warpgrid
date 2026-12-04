@@ -821,9 +821,9 @@ private:
         size_t need = (size_t)(last_pos / kv_page_tokens) + 1;
         if (s.pages.size() < need) s.pages.resize(need);
         for (size_t i = 0; i < need; ++i) {
-            if (!s.pages[i]) s.pages[i].reset(new uint8_t[page_bytes()]);
+            if (!s.pages[i]) s.pages[i].reset(new uint8_t[page_bytes()]());
         }
-        if (sink_tokens_ > 0 && !s.sink) s.sink.reset(new uint8_t[sink_bytes()]);
+        if (sink_tokens_ > 0 && !s.sink) s.sink.reset(new uint8_t[sink_bytes()]());
     }
 
     // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
