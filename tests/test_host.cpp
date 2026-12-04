@@ -4286,6 +4286,7 @@ struct RefModel {
     int D = 256, L = 2, Hq = 4, Hkv = 2, hd = 64, I = 512, V = 264, nV = 0;
     float theta = 10000.0f, eps = 1e-6f;
     bool neox = true;
+    int no_rope_step = 0; // NoPE: layer l skips RoPE iff no_rope_step > 0 && (l + 1) % no_rope_step == 0
     std::vector<float> emb, out, onorm;
     std::vector<RefLayer> layers;
 };
@@ -4301,11 +4302,17 @@ struct TinySpec {
     std::vector<std::pair<std::string, std::string>> extra_str; // optional string metadata (e.g. rope.scaling.type)
     std::vector<std::pair<std::string, float>> extra_f32;       // optional f32 metadata
     float rope_freqs = 0.0f;                                     // > 0: add rope_freqs.weight filled with this factor
+    int layers = 2;                                              // block_count
+    bool legacy_quants = false;  // FFN weights in Q4_1 (gate) / Q5_0 (up) / Q5_1 (down) instead of Q4_0 / F16 / Q5_K
+    int meta_no_rope_step = -1;  // >= 0: write <arch>.rope.no_rope_layer_step
+    int ref_no_rope_step = 0;    // NoPE period the f64 reference applies
 };
 
 static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     RefModel R;
     R.neox = sp.arch.rfind("qwen", 0) == 0;
+    R.L = sp.layers;
+    R.no_rope_step = sp.ref_no_rope_step;
     std::mt19937 rng(sp.seed);
     GgufBuilder gb;
     const std::string a = sp.arch;
@@ -4320,6 +4327,7 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     gb.f32(a + ".rope.freq_base", R.theta);
     gb.f32(a + ".attention.layer_norm_rms_epsilon", R.eps);
     if (!sp.extra_key.empty()) gb.u32(sp.extra_key, 1);
+    if (sp.meta_no_rope_step >= 0) gb.u32(a + ".rope.no_rope_layer_step", (uint32_t)sp.meta_no_rope_step);
     for (const auto& kv : sp.extra_str) gb.string(kv.first, kv.second);
     for (const auto& kv : sp.extra_f32) gb.f32(kv.first, kv.second);
 
@@ -4373,9 +4381,12 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
             Lr.qn = gb.tensor(p + "attn_q_norm.weight", {R.hd}, GGML_F32, ones_ish((size_t)R.hd));
             Lr.kn = gb.tensor(p + "attn_k_norm.weight", {R.hd}, GGML_F32, ones_ish((size_t)R.hd));
         }
-        Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, GGML_Q4_0, randn(rng, (size_t)R.I * R.D, 0.08f));
-        Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, GGML_F16, randn(rng, (size_t)R.I * R.D, 0.08f));
-        Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, GGML_Q5_K, randn(rng, (size_t)R.D * R.I, 0.06f));
+        Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, sp.legacy_quants ? GGML_Q4_1 : GGML_Q4_0,
+                          randn(rng, (size_t)R.I * R.D, 0.08f));
+        Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, sp.legacy_quants ? GGML_Q5_0 : GGML_F16,
+                          randn(rng, (size_t)R.I * R.D, 0.08f));
+        Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, sp.legacy_quants ? GGML_Q5_1 : GGML_Q5_K,
+                          randn(rng, (size_t)R.D * R.I, 0.06f));
         R.layers.push_back(std::move(Lr));
     }
     write_bytes(path, gb.build());
@@ -4418,7 +4429,9 @@ static std::vector<double> ref_forward(const RefModel& R, const std::vector<int3
     std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
     for (int t = 0; t < T; ++t)
         for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = R.emb[(size_t)toks[(size_t)t] * D + d];
-    for (const auto& Lr : R.layers) {
+    for (size_t li = 0; li < R.layers.size(); ++li) {
+        const RefLayer& Lr = R.layers[li];
+        const bool rope_on = R.no_rope_step <= 0 || ((int)li + 1) % R.no_rope_step != 0;
         std::vector<std::vector<double>> Q((size_t)T), Kc((size_t)T), Vc((size_t)T);
         std::vector<double> xn;
         for (int t = 0; t < T; ++t) {
@@ -4433,7 +4446,7 @@ static std::vector<double> ref_forward(const RefModel& R, const std::vector<int3
                     ref_rms(tmp, Lr.qn, o, R.eps);
                     std::copy(o.begin(), o.end(), q);
                 }
-                ref_rope(q, t, hd, R.theta, R.neox);
+                if (rope_on) ref_rope(q, t, hd, R.theta, R.neox);
             }
             for (int h = 0; h < R.Hkv; ++h) {
                 double* k = Kc[(size_t)t].data() + (size_t)h * hd;
@@ -4442,7 +4455,7 @@ static std::vector<double> ref_forward(const RefModel& R, const std::vector<int3
                     ref_rms(tmp, Lr.kn, o, R.eps);
                     std::copy(o.begin(), o.end(), k);
                 }
-                ref_rope(k, t, hd, R.theta, R.neox);
+                if (rope_on) ref_rope(k, t, hd, R.theta, R.neox);
             }
         }
         for (int t = 0; t < T; ++t) {
@@ -4662,9 +4675,10 @@ static void test_gguf_loader_synthetic_v3_roundtrip() {
     const int K = 512, N = 4;
     std::vector<float> w = e7::randn(rng, (size_t)K * N, 0.5f);
     w[17] = 3.0f; // outlier inside a block
-    const uint32_t kTypes[] = {GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    const uint32_t kTypes[] = {GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+                               GGML_Q4_1, GGML_Q5_0, GGML_Q5_1};
     // max |dequant - w| as a fraction of max|w| per type (round-to-nearest reference quantizers)
-    const double kTol[] = {0.0, 1e-3, 8e-3, 1e-2, 0.15, 0.15, 0.08, 0.04};
+    const double kTol[] = {0.0, 1e-3, 8e-3, 1e-2, 0.15, 0.15, 0.08, 0.04, 0.15, 0.08, 0.08};
     for (uint32_t t : kTypes) gb.tensor(std::string("w.") + type_traits(t).name, {K, N}, t, w);
     gb.tensor("norm", {K}, GGML_F32, std::vector<float>(w.begin(), w.begin() + K));
 
@@ -4675,7 +4689,7 @@ static void test_gguf_loader_synthetic_v3_roundtrip() {
     g.open(path);
     EXPECT_EQ(g.version(), 3u);
     EXPECT_EQ(g.alignment(), 64u);
-    EXPECT_EQ(g.tensors().size(), (size_t)9);
+    EXPECT_EQ(g.tensors().size(), (size_t)12);
     EXPECT_EQ(g.keys().size(), (size_t)15);
     EXPECT_EQ(g.keys()[0], std::string("general.architecture"));
     EXPECT_EQ(g.arch(), std::string("qwen2"));
@@ -4750,6 +4764,9 @@ static void test_gguf_loader_synthetic_v3_roundtrip() {
     EXPECT_TRUE(rmse_by_type[GGML_Q6_K] < rmse_by_type[GGML_Q5_K]);
     EXPECT_TRUE(rmse_by_type[GGML_Q8_0] < rmse_by_type[GGML_Q4_0]);
     EXPECT_TRUE(rmse_by_type[GGML_F16] < rmse_by_type[GGML_BF16]);
+    EXPECT_TRUE(rmse_by_type[GGML_Q5_1] < rmse_by_type[GGML_Q4_1]);
+    EXPECT_TRUE(rmse_by_type[GGML_Q5_0] < rmse_by_type[GGML_Q4_0]);
+    for (uint32_t t : {GGML_Q4_1, GGML_Q5_0, GGML_Q5_1}) EXPECT_TRUE(type_supported_compute(t));
     const GgufTensor* nt = g.tensor("norm");
     EXPECT_TRUE(nt && nt->n_dims == 1 && nt->nelements() == K);
     EXPECT_TRUE(GgufFile::has_gguf_magic(path) && !GgufFile::has_gguf_magic(path + ".none"));
@@ -5511,6 +5528,173 @@ static void test_generic_llama3_rope_scaling() {
     std::remove(p_plain.c_str());
 }
 
+// ---- Loop 3B: legacy GGML quants (Q4_1 / Q5_0 / Q5_1) bit layout, written from the ggml block spec ----
+static void test_gguf_legacy_quants_bit_layout() {
+    using namespace ink::gguf;
+    EXPECT_EQ(type_traits(GGML_Q4_1).bytes, (size_t)20);
+    EXPECT_EQ(type_traits(GGML_Q5_0).bytes, (size_t)22);
+    EXPECT_EQ(type_traits(GGML_Q5_1).bytes, (size_t)24);
+    EXPECT_EQ(row_bytes(GGML_Q5_1, 64), (size_t)48);
+    const uint16_t kHalf = 0x3800, kQuarter = 0x3400, kMinusOne = 0xBC00; // 0.5, 0.25, -1.0 in fp16
+    const uint32_t kQh = 0x25A53C0Fu; // bit 31 clear: element 31 (nibble 0) has q5 = 0, so the block spans 0..31
+    uint8_t qs[16];
+    for (int j = 0; j < 16; ++j) qs[j] = (uint8_t)((j & 0xF) | (((15 - j) & 0xF) << 4));
+
+    // Q4_1: {d, m, qs[16]}; y[j] = (qs[j] & 15) * d + m, y[j + 16] = (qs[j] >> 4) * d + m
+    uint8_t b41[20];
+    std::memcpy(b41, &kHalf, 2); std::memcpy(b41 + 2, &kMinusOne, 2); std::memcpy(b41 + 4, qs, 16);
+    // Q5_0: {d, qh[4], qs[16]}; 5th bit of element e is bit e of qh; y = (q - 16) * d
+    uint8_t b50[22];
+    std::memcpy(b50, &kQuarter, 2); std::memcpy(b50 + 2, &kQh, 4); std::memcpy(b50 + 6, qs, 16);
+    // Q5_1: {d, m, qh[4], qs[16]}; y = q * d + m
+    uint8_t b51[24];
+    std::memcpy(b51, &kHalf, 2); std::memcpy(b51 + 2, &kMinusOne, 2); std::memcpy(b51 + 4, &kQh, 4); std::memcpy(b51 + 8, qs, 16);
+
+    float y41[32], y50[32], y51[32];
+    dequant_row(GGML_Q4_1, b41, y41, 32);
+    dequant_row(GGML_Q5_0, b50, y50, 32);
+    dequant_row(GGML_Q5_1, b51, y51, 32);
+    for (int e = 0; e < 32; ++e) {
+        const int nib = e < 16 ? (qs[e] & 0xF) : (qs[e - 16] >> 4);
+        const int q5 = nib | (int)(((kQh >> e) & 1u) << 4);
+        EXPECT_EQ(y41[e], (float)nib * 0.5f - 1.0f);
+        EXPECT_EQ(y50[e], (float)(q5 - 16) * 0.25f);
+        EXPECT_EQ(y51[e], (float)q5 * 0.5f - 1.0f);
+    }
+    // Literal spot checks (hand-computed): element 0 has nibble 0 and qh bit 0 = 1 -> q5 = 16;
+    // element 16 has nibble 15 and qh bit 16 = 1 -> q5 = 31; element 4 has nibble 4 and qh bit 4 = 0 -> q5 = 4.
+    EXPECT_EQ(y41[0], -1.0f);
+    EXPECT_EQ(y41[16], 6.5f);
+    EXPECT_EQ(y50[0], 0.0f);
+    EXPECT_EQ(y50[16], 3.75f);
+    EXPECT_EQ(y50[4], -3.0f);
+    EXPECT_EQ(y51[16], 14.5f);
+    EXPECT_EQ(y51[4], 1.0f);
+    EXPECT_EQ(y50[31], -4.0f); // element 31: nibble 0, qh bit 31 = 0 -> q5 = 0
+    EXPECT_EQ(y51[31], -1.0f);
+
+    // Fused vec_dot == dot of the dequantized block (two blocks so the per-block pointer stride is exercised).
+    std::mt19937 rng(31);
+    std::vector<float> x = e7::randn(rng, 64, 1.0f);
+    struct Case { uint32_t t; const uint8_t* blk; size_t bytes; const float* y; };
+    const Case cases[] = {{GGML_Q4_1, b41, 20, y41}, {GGML_Q5_0, b50, 22, y50}, {GGML_Q5_1, b51, 24, y51}};
+    for (const auto& c : cases) {
+        std::vector<uint8_t> row(2 * c.bytes);
+        std::memcpy(row.data(), c.blk, c.bytes);
+        std::memcpy(row.data() + c.bytes, c.blk, c.bytes);
+        double ref = 0, mag = 0;
+        for (int k = 0; k < 64; ++k) { ref += (double)c.y[k % 32] * x[(size_t)k]; mag += std::fabs((double)c.y[k % 32] * x[(size_t)k]); }
+        const double vd = vec_dot(c.t, row.data(), x.data(), 64);
+        if (std::fabs(vd - ref) > 1e-5 * mag + 1e-6) {
+            fprintf(stderr, "  legacy vec_dot mismatch %s: %.7f vs %.7f\n", type_traits(c.t).name, vd, ref);
+            EXPECT_TRUE(false);
+        }
+    }
+    // Reference quantizers reproduce exactly representable blocks bit-for-bit through dequant.
+    for (const auto& c : cases) {
+        std::vector<uint8_t> rq(c.bytes);
+        quantize_row(c.t, c.y, rq.data(), 32);
+        float back[32];
+        dequant_row(c.t, rq.data(), back, 32);
+        for (int e = 0; e < 32; ++e) EXPECT_TRUE(std::fabs(back[e] - c.y[e]) <= 1e-6f * (1.0f + std::fabs(c.y[e])));
+    }
+}
+
+// ---- Loop 3B: SmolLM3 family + NoPE (every 4th layer skips RoPE) parity vs the f64 reference ----
+static void test_generic_smollm3_nope_parity() {
+    using ink::ModelFamily;
+    // Family detection (GGUF + config.json)
+    EXPECT_TRUE(ink::classify_arch("smollm3") == ModelFamily::LlamaGeneric);
+    {
+        json::Value root = json::parse(R"({"model_type":"smollm3","architectures":["SmolLM3ForCausalLM"]})");
+        auto f = ink::detect_from_config_json(root);
+        EXPECT_TRUE(f.family == ModelFamily::LlamaGeneric && f.runnable_generic && ink::routes_to_generic(f));
+    }
+    // NoPE schedule: SmolLM3 default period 4 -> layers 3, 7, ..., 35 (of 36) skip RoPE; 0 disables NoPE.
+    EXPECT_EQ(ink::gguf_arch_default_no_rope_layer_step("smollm3"), 4);
+    EXPECT_EQ(ink::gguf_arch_default_no_rope_layer_step("llama"), 0);
+    EXPECT_EQ(ink::gguf_arch_default_no_rope_layer_step("qwen3"), 0);
+    std::vector<int> nope;
+    for (int l = 0; l < 36; ++l) if (!ink::layer_uses_rope(l, 4)) nope.push_back(l);
+    EXPECT_TRUE((nope == std::vector<int>{3, 7, 11, 15, 19, 23, 27, 31, 35}));
+    for (int l = 0; l < 36; ++l) EXPECT_TRUE(ink::layer_uses_rope(l, 0));
+
+    struct Variant { const char* tag; e7::TinySpec spec; int expect_step; int control_step; };
+    std::vector<Variant> vars;
+    {   // smollm3 default (no metadata key): NoPE on layer 3 of 4; legacy Q4_1/Q5_0/Q5_1 FFN weights
+        e7::TinySpec s; s.arch = "smollm3"; s.bias = false; s.layers = 4; s.legacy_quants = true; s.seed = 77;
+        s.ref_no_rope_step = 4;
+        vars.push_back({"smollm3-default", s, 4, 0});
+    }
+    {   // explicit metadata key overrides the default: layers 1 and 3 skip RoPE
+        e7::TinySpec s; s.arch = "smollm3"; s.bias = false; s.layers = 4; s.legacy_quants = true; s.seed = 78;
+        s.meta_no_rope_step = 2; s.ref_no_rope_step = 2;
+        vars.push_back({"smollm3-step2", s, 2, 4});
+    }
+    {   // llama body with the same weights layout: RoPE on every layer (no regression)
+        e7::TinySpec s; s.arch = "llama"; s.bias = false; s.layers = 4; s.legacy_quants = true; s.seed = 79;
+        s.template_kind = "llama3";
+        vars.push_back({"llama-4L", s, 0, 4});
+    }
+    for (const auto& v : vars) {
+        const std::string path = e7::tmp_path(std::string("nope_") + v.tag + ".gguf");
+        const e7::RefModel R = e7::build_tiny_gguf(v.spec, path);
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 3;
+        m.load(path, 4096, 64, 2);
+        EXPECT_TRUE(m.family_info.family == ModelFamily::LlamaGeneric && m.family_info.runnable_generic);
+        EXPECT_EQ(m.cfg.no_rope_layer_step, v.expect_step);
+        EXPECT_TRUE(!m.cfg.rope_neox);
+        EXPECT_EQ(m.cfg.num_layers, 4);
+
+        auto toks = e7::test_tokens(40, R.nV, v.spec.seed + 1);
+        auto ref = e7::ref_forward(R, toks);
+        e7::RefModel C = R; // control: same weights, wrong NoPE schedule
+        C.no_rope_step = v.control_step;
+        auto ctl = e7::ref_forward(C, toks);
+        std::vector<float> got;
+        m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
+        double maxdiff = 0, ctl_diff = 0, scale = e7::max_abs(ref.data(), ref.size());
+        for (size_t t = 0; t < toks.size(); ++t) {
+            for (int k = 0; k < R.nV; ++k) {
+                maxdiff = std::max(maxdiff, std::fabs(got[t * R.V + k] - ref[t * R.V + k]));
+                ctl_diff = std::max(ctl_diff, std::fabs(got[t * R.V + k] - ctl[t * R.V + k]));
+            }
+        }
+        printf("  [%s] logits vs f64 reference: max|diff| = %.2e, vs wrong-NoPE control %.2e (max|logit| %.2f)\n", v.tag,
+               maxdiff, ctl_diff, scale);
+        EXPECT_TRUE(maxdiff <= 5e-3 * scale);
+        EXPECT_TRUE(ctl_diff > 10.0 * std::max(maxdiff, 1e-4 * scale)); // the NoPE schedule is observable
+
+        // Incremental decode through the paged KV cache keeps the schedule: greedy == full-pass argmax.
+        m.reset_cache(1);
+        std::vector<int32_t> seq(toks.begin(), toks.begin() + 6);
+        int32_t nt = m.forward_and_greedy(seq.data(), (int)seq.size(), 0, 1);
+        std::vector<int32_t> gen{nt};
+        for (int i = 0; i < 8; ++i) {
+            nt = m.forward_and_greedy(&gen.back(), 1, (int)(seq.size() + gen.size()) - 1, 1);
+            gen.push_back(nt);
+        }
+        std::vector<int32_t> full = seq;
+        full.insert(full.end(), gen.begin(), gen.end() - 1);
+        std::vector<float> all;
+        m.reset_cache(0);
+        m.forward_all_logits(full.data(), (int)full.size(), 0, all, 0);
+        for (size_t i = 0; i < gen.size(); ++i) EXPECT_EQ(e7::argmax_n(all.data() + (seq.size() - 1 + i) * R.V, R.nV), gen[i]);
+
+        // SmolLM3 chat: ChatML template, generation stops on <|im_end|>.
+        if (v.spec.arch == "smollm3") {
+            ink::Tokenizer tok;
+            ink::configure_tokenizer_from_gguf(m.gguf, m.family_info, tok, true);
+            EXPECT_TRUE(tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML);
+            EXPECT_EQ(tok.eos_id, tok.find_special_or_vocab("<|im_end|>", -2));
+            EXPECT_TRUE(tok.is_stop_token(tok.find_special_or_vocab("<|im_end|>", -2)));
+        }
+        std::remove(path.c_str());
+    }
+}
+
 static void test_gguf_real_qwen35_header_if_present() {
     const std::string path = "/home/pin/projects/llm/models/qwen35-4b/Qwen3.5-4B-Q5_K_M.gguf";
     if (access(path.c_str(), R_OK) != 0) {
@@ -5649,6 +5833,8 @@ int main() {
     run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
     run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
     run_test("test_generic_llama3_rope_scaling", test_generic_llama3_rope_scaling);
+    run_test("test_gguf_legacy_quants_bit_layout", test_gguf_legacy_quants_bit_layout);
+    run_test("test_generic_smollm3_nope_parity", test_generic_smollm3_nope_parity);
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

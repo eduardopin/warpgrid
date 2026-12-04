@@ -23,7 +23,7 @@ enum class ModelFamily {
     QwenDense,       // qwen2 / qwen2.5 / qwen3 / qwen3.5 (hybrid DeltaNet) / qwen3_moe (MoE: metadata only)
     DeepSeekDistill, // DeepSeek-R1-Distill-{Qwen,Llama}: qwen2/llama body + DeepSeek-R1 chat template, 128K
     DeepSeekV2MLA,   // deepseek_v2 / deepseek_v3 (MLA + MoE)
-    LlamaGeneric,    // llama / mistral / gemma2
+    LlamaGeneric,    // llama / mistral / smollm3 (NoPE every 4th layer) / gemma2
 };
 
 enum class ModelSource { None, ConfigJson, Gguf };
@@ -147,7 +147,8 @@ inline ModelFamily classify_arch(const std::string& arch) {
         arch == "kimi_k2")
         return ModelFamily::DeepSeekV2MLA;
     if (arch == "deepseek") return ModelFamily::DeepSeekDistill;
-    if (arch == "llama" || arch == "mistral" || arch == "gemma2" || arch == "gemma3") return ModelFamily::LlamaGeneric;
+    if (arch == "llama" || arch == "mistral" || arch == "smollm3" || arch == "gemma2" || arch == "gemma3")
+        return ModelFamily::LlamaGeneric;
     return ModelFamily::Unknown;
 }
 
@@ -185,7 +186,8 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
         else if (detail::icontains(archs, "Qwen4Moe")) info.family = ModelFamily::Qwen4;
         else if (detail::icontains(archs, "DeepseekV2") || detail::icontains(archs, "DeepseekV3")) info.family = ModelFamily::DeepSeekV2MLA;
         else if (detail::icontains(archs, "Qwen2") || detail::icontains(archs, "Qwen3")) info.family = ModelFamily::QwenDense;
-        else if (detail::icontains(archs, "Llama") || detail::icontains(archs, "Mistral")) info.family = ModelFamily::LlamaGeneric;
+        else if (detail::icontains(archs, "Llama") || detail::icontains(archs, "Mistral") ||
+                 detail::icontains(archs, "SmolLM3")) info.family = ModelFamily::LlamaGeneric;
     }
 
     info.context_length = tc.contains("max_position_embeddings") ? tc["max_position_embeddings"].as_i64(0) : 0;

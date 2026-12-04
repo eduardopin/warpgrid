@@ -7,8 +7,9 @@
 //   x += Wdown * (silu(Wgate*n(x)) * Wup*n(x))                                                (SwiGLU)
 // with RMSNorm everywhere, optional Q/K bias (Qwen2/2.5, DeepSeek-R1-Distill-Qwen), optional per-head Q/K
 // RMSNorm (Qwen3), RoPE in GGML "norm" (llama) or "neox" (qwen) layout, partial rotary, linear / YaRN /
-// llama3 (rope_freqs tensor or rope.scaling.type metadata) scaling. Weights stay memory-mapped in their GGUF encoding
-// (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) and are consumed by the fused vec_dot kernels (AVX2/FMA when built
+// llama3 (rope_freqs tensor or rope.scaling.type metadata) scaling, NoPE layers (SmolLM3: every
+// `rope.no_rope_layer_step`-th layer skips RoPE). Weights stay memory-mapped in their GGUF encoding
+// (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K) and are consumed by the fused vec_dot kernels (AVX2/FMA when built
 // with -mavx2 -mfma, scalar otherwise).
 //
 // KV cache: paged per slot (pages are allocated as positions advance, so a 128K max context costs nothing
@@ -180,6 +181,9 @@ struct GenericConfig {
     float yarn_beta_slow = 1.0f;
     float yarn_ext_factor = -1.0f; // <0: auto (1 for yarn, 0 otherwise)
     float yarn_attn_factor = 1.0f;
+    // NoPE layers: when > 0, layer l skips RoPE on Q/K iff (l + 1) % no_rope_layer_step == 0
+    // (SmolLM3: 4 -> layers 3, 7, 11, ...). Read from <arch>.rope.no_rope_layer_step, default 4 for smollm3.
+    int no_rope_layer_step = 0;
     bool qkv_bias = false;
     bool qk_norm = false;
     bool tied_embeddings = false;
@@ -304,6 +308,13 @@ inline void rms_norm_row(const float* x, const float* w, float* y, int n, float 
 inline bool gguf_arch_uses_neox_rope(const std::string& arch) {
     return arch.rfind("qwen", 0) == 0 || arch == "phi2" || arch == "phi3" || arch == "gemma" ||
            arch == "gemma2" || arch == "gemma3" || arch == "stablelm" || arch == "gptneox" || arch == "olmo2";
+}
+
+// llama.cpp hard-codes SmolLM3's NoPE period (n_no_rope_layer_step = 4); other archs rope every layer.
+inline int gguf_arch_default_no_rope_layer_step(const std::string& arch) { return arch == "smollm3" ? 4 : 0; }
+
+inline bool layer_uses_rope(int layer, int no_rope_layer_step) {
+    return no_rope_layer_step <= 0 || (layer + 1) % no_rope_layer_step != 0;
 }
 
 // Pick the .gguf to run inside a checkpoint directory (largest non-mmproj file); "" when none.
@@ -449,11 +460,12 @@ public:
         pool_.resize(n_threads);
         if (!quiet) {
             fprintf(stderr,
-                    "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s\n",
+                    "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s\n",
                     cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
                     cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.intermediate_size, cfg.vocab_size,
                     cfg.rope_neox ? "neox" : "norm", cfg.rope_theta, cfg.qkv_bias ? " +qkv_bias" : "",
-                    cfg.qk_norm ? " +qk_norm" : "", cfg.tied_embeddings ? " +tied_head" : "");
+                    cfg.qk_norm ? " +qk_norm" : "", cfg.tied_embeddings ? " +tied_head" : "",
+                    cfg.no_rope_layer_step > 0 ? (" +nope/" + std::to_string(cfg.no_rope_layer_step)).c_str() : "");
             fprintf(stderr, "[generic] weights %s (%.2f GB mmap), KV %s %.1f KB/token (%.2f GB at %d ctx/slot), %d slots, %d threads\n",
                     weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
                     kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
@@ -594,6 +606,8 @@ private:
         cfg.rope_dim = (int)g.arch_int("rope.dimension_count", cfg.head_dim);
         if (cfg.rope_dim <= 0 || cfg.rope_dim > cfg.head_dim || cfg.rope_dim % 2 != 0) cfg.rope_dim = cfg.head_dim;
         cfg.rope_neox = gguf_arch_uses_neox_rope(cfg.arch);
+        cfg.no_rope_layer_step = (int)g.arch_int("rope.no_rope_layer_step", gguf_arch_default_no_rope_layer_step(cfg.arch));
+        if (cfg.no_rope_layer_step < 0) cfg.no_rope_layer_step = 0;
         cfg.context_length = g.arch_int("context_length", 0);
         cfg.rope_scaling_type = g.get_str(cfg.arch + ".rope.scaling.type");
         const bool llama3_rope = cfg.rope_scaling_type == "llama3";
@@ -620,7 +634,7 @@ private:
         }
         if (!gguf::type_supported_compute(t->type)) {
             throw std::runtime_error("gguf: tensor " + name + " has type " + gguf::type_traits(t->type).name +
-                                     " (supported: F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K)");
+                                     " (supported: F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K)");
         }
         if (t->ne[0] != K || (N > 0 && t->ne[1] != N) || t->ne[2] != 1 || t->ne[3] != 1) {
             throw std::runtime_error("gguf: tensor " + name + " has shape [" + std::to_string(t->ne[0]) + "," +
@@ -917,17 +931,18 @@ private:
             matmul(L.wq, xn_.data(), T, q_.data(), &L.bq);
             matmul(L.wk, xn_.data(), T, k_.data(), &L.bk);
             matmul(L.wv, xn_.data(), T, v_.data(), &L.bv);
+            const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
             for (int t = 0; t < T; ++t) {
                 const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
                 for (int h = 0; h < Hq; ++h) {
                     float* qh = q_.data() + (size_t)t * qd + (size_t)h * hd;
                     if (!L.q_norm.empty()) rms_norm_row(qh, L.q_norm.data(), qh, hd, cfg.rms_eps);
-                    RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
+                    if (use_rope) RopeTable::apply(qh, cs, cfg.rope_dim, cfg.rope_neox);
                 }
                 for (int h = 0; h < Hkv; ++h) {
                     float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
                     if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps);
-                    RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
+                    if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
                     store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h));
                     store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h));
                 }

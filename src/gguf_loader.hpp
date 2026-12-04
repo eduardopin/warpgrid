@@ -4,9 +4,9 @@
 // - Memory-mapped, read-only, bounds-checked against truncated/malformed files.
 // - KV metadata: all scalar types, strings and (nested-free) arrays.
 // - Tensor directory with alignment handling and per-tensor byte-range validation.
-// - Row dequantization + fused dot products for F32, F16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K
-//   (AVX2/FMA fast paths on x86_64 when compiled with -mavx2 -mfma, portable scalar fallback).
-// - Reference quantizers for Q8_0/Q4_0/Q4_K/Q5_K/Q6_K (used by tests and the INT8/INT4 KV cache).
+// - Row dequantization + fused dot products for F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K,
+//   Q6_K (AVX2/FMA fast paths on x86_64 when compiled with -mavx2 -mfma, portable scalar fallback).
+// - Reference quantizers for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K (used by tests and the INT8/INT4 KV cache).
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -45,6 +45,9 @@ constexpr int QK8_0 = 32;
 constexpr int QK4_0 = 32;
 constexpr size_t kQ8_0Bytes = 2 + 32;
 constexpr size_t kQ4_0Bytes = 2 + 16;
+constexpr size_t kQ4_1Bytes = 2 + 2 + 16;     // d, m, qs[16]
+constexpr size_t kQ5_0Bytes = 2 + 4 + 16;     // d, qh[4], qs[16]
+constexpr size_t kQ5_1Bytes = 2 + 2 + 4 + 16; // d, m, qh[4], qs[16]
 constexpr size_t kQ4_KBytes = 2 + 2 + 12 + 128;
 constexpr size_t kQ5_KBytes = 2 + 2 + 12 + 32 + 128;
 constexpr size_t kQ6_KBytes = 128 + 64 + 16 + 2;
@@ -57,9 +60,9 @@ inline TypeTraits type_traits(uint32_t t) {
         case GGML_F16:  return {1, 2, "F16"};
         case GGML_BF16: return {1, 2, "BF16"};
         case GGML_Q4_0: return {32, kQ4_0Bytes, "Q4_0"};
-        case GGML_Q4_1: return {32, 20, "Q4_1"};
-        case GGML_Q5_0: return {32, 22, "Q5_0"};
-        case GGML_Q5_1: return {32, 24, "Q5_1"};
+        case GGML_Q4_1: return {32, kQ4_1Bytes, "Q4_1"};
+        case GGML_Q5_0: return {32, kQ5_0Bytes, "Q5_0"};
+        case GGML_Q5_1: return {32, kQ5_1Bytes, "Q5_1"};
         case GGML_Q8_0: return {32, kQ8_0Bytes, "Q8_0"};
         case GGML_Q8_1: return {32, 36, "Q8_1"};
         case GGML_Q2_K: return {256, 84, "Q2_K"};
@@ -80,7 +83,7 @@ inline TypeTraits type_traits(uint32_t t) {
 // Types the CPU engine can dequantize / dot.
 inline bool type_supported_compute(uint32_t t) {
     return t == GGML_F32 || t == GGML_F16 || t == GGML_BF16 || t == GGML_Q8_0 || t == GGML_Q4_0 ||
-           t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K;
+           t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q5_1 || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K;
 }
 
 // Bytes for a row of `n` elements (n must be a multiple of the block size).
@@ -187,6 +190,43 @@ inline void dequant_block_q4_0(const uint8_t* b, float* y) {
     }
 }
 
+// Q4_1: y = q * d + m, q in 0..15 (low nibbles -> elements 0..15, high nibbles -> 16..31)
+inline void dequant_block_q4_1(const uint8_t* b, float* y) {
+    float d = rd_f16(b), m = rd_f16(b + 2);
+    const uint8_t* qs = b + 4;
+    for (int j = 0; j < 16; ++j) {
+        y[j] = (float)(qs[j] & 0xF) * d + m;
+        y[j + 16] = (float)(qs[j] >> 4) * d + m;
+    }
+}
+
+// Q5_0 / Q5_1: 5-bit q = nibble | (bit e of qh) << 4 for element e; Q5_0: y = (q - 16) * d, Q5_1: y = q * d + m
+inline void dequant_block_q5_0(const uint8_t* b, float* y) {
+    float d = rd_f16(b);
+    uint32_t qh;
+    std::memcpy(&qh, b + 2, 4);
+    const uint8_t* qs = b + 6;
+    for (int j = 0; j < 16; ++j) {
+        int q0 = (int)((qs[j] & 0xF) | (((qh >> j) & 1u) << 4));
+        int q1 = (int)((qs[j] >> 4) | (((qh >> (j + 16)) & 1u) << 4));
+        y[j] = (float)(q0 - 16) * d;
+        y[j + 16] = (float)(q1 - 16) * d;
+    }
+}
+
+inline void dequant_block_q5_1(const uint8_t* b, float* y) {
+    float d = rd_f16(b), m = rd_f16(b + 2);
+    uint32_t qh;
+    std::memcpy(&qh, b + 4, 4);
+    const uint8_t* qs = b + 8;
+    for (int j = 0; j < 16; ++j) {
+        int q0 = (int)((qs[j] & 0xF) | (((qh >> j) & 1u) << 4));
+        int q1 = (int)((qs[j] >> 4) | (((qh >> (j + 16)) & 1u) << 4));
+        y[j] = (float)q0 * d + m;
+        y[j + 16] = (float)q1 * d + m;
+    }
+}
+
 inline void dequant_block_q4_k(const uint8_t* b, float* y) {
     float d = rd_f16(b), dmin = rd_f16(b + 2);
     const uint8_t* scales = b + 4;
@@ -260,6 +300,9 @@ inline void dequant_row(uint32_t t, const void* src, float* y, int64_t n) {
         case GGML_BF16: for (int64_t i = 0; i < n; ++i) y[i] = bf16_to_f32(rd_u16(p + 2 * i)); return;
         case GGML_Q8_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q8_0(p + i * kQ8_0Bytes, y + i * 32); return;
         case GGML_Q4_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q4_0(p + i * kQ4_0Bytes, y + i * 32); return;
+        case GGML_Q4_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q4_1(p + i * kQ4_1Bytes, y + i * 32); return;
+        case GGML_Q5_0: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_0(p + i * kQ5_0Bytes, y + i * 32); return;
+        case GGML_Q5_1: for (int64_t i = 0; i < n / 32; ++i) dequant_block_q5_1(p + i * kQ5_1Bytes, y + i * 32); return;
         case GGML_Q4_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q4_k(p + i * kQ4_KBytes, y + i * QK_K); return;
         case GGML_Q5_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q5_k(p + i * kQ5_KBytes, y + i * QK_K); return;
         case GGML_Q6_K: for (int64_t i = 0; i < n / QK_K; ++i) dequant_block_q6_k(p + i * kQ6_KBytes, y + i * QK_K); return;
@@ -310,6 +353,31 @@ inline float sum32(const float* x) {
                              _mm256_add_ps(_mm256_loadu_ps(x + 16), _mm256_loadu_ps(x + 24)));
     return hsum256(s);
 }
+// 16 packed nibble bytes -> 32 bytes in GGML order (low nibbles = elements 0..15, high = 16..31)
+inline __m256i unpack_nibbles32(const uint8_t* qs) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    return _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(v, 4), m4), _mm_and_si128(v, m4));
+}
+// 32 bits (little-endian qh) -> 32 bytes, 0x10 where bit e is set (the 5th bit of element e)
+inline __m256i qh_bits_to_0x10(const uint8_t* qh4) {
+    uint32_t x32;
+    std::memcpy(&x32, qh4, 4);
+    const __m256i shuf = _mm256_set_epi64x(0x0303030303030303LL, 0x0202020202020202LL, 0x0101010101010101LL, 0);
+    __m256i bytes = _mm256_shuffle_epi8(_mm256_set1_epi32((int)x32), shuf);
+    const __m256i bit = _mm256_set1_epi64x(0x8040201008040201LL);
+    return _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit), bit), _mm256_set1_epi8(0x10));
+}
+// sum_{i<32} q[i] * x[i] for 32 unsigned byte values held in a __m256i
+// (same FMA order as fma_u8x32, so results are bit-identical to the byte-array path)
+inline float dot_u8x32_ps(__m256i q, const float* x) {
+    const __m128i lo = _mm256_castsi256_si128(q), hi = _mm256_extracti128_si256(q, 1);
+    __m256 acc = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), _mm256_loadu_ps(x + 0));
+    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), _mm256_loadu_ps(x + 8), acc);
+    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), _mm256_loadu_ps(x + 16), acc);
+    acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), _mm256_loadu_ps(x + 24), acc);
+    return hsum256(acc);
+}
 #endif
 
 inline float dot_f32(const float* a, const float* b, int64_t n) {
@@ -349,14 +417,46 @@ inline float vec_dot_q4_0(const uint8_t* p, const float* x, int64_t n) {
         float d = rd_f16(p);
         const uint8_t* qs = p + 2;
 #if WG_GGUF_AVX2
-        uint8_t lo[32];
-        for (int j = 0; j < 16; ++j) { lo[j] = qs[j] & 0xF; lo[j + 16] = qs[j] >> 4; }
-        float a = hsum256(fma_u8x32(lo, x, _mm256_setzero_ps())) - 8.0f * sum32(x);
+        float a = dot_u8x32_ps(unpack_nibbles32(qs), x) - 8.0f * sum32(x);
 #else
         float a = 0.0f;
         for (int j = 0; j < 16; ++j) a += (float)((int)(qs[j] & 0xF) - 8) * x[j] + (float)((int)(qs[j] >> 4) - 8) * x[j + 16];
 #endif
         s += d * a;
+    }
+    return s;
+}
+
+// Q4_1 / Q5_1: dot = d * sum(q x) + m * sum(x); Q5_0: dot = d * (sum(q x) - 16 sum(x)), q unsigned 0..31.
+template <int kKind> // 0 = Q4_1, 1 = Q5_0, 2 = Q5_1
+inline float vec_dot_legacy_qm(const uint8_t* p, const float* x, int64_t n) {
+    constexpr size_t kBytes = kKind == 0 ? kQ4_1Bytes : kKind == 1 ? kQ5_0Bytes : kQ5_1Bytes;
+    constexpr bool kHasMin = kKind != 1;
+    constexpr bool kHasHigh = kKind != 0;
+    constexpr int kQsOff = kKind == 0 ? 4 : kKind == 1 ? 6 : 8;
+    constexpr int kQhOff = kKind == 1 ? 2 : 4;
+    float s = 0.0f;
+    for (int64_t b = 0; b < n / 32; ++b, p += kBytes, x += 32) {
+        const float d = rd_f16(p);
+        const uint8_t* qs = p + kQsOff;
+#if WG_GGUF_AVX2
+        __m256i q = unpack_nibbles32(qs);
+        if (kHasHigh) q = _mm256_or_si256(q, qh_bits_to_0x10(p + kQhOff));
+        const float a = dot_u8x32_ps(q, x);
+        const float sx = sum32(x);
+#else
+        uint32_t qh = 0;
+        if (kHasHigh) std::memcpy(&qh, p + kQhOff, 4);
+        float a = 0.0f, sx = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t q0 = (uint32_t)(qs[j] & 0xF) | (kHasHigh ? ((qh >> j) & 1u) << 4 : 0u);
+            const uint32_t q1 = (uint32_t)(qs[j] >> 4) | (kHasHigh ? ((qh >> (j + 16)) & 1u) << 4 : 0u);
+            a += (float)q0 * x[j] + (float)q1 * x[j + 16];
+            sx += x[j] + x[j + 16];
+        }
+#endif
+        if (kHasMin) s += d * a + rd_f16(p + 2) * sx;
+        else s += d * (a - 16.0f * sx);
     }
     return s;
 }
@@ -484,6 +584,9 @@ inline float vec_dot(uint32_t t, const void* row, const float* x, int64_t n) {
         case GGML_BF16: return vec_dot_bf16(p, x, n);
         case GGML_Q8_0: return vec_dot_q8_0(p, x, n);
         case GGML_Q4_0: return vec_dot_q4_0(p, x, n);
+        case GGML_Q4_1: return vec_dot_legacy_qm<0>(p, x, n);
+        case GGML_Q5_0: return vec_dot_legacy_qm<1>(p, x, n);
+        case GGML_Q5_1: return vec_dot_legacy_qm<2>(p, x, n);
         case GGML_Q4_K: return vec_dot_qk_45<false>(p, x, n);
         case GGML_Q5_K: return vec_dot_qk_45<true>(p, x, n);
         case GGML_Q6_K: return vec_dot_q6_k(p, x, n);
@@ -524,6 +627,53 @@ inline void quantize_row_q4_0(const float* x, uint8_t* out, int64_t n) {
             c = std::max(c, 0);
             out[2 + j] = (uint8_t)(a | (c << 4));
         }
+    }
+}
+
+// Q4_1 / Q5_1 reference (ggml quantize_row_q{4,5}_1_ref): d = (max - min) / (2^bits - 1), m = min.
+template <int kBits>
+inline void quantize_row_qm_1(const float* x, uint8_t* out, int64_t n) {
+    constexpr int kMaxQ = (1 << kBits) - 1;
+    constexpr size_t kBytes = kBits == 4 ? kQ4_1Bytes : kQ5_1Bytes;
+    for (int64_t b = 0; b < n / 32; ++b, x += 32, out += kBytes) {
+        float mn = x[0], mx = x[0];
+        for (int j = 1; j < 32; ++j) { mn = std::min(mn, x[j]); mx = std::max(mx, x[j]); }
+        const float d = (mx - mn) / (float)kMaxQ;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = f32_to_fp16(d), mh = f32_to_fp16(mn);
+        std::memcpy(out, &dh, 2);
+        std::memcpy(out + 2, &mh, 2);
+        uint32_t qh = 0;
+        uint8_t* qs = out + (kBits == 4 ? 4 : 8);
+        for (int j = 0; j < 16; ++j) {
+            const int a = std::clamp((int)((x[j] - mn) * id + 0.5f), 0, kMaxQ);
+            const int c = std::clamp((int)((x[j + 16] - mn) * id + 0.5f), 0, kMaxQ);
+            qs[j] = (uint8_t)((a & 0xF) | ((c & 0xF) << 4));
+            qh |= ((uint32_t)(a >> 4) & 1u) << j;
+            qh |= ((uint32_t)(c >> 4) & 1u) << (j + 16);
+        }
+        if (kBits == 5) std::memcpy(out + 4, &qh, 4);
+    }
+}
+
+// Q5_0 reference (ggml quantize_row_q5_0_ref): signed max-magnitude value maps to -16.
+inline void quantize_row_q5_0(const float* x, uint8_t* out, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 32, out += kQ5_0Bytes) {
+        float amax = 0.0f, maxv = 0.0f;
+        for (int j = 0; j < 32; ++j) if (std::fabs(x[j]) > amax) { amax = std::fabs(x[j]); maxv = x[j]; }
+        const float d = maxv / -16.0f;
+        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = f32_to_fp16(d);
+        std::memcpy(out, &dh, 2);
+        uint32_t qh = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int a = std::clamp((int)(x[j] * id + 16.5f), 0, 31);
+            const int c = std::clamp((int)(x[j + 16] * id + 16.5f), 0, 31);
+            out[6 + j] = (uint8_t)((a & 0xF) | ((c & 0xF) << 4));
+            qh |= ((uint32_t)(a >> 4) & 1u) << j;
+            qh |= ((uint32_t)(c >> 4) & 1u) << (j + 16);
+        }
+        std::memcpy(out + 2, &qh, 4);
     }
 }
 
@@ -638,7 +788,7 @@ inline void quantize_row_q6_k(const float* x, uint8_t* out, int64_t n) {
     }
 }
 
-// Quantize a row of `n` floats into type `t` (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K).
+// Quantize a row of `n` floats into type `t` (F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K).
 inline void quantize_row(uint32_t t, const float* x, void* dst, int64_t n) {
     uint8_t* o = static_cast<uint8_t*>(dst);
     switch (t) {
@@ -647,6 +797,9 @@ inline void quantize_row(uint32_t t, const float* x, void* dst, int64_t n) {
         case GGML_BF16: for (int64_t i = 0; i < n; ++i) { uint16_t h = f32_to_bf16(x[i]); std::memcpy(o + 2 * i, &h, 2); } return;
         case GGML_Q8_0: quantize_row_q8_0(x, o, n); return;
         case GGML_Q4_0: quantize_row_q4_0(x, o, n); return;
+        case GGML_Q4_1: quantize_row_qm_1<4>(x, o, n); return;
+        case GGML_Q5_0: quantize_row_q5_0(x, o, n); return;
+        case GGML_Q5_1: quantize_row_qm_1<5>(x, o, n); return;
         case GGML_Q4_K: quantize_row_q4_k(x, o, n); return;
         case GGML_Q5_K: quantize_row_q5_k(x, o, n); return;
         case GGML_Q6_K: quantize_row_q6_k(x, o, n); return;
