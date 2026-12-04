@@ -13,6 +13,9 @@
 #include "../src/tokenizer.hpp"
 #include "../src/tp_comm.hpp"
 #include "../src/vision_preprocess.hpp"
+#include "../src/gguf_loader.hpp"
+#include "../src/model_family.hpp"
+#include "../src/generic_model.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -20,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -3258,6 +3262,1002 @@ static void test_utf8_stream_prefix_buffering() {
     EXPECT_TRUE(pending.empty());
 }
 
+// =====================================================================================================
+// E7.1 multi-model: GGUF loader, model family registry, GenericTransformerModel (portable CPU engine)
+// =====================================================================================================
+namespace e7 {
+
+using namespace ink::gguf;
+
+struct GgufBuilder {
+    struct Tensor { std::string name; std::vector<int64_t> ne; uint32_t type; std::vector<uint8_t> data; };
+    std::vector<uint8_t> kv;
+    uint64_t n_kv = 0;
+    std::vector<Tensor> tensors;
+    uint32_t alignment = 32;
+
+    static void raw(std::vector<uint8_t>& b, const void* p, size_t n) {
+        const uint8_t* c = static_cast<const uint8_t*>(p);
+        b.insert(b.end(), c, c + n);
+    }
+    template <typename T> static void pod(std::vector<uint8_t>& b, T v) { raw(b, &v, sizeof(T)); }
+    static void str(std::vector<uint8_t>& b, const std::string& s) { pod<uint64_t>(b, s.size()); raw(b, s.data(), s.size()); }
+    void key(const std::string& k, uint32_t t) { str(kv, k); pod<uint32_t>(kv, t); ++n_kv; }
+    void u8(const std::string& k, uint8_t v) { key(k, GGUF_UINT8); pod(kv, v); }
+    void i8(const std::string& k, int8_t v) { key(k, GGUF_INT8); pod(kv, v); }
+    void u16(const std::string& k, uint16_t v) { key(k, GGUF_UINT16); pod(kv, v); }
+    void i16(const std::string& k, int16_t v) { key(k, GGUF_INT16); pod(kv, v); }
+    void u32(const std::string& k, uint32_t v) { key(k, GGUF_UINT32); pod(kv, v); }
+    void i32(const std::string& k, int32_t v) { key(k, GGUF_INT32); pod(kv, v); }
+    void u64(const std::string& k, uint64_t v) { key(k, GGUF_UINT64); pod(kv, v); }
+    void i64(const std::string& k, int64_t v) { key(k, GGUF_INT64); pod(kv, v); }
+    void f32(const std::string& k, float v) { key(k, GGUF_FLOAT32); pod(kv, v); }
+    void f64(const std::string& k, double v) { key(k, GGUF_FLOAT64); pod(kv, v); }
+    void boolean(const std::string& k, bool v) { key(k, GGUF_BOOL); pod<uint8_t>(kv, v ? 1 : 0); }
+    void string(const std::string& k, const std::string& v) { key(k, GGUF_STRING); str(kv, v); }
+    void arr_str(const std::string& k, const std::vector<std::string>& v) {
+        key(k, GGUF_ARRAY); pod<uint32_t>(kv, GGUF_STRING); pod<uint64_t>(kv, v.size());
+        for (const auto& s : v) str(kv, s);
+    }
+    void arr_i32(const std::string& k, const std::vector<int32_t>& v) {
+        key(k, GGUF_ARRAY); pod<uint32_t>(kv, GGUF_INT32); pod<uint64_t>(kv, v.size());
+        for (int32_t x : v) pod(kv, x);
+    }
+    void tensor_raw(const std::string& name, std::vector<int64_t> ne, uint32_t type, std::vector<uint8_t> data) {
+        tensors.push_back({name, std::move(ne), type, std::move(data)});
+    }
+    // Quantize row-major values (rows of ne[0]) into `type`; returns the dequantized values the engine will see.
+    std::vector<float> tensor(const std::string& name, std::vector<int64_t> ne, uint32_t type, const std::vector<float>& vals) {
+        const int64_t K = ne[0];
+        const int64_t rows = (int64_t)vals.size() / K;
+        const size_t rb = row_bytes(type, K);
+        std::vector<uint8_t> data((size_t)rows * rb);
+        std::vector<float> deq(vals.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            quantize_row(type, vals.data() + r * K, data.data() + (size_t)r * rb, K);
+            dequant_row(type, data.data() + (size_t)r * rb, deq.data() + r * K, K);
+        }
+        tensor_raw(name, std::move(ne), type, std::move(data));
+        return deq;
+    }
+    std::vector<uint8_t> build(uint32_t version = 3) const {
+        std::vector<uint8_t> b;
+        pod<uint32_t>(b, kGgufMagic);
+        pod<uint32_t>(b, version);
+        pod<uint64_t>(b, tensors.size());
+        pod<uint64_t>(b, n_kv);
+        raw(b, kv.data(), kv.size());
+        std::vector<uint64_t> offs;
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+            offs.push_back(off);
+            off += t.data.size();
+            off = (off + alignment - 1) / alignment * alignment;
+        }
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const auto& t = tensors[i];
+            str(b, t.name);
+            pod<uint32_t>(b, (uint32_t)t.ne.size());
+            for (int64_t d : t.ne) pod<uint64_t>(b, (uint64_t)d);
+            pod<uint32_t>(b, t.type);
+            pod<uint64_t>(b, offs[i]);
+        }
+        while (b.size() % alignment) b.push_back(0);
+        const size_t base = b.size();
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            b.resize(base + offs[i], 0);
+            raw(b, tensors[i].data.data(), tensors[i].data.size());
+        }
+        return b;
+    }
+};
+
+static std::string tmp_path(const std::string& name) {
+    return "/tmp/warpgrid_e7_" + std::to_string((long)getpid()) + "_" + name;
+}
+
+static void write_bytes(const std::string& path, const std::vector<uint8_t>& b, size_t n = (size_t)-1) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(b.data()), (std::streamsize)std::min(n, b.size()));
+}
+
+static bool open_throws(const std::string& path) {
+    try {
+        GgufFile g;
+        g.open(path);
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+static std::vector<float> randn(std::mt19937& rng, size_t n, float scale) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> v(n);
+    for (auto& x : v) x = nd(rng) * scale;
+    return v;
+}
+
+// GPT-2 byte-level unicode strings for bytes 0..255 (token id == byte value).
+static std::vector<std::string> gpt2_byte_tokens() {
+    std::vector<int> bs;
+    for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
+    for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
+    for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
+    std::vector<int> cs = bs;
+    int n = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (std::find(bs.begin(), bs.end(), b) == bs.end()) { bs.push_back(b); cs.push_back(256 + n); ++n; }
+    }
+    std::vector<std::string> out(256);
+    for (size_t i = 0; i < bs.size(); ++i) {
+        int cp = cs[i];
+        std::string u;
+        if (cp < 0x80) u.push_back((char)cp);
+        else { u.push_back((char)(0xC0 | (cp >> 6))); u.push_back((char)(0x80 | (cp & 0x3F))); }
+        out[(size_t)bs[i]] = u;
+    }
+    return out;
+}
+
+// ---- tiny dense transformer GGUF + f64 reference forward ----
+struct RefLayer { std::vector<float> an, fn, qn, kn, bq, bk, bv, wq, wk, wv, wo, wg, wu, wd; };
+struct RefModel {
+    int D = 256, L = 2, Hq = 4, Hkv = 2, hd = 64, I = 512, V = 264, nV = 0;
+    float theta = 10000.0f, eps = 1e-6f;
+    bool neox = true;
+    std::vector<float> emb, out, onorm;
+    std::vector<RefLayer> layers;
+};
+
+struct TinySpec {
+    std::string arch = "qwen2";
+    bool bias = true;
+    bool qk_norm = false;
+    bool tied = false;
+    std::string template_kind = "chatml"; // chatml | llama3 | r1
+    std::string extra_key;                // optional metadata key (uint32 = 1) to trigger unsupported paths
+    uint32_t seed = 1234;
+};
+
+static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
+    RefModel R;
+    R.neox = sp.arch.rfind("qwen", 0) == 0;
+    std::mt19937 rng(sp.seed);
+    GgufBuilder gb;
+    const std::string a = sp.arch;
+    gb.string("general.architecture", a);
+    gb.string("general.name", "tiny-" + a);
+    gb.u32(a + ".block_count", (uint32_t)R.L);
+    gb.u32(a + ".context_length", 4096);
+    gb.u32(a + ".embedding_length", (uint32_t)R.D);
+    gb.u32(a + ".feed_forward_length", (uint32_t)R.I);
+    gb.u32(a + ".attention.head_count", (uint32_t)R.Hq);
+    gb.u32(a + ".attention.head_count_kv", (uint32_t)R.Hkv);
+    gb.f32(a + ".rope.freq_base", R.theta);
+    gb.f32(a + ".attention.layer_norm_rms_epsilon", R.eps);
+    if (!sp.extra_key.empty()) gb.u32(sp.extra_key, 1);
+
+    std::vector<std::string> toks = gpt2_byte_tokens();
+    std::vector<int32_t> types(256, 1);
+    auto special = [&](const std::string& s) { toks.push_back(s); types.push_back(3); };
+    const std::string bar = "\xEF\xBD\x9C", us = "\xE2\x96\x81";
+    if (sp.template_kind == "llama3") {
+        special("<|begin_of_text|>"); special("<|start_header_id|>"); special("<|end_header_id|>"); special("<|eot_id|>");
+        special("<|end_of_text|>");
+    } else {
+        special("<|im_start|>"); special("<|im_end|>"); special("<|endoftext|>"); special("<think>"); special("</think>");
+        if (sp.template_kind == "r1") {
+            special("<" + bar + "begin" + us + "of" + us + "sentence" + bar + ">");
+            special("<" + bar + "end" + us + "of" + us + "sentence" + bar + ">");
+            special("<" + bar + "User" + bar + ">");
+            special("<" + bar + "Assistant" + bar + ">");
+        }
+    }
+    toks.push_back("he"); types.push_back(1); // one merge to exercise BPE ranks
+    R.nV = (int)toks.size();
+    R.V = R.nV + 3; // padded embedding / head rows (masked in logits)
+    gb.string("tokenizer.ggml.model", "gpt2");
+    gb.string("tokenizer.ggml.pre", sp.template_kind == "r1" ? "deepseek-r1-qwen" : "qwen2");
+    gb.arr_str("tokenizer.ggml.tokens", toks);
+    gb.arr_i32("tokenizer.ggml.token_type", types);
+    gb.arr_str("tokenizer.ggml.merges", {"h e"});
+
+    const int qd = R.Hq * R.hd, kvd = R.Hkv * R.hd;
+    auto ones_ish = [&](size_t n) { auto v = randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
+    R.emb = gb.tensor("token_embd.weight", {R.D, R.V}, GGML_Q8_0, randn(rng, (size_t)R.V * R.D, 1.0f));
+    R.onorm = gb.tensor("output_norm.weight", {R.D}, GGML_F32, ones_ish((size_t)R.D));
+    if (sp.tied) R.out = R.emb;
+    else R.out = gb.tensor("output.weight", {R.D, R.V}, GGML_BF16, randn(rng, (size_t)R.V * R.D, 0.08f));
+    for (int l = 0; l < R.L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        RefLayer Lr;
+        Lr.an = gb.tensor(p + "attn_norm.weight", {R.D}, GGML_F32, ones_ish((size_t)R.D));
+        Lr.fn = gb.tensor(p + "ffn_norm.weight", {R.D}, GGML_F32, ones_ish((size_t)R.D));
+        Lr.wq = gb.tensor(p + "attn_q.weight", {R.D, qd}, GGML_Q4_K, randn(rng, (size_t)qd * R.D, 0.08f));
+        Lr.wk = gb.tensor(p + "attn_k.weight", {R.D, kvd}, GGML_Q5_K, randn(rng, (size_t)kvd * R.D, 0.08f));
+        Lr.wv = gb.tensor(p + "attn_v.weight", {R.D, kvd}, GGML_Q6_K, randn(rng, (size_t)kvd * R.D, 0.08f));
+        Lr.wo = gb.tensor(p + "attn_output.weight", {qd, R.D}, GGML_Q8_0, randn(rng, (size_t)R.D * qd, 0.08f));
+        if (sp.bias) {
+            Lr.bq = gb.tensor(p + "attn_q.bias", {qd}, GGML_F32, randn(rng, (size_t)qd, 0.2f));
+            Lr.bk = gb.tensor(p + "attn_k.bias", {kvd}, GGML_F32, randn(rng, (size_t)kvd, 0.2f));
+            Lr.bv = gb.tensor(p + "attn_v.bias", {kvd}, GGML_F32, randn(rng, (size_t)kvd, 0.2f));
+        }
+        if (sp.qk_norm) {
+            Lr.qn = gb.tensor(p + "attn_q_norm.weight", {R.hd}, GGML_F32, ones_ish((size_t)R.hd));
+            Lr.kn = gb.tensor(p + "attn_k_norm.weight", {R.hd}, GGML_F32, ones_ish((size_t)R.hd));
+        }
+        Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, GGML_Q4_0, randn(rng, (size_t)R.I * R.D, 0.08f));
+        Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, GGML_F16, randn(rng, (size_t)R.I * R.D, 0.08f));
+        Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, GGML_Q5_K, randn(rng, (size_t)R.D * R.I, 0.06f));
+        R.layers.push_back(std::move(Lr));
+    }
+    write_bytes(path, gb.build());
+    return R;
+}
+
+static void ref_rms(const std::vector<double>& x, const std::vector<float>& w, std::vector<double>& y, float eps) {
+    double ss = 0;
+    for (double v : x) ss += v * v;
+    double r = 1.0 / std::sqrt(ss / (double)x.size() + eps);
+    y.resize(x.size());
+    for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * r * w[i];
+}
+
+static std::vector<double> ref_matvec(const std::vector<float>& W, const std::vector<double>& x, int N, const std::vector<float>* b = nullptr) {
+    const size_t K = x.size();
+    std::vector<double> y((size_t)N);
+    for (int n = 0; n < N; ++n) {
+        double s = (b && !b->empty()) ? (*b)[(size_t)n] : 0.0;
+        for (size_t k = 0; k < K; ++k) s += (double)W[(size_t)n * K + k] * x[k];
+        y[(size_t)n] = s;
+    }
+    return y;
+}
+
+static void ref_rope(double* v, int pos, int hd, float theta, bool neox) {
+    for (int i = 0; i < hd / 2; ++i) {
+        double th = pos * std::pow((double)theta, -2.0 * i / hd);
+        double c = std::cos(th), s = std::sin(th);
+        int i0 = neox ? i : 2 * i, i1 = neox ? i + hd / 2 : 2 * i + 1;
+        double a = v[i0], b = v[i1];
+        v[i0] = a * c - b * s;
+        v[i1] = a * s + b * c;
+    }
+}
+
+// Logits [T][V] for every position of a single causal sequence (f64, exact f32 K/V).
+static std::vector<double> ref_forward(const RefModel& R, const std::vector<int32_t>& toks) {
+    const int T = (int)toks.size(), D = R.D, hd = R.hd, G = R.Hq / R.Hkv;
+    std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+    for (int t = 0; t < T; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = R.emb[(size_t)toks[(size_t)t] * D + d];
+    for (const auto& Lr : R.layers) {
+        std::vector<std::vector<double>> Q((size_t)T), Kc((size_t)T), Vc((size_t)T);
+        std::vector<double> xn;
+        for (int t = 0; t < T; ++t) {
+            ref_rms(x[(size_t)t], Lr.an, xn, R.eps);
+            Q[(size_t)t] = ref_matvec(Lr.wq, xn, R.Hq * hd, &Lr.bq);
+            Kc[(size_t)t] = ref_matvec(Lr.wk, xn, R.Hkv * hd, &Lr.bk);
+            Vc[(size_t)t] = ref_matvec(Lr.wv, xn, R.Hkv * hd, &Lr.bv);
+            for (int h = 0; h < R.Hq; ++h) {
+                double* q = Q[(size_t)t].data() + (size_t)h * hd;
+                if (!Lr.qn.empty()) {
+                    std::vector<double> tmp(q, q + hd), o;
+                    ref_rms(tmp, Lr.qn, o, R.eps);
+                    std::copy(o.begin(), o.end(), q);
+                }
+                ref_rope(q, t, hd, R.theta, R.neox);
+            }
+            for (int h = 0; h < R.Hkv; ++h) {
+                double* k = Kc[(size_t)t].data() + (size_t)h * hd;
+                if (!Lr.kn.empty()) {
+                    std::vector<double> tmp(k, k + hd), o;
+                    ref_rms(tmp, Lr.kn, o, R.eps);
+                    std::copy(o.begin(), o.end(), k);
+                }
+                ref_rope(k, t, hd, R.theta, R.neox);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> att((size_t)R.Hq * hd, 0.0);
+            for (int h = 0; h < R.Hq; ++h) {
+                const int kvh = h / G;
+                std::vector<double> s((size_t)t + 1);
+                double mx = -1e300;
+                for (int j = 0; j <= t; ++j) {
+                    double d = 0;
+                    for (int i = 0; i < hd; ++i) d += Q[(size_t)t][(size_t)h * hd + i] * Kc[(size_t)j][(size_t)kvh * hd + i];
+                    s[(size_t)j] = d / std::sqrt((double)hd);
+                    mx = std::max(mx, s[(size_t)j]);
+                }
+                double sum = 0;
+                for (auto& v : s) { v = std::exp(v - mx); sum += v; }
+                for (int j = 0; j <= t; ++j)
+                    for (int i = 0; i < hd; ++i) att[(size_t)h * hd + i] += s[(size_t)j] / sum * Vc[(size_t)j][(size_t)kvh * hd + i];
+            }
+            auto o = ref_matvec(Lr.wo, att, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += o[(size_t)d];
+            ref_rms(x[(size_t)t], Lr.fn, xn, R.eps);
+            auto g = ref_matvec(Lr.wg, xn, R.I);
+            auto u = ref_matvec(Lr.wu, xn, R.I);
+            for (int i = 0; i < R.I; ++i) g[(size_t)i] = g[(size_t)i] / (1.0 + std::exp(-g[(size_t)i])) * u[(size_t)i];
+            auto dn = ref_matvec(Lr.wd, g, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += dn[(size_t)d];
+        }
+    }
+    std::vector<double> logits((size_t)T * R.V);
+    std::vector<double> hn;
+    for (int t = 0; t < T; ++t) {
+        ref_rms(x[(size_t)t], R.onorm, hn, R.eps);
+        auto l = ref_matvec(R.out, hn, R.V);
+        std::copy(l.begin(), l.end(), logits.begin() + (size_t)t * R.V);
+    }
+    return logits;
+}
+
+static double max_abs(const double* a, size_t n) { double m = 0; for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs(a[i])); return m; }
+
+static double cosine(const float* a, const float* b, int n) {
+    double ab = 0, aa = 0, bb = 0;
+    for (int i = 0; i < n; ++i) { ab += (double)a[i] * b[i]; aa += (double)a[i] * a[i]; bb += (double)b[i] * b[i]; }
+    return ab / std::sqrt(aa * bb + 1e-30);
+}
+
+static int argmax_n(const float* l, int n) { return (int)(std::max_element(l, l + n) - l); }
+
+static std::vector<int32_t> test_tokens(int n, int nV, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> d(0, nV - 1);
+    std::vector<int32_t> t((size_t)n);
+    for (auto& x : t) x = d(rng);
+    return t;
+}
+
+} // namespace e7
+
+static void test_model_family_detection() {
+    using ink::ModelFamily;
+    auto cfg = [](const std::string& s, const std::string& tok = "") { return ink::detect_from_config_json(json::parse(s), tok); };
+
+    auto ink2 = cfg(R"({"model_type":"inkling2","architectures":["Inkling2ForCausalLM"],"num_hidden_layers":24,"hidden_size":2048})");
+    EXPECT_TRUE(ink2.family == ModelFamily::Inkling2);
+    EXPECT_TRUE(!ink::routes_to_generic(ink2));
+    auto ink2b = cfg(R"({"architectures":["Inkling2ForCausalLM"]})");
+    EXPECT_TRUE(ink2b.family == ModelFamily::Inkling2);
+
+    auto q4 = cfg(R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForCausalLM"]})");
+    EXPECT_TRUE(q4.family == ModelFamily::Qwen4);
+    EXPECT_TRUE(!ink::routes_to_generic(q4));
+
+    auto q2 = cfg(R"({"model_type":"qwen2","num_hidden_layers":28,"hidden_size":3584,"max_position_embeddings":32768,
+                     "rope_scaling":{"type":"yarn","factor":4.0,"original_max_position_embeddings":32768}})");
+    EXPECT_TRUE(q2.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q2.runnable_generic && ink::routes_to_generic(q2));
+    EXPECT_EQ(q2.num_layers, 28);
+    EXPECT_EQ(q2.rope_scaling_type, std::string("yarn"));
+    EXPECT_TRUE(std::fabs(q2.rope_scaling_factor - 4.0) < 1e-9);
+    EXPECT_EQ(q2.rope_original_context, (int64_t)32768);
+
+    auto q3 = cfg(R"({"model_type":"qwen3","max_position_embeddings":40960})");
+    EXPECT_TRUE(q3.family == ModelFamily::QwenDense && q3.runnable_generic && !q3.hybrid_linear_attention);
+
+    auto q35 = cfg(R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","num_hidden_layers":32,
+                      "layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}})");
+    EXPECT_TRUE(q35.family == ModelFamily::QwenDense);
+    EXPECT_TRUE(q35.hybrid_linear_attention);
+    EXPECT_TRUE(!q35.runnable_generic);
+    EXPECT_TRUE(q35.note.find("DeltaNet") != std::string::npos);
+    EXPECT_EQ(q35.num_layers, 32);
+
+    auto q3moe = cfg(R"({"model_type":"qwen3_moe","num_experts":128})");
+    EXPECT_TRUE(q3moe.family == ModelFamily::QwenDense && q3moe.is_moe && !q3moe.runnable_generic);
+
+    auto r1q = cfg(R"({"model_type":"qwen2","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","max_position_embeddings":131072})");
+    EXPECT_TRUE(r1q.family == ModelFamily::DeepSeekDistill);
+    EXPECT_TRUE(r1q.deepseek_r1_template && r1q.runnable_generic);
+    EXPECT_EQ(r1q.context_length, (int64_t)131072);
+    const std::string r1_tok = "{\"chat_template\":\"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>\"}";
+    auto r1l = cfg(R"({"model_type":"llama","max_position_embeddings":131072})", r1_tok);
+    EXPECT_TRUE(r1l.family == ModelFamily::DeepSeekDistill);
+
+    auto v3 = cfg(R"({"model_type":"deepseek_v3","architectures":["DeepseekV3ForCausalLM"],"kv_lora_rank":512,
+                     "q_lora_rank":1536,"qk_rope_head_dim":64,"qk_nope_head_dim":128,"v_head_dim":128,
+                     "n_routed_experts":256,"n_shared_experts":1,"num_experts_per_tok":8,"moe_intermediate_size":2048,
+                     "first_k_dense_replace":3,"routed_scaling_factor":2.5,"topk_method":"noaux_tc","n_group":8,"topk_group":4})");
+    EXPECT_TRUE(v3.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(v3.mla.kv_lora_rank, 512);
+    EXPECT_EQ(v3.mla.q_lora_rank, 1536);
+    EXPECT_EQ(v3.mla.n_routed_experts, 256);
+    EXPECT_EQ(v3.mla.first_k_dense_replace, 3);
+    EXPECT_EQ(v3.mla.topk_method, std::string("noaux_tc"));
+    EXPECT_TRUE(std::fabs(v3.mla.routed_scaling_factor - 2.5) < 1e-9);
+    EXPECT_TRUE(v3.is_moe && !v3.runnable_generic && ink::routes_to_generic(v3));
+    auto v2lite = cfg(R"({"model_type":"deepseek_v2","q_lora_rank":null,"kv_lora_rank":512})");
+    EXPECT_TRUE(v2lite.family == ModelFamily::DeepSeekV2MLA);
+    EXPECT_EQ(v2lite.mla.q_lora_rank, 0);
+
+    auto llama = cfg(R"({"model_type":"llama","rope_scaling":{"rope_type":"llama3","factor":8.0}})");
+    EXPECT_TRUE(llama.family == ModelFamily::LlamaGeneric && llama.runnable_generic);
+    EXPECT_EQ(llama.rope_scaling_type, std::string("llama3"));
+    auto mistral = cfg(R"({"architectures":["MistralForCausalLM"]})");
+    EXPECT_TRUE(mistral.family == ModelFamily::LlamaGeneric);
+
+    // DFlash2 drafter (model_type qwen3) must never be treated as a primary model.
+    auto draft = cfg(R"({"model_type":"qwen3","architectures":["DFlash2DraftModel"]})");
+    EXPECT_TRUE(draft.family == ModelFamily::Unknown && !ink::routes_to_generic(draft));
+    EXPECT_TRUE(cfg("[1,2]").family == ModelFamily::Unknown);
+
+    // Directory + bad path detection never throws.
+    std::string dir = e7::tmp_path("family_dir");
+    std::filesystem::create_directories(dir);
+    { std::ofstream f(dir + "/config.json"); f << R"({"model_type":"qwen2","_name_or_path":"x"})"; }
+    { std::ofstream f(dir + "/tokenizer_config.json"); f << r1_tok; }
+    auto d = ink::detect_model_family(dir);
+    EXPECT_TRUE(d.family == ModelFamily::DeepSeekDistill && d.source == ink::ModelSource::ConfigJson);
+    auto missing = ink::detect_model_family(dir + "/nope");
+    EXPECT_TRUE(missing.family == ModelFamily::Unknown && !missing.note.empty());
+    { std::ofstream f(dir + "/config.json"); f << "{broken"; }
+    auto broken = ink::detect_model_family(dir);
+    EXPECT_TRUE(broken.family == ModelFamily::Unknown && !broken.note.empty());
+    std::filesystem::remove_all(dir);
+
+    // GGUF metadata detection: DeepSeek-V2 MLA keys + R1-distill pre-tokenizer.
+    {
+        e7::GgufBuilder gb;
+        gb.string("general.architecture", "deepseek2");
+        gb.u32("deepseek2.block_count", 27);
+        gb.u32("deepseek2.context_length", 163840);
+        gb.u32("deepseek2.attention.kv_lora_rank", 512);
+        gb.u32("deepseek2.attention.q_lora_rank", 0);
+        gb.u32("deepseek2.rope.dimension_count", 64);
+        gb.u32("deepseek2.attention.key_length", 192);
+        gb.u32("deepseek2.attention.value_length", 128);
+        gb.u32("deepseek2.expert_count", 64);
+        gb.u32("deepseek2.expert_shared_count", 2);
+        gb.u32("deepseek2.expert_used_count", 6);
+        gb.u32("deepseek2.leading_dense_block_count", 1);
+        gb.f32("deepseek2.expert_weights_scale", 1.0f);
+        std::string p = e7::tmp_path("ds2.gguf");
+        e7::write_bytes(p, gb.build());
+        auto f = ink::detect_model_family(p);
+        EXPECT_TRUE(f.source == ink::ModelSource::Gguf && f.family == ModelFamily::DeepSeekV2MLA);
+        EXPECT_EQ(f.mla.qk_nope_head_dim, 128);
+        EXPECT_EQ(f.mla.qk_rope_head_dim, 64);
+        EXPECT_EQ(f.mla.n_shared_experts, 2);
+        EXPECT_EQ(f.context_length, (int64_t)163840);
+        EXPECT_TRUE(f.note.find("MLA") != std::string::npos && !f.runnable_generic);
+        std::remove(p.c_str());
+    }
+    {
+        e7::GgufBuilder gb;
+        gb.string("general.architecture", "qwen2");
+        gb.string("tokenizer.ggml.pre", "deepseek-r1-qwen");
+        std::string p = e7::tmp_path("r1.gguf");
+        e7::write_bytes(p, gb.build());
+        auto f = ink::detect_model_family(p);
+        EXPECT_TRUE(f.family == ModelFamily::DeepSeekDistill && f.runnable_generic && ink::routes_to_generic(f));
+        std::remove(p.c_str());
+    }
+    {
+        e7::GgufBuilder gb;
+        gb.string("general.architecture", "qwen35");
+        gb.u32("qwen35.ssm.inner_size", 4096);
+        gb.u32("qwen35.full_attention_interval", 4);
+        std::string p = e7::tmp_path("q35.gguf");
+        e7::write_bytes(p, gb.build());
+        auto f = ink::detect_model_family(p);
+        EXPECT_TRUE(f.family == ModelFamily::QwenDense && f.hybrid_linear_attention && !f.runnable_generic);
+        std::remove(p.c_str());
+    }
+}
+
+static void test_gguf_loader_synthetic_v3_roundtrip() {
+    using namespace ink::gguf;
+    std::mt19937 rng(7);
+    e7::GgufBuilder gb;
+    gb.alignment = 64;
+    gb.string("general.architecture", "qwen2");
+    gb.u32("general.alignment", 64);
+    gb.u8("t.u8", 200);
+    gb.i8("t.i8", -5);
+    gb.u16("t.u16", 60000);
+    gb.i16("t.i16", -1234);
+    gb.i32("t.i32", -123456);
+    gb.u64("t.u64", 1ull << 40);
+    gb.i64("t.i64", -(1ll << 40));
+    gb.f32("t.f32", 1.5f);
+    gb.f64("t.f64", -2.25);
+    gb.boolean("t.bool", true);
+    gb.u32("qwen2.block_count", 2);
+    gb.arr_str("t.astr", {"a", "bc", ""});
+    gb.arr_i32("t.ai32", {1, -2, 3});
+
+    const int K = 512, N = 4;
+    std::vector<float> w = e7::randn(rng, (size_t)K * N, 0.5f);
+    w[17] = 3.0f; // outlier inside a block
+    const uint32_t kTypes[] = {GGML_F32, GGML_F16, GGML_BF16, GGML_Q8_0, GGML_Q4_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    // max |dequant - w| as a fraction of max|w| per type (round-to-nearest reference quantizers)
+    const double kTol[] = {0.0, 1e-3, 8e-3, 1e-2, 0.15, 0.15, 0.08, 0.04};
+    for (uint32_t t : kTypes) gb.tensor(std::string("w.") + type_traits(t).name, {K, N}, t, w);
+    gb.tensor("norm", {K}, GGML_F32, std::vector<float>(w.begin(), w.begin() + K));
+
+    std::string path = e7::tmp_path("loader.gguf");
+    auto bytes = gb.build();
+    e7::write_bytes(path, bytes);
+    GgufFile g;
+    g.open(path);
+    EXPECT_EQ(g.version(), 3u);
+    EXPECT_EQ(g.alignment(), 64u);
+    EXPECT_EQ(g.tensors().size(), (size_t)9);
+    EXPECT_EQ(g.keys().size(), (size_t)15);
+    EXPECT_EQ(g.keys()[0], std::string("general.architecture"));
+    EXPECT_EQ(g.arch(), std::string("qwen2"));
+    EXPECT_EQ(g.get_int("t.u8"), (int64_t)200);
+    EXPECT_EQ(g.get_int("t.i8"), (int64_t)-5);
+    EXPECT_EQ(g.get_int("t.u16"), (int64_t)60000);
+    EXPECT_EQ(g.get_int("t.i16"), (int64_t)-1234);
+    EXPECT_EQ(g.get_int("t.i32"), (int64_t)-123456);
+    EXPECT_EQ(g.get_int("t.u64"), (int64_t)(1ll << 40));
+    EXPECT_EQ(g.get_int("t.i64"), (int64_t)-(1ll << 40));
+    EXPECT_TRUE(std::fabs(g.get_f("t.f32") - 1.5) < 1e-9);
+    EXPECT_TRUE(std::fabs(g.get_f("t.f64") + 2.25) < 1e-12);
+    EXPECT_TRUE(g.get_bool("t.bool"));
+    EXPECT_EQ(g.arch_int("block_count"), (int64_t)2);
+    EXPECT_EQ(g.get_int("missing", 77), (int64_t)77);
+    EXPECT_EQ(g.get_str("t.u8", "dflt"), std::string("dflt"));
+    const auto* as = g.get_arr_str("t.astr");
+    EXPECT_TRUE(as && as->size() == 3 && (*as)[1] == "bc" && (*as)[2].empty());
+    const auto* ai = g.get_arr_num("t.ai32");
+    EXPECT_TRUE(ai && ai->size() == 3 && (*ai)[1] == -2.0);
+    EXPECT_TRUE(g.get_arr_num("t.astr") == nullptr && g.get_arr_str("t.ai32") == nullptr);
+    EXPECT_TRUE(g.tensor("nope") == nullptr);
+    EXPECT_EQ(g.data_offset() % 64, (size_t)0);
+
+    std::vector<float> x = e7::randn(rng, (size_t)K, 1.0f), deq((size_t)K);
+    double rmse_by_type[64] = {};
+    for (size_t ti = 0; ti < sizeof(kTypes) / sizeof(kTypes[0]); ++ti) {
+        const uint32_t t = kTypes[ti];
+        const GgufTensor* gt = g.tensor(std::string("w.") + type_traits(t).name);
+        EXPECT_TRUE(gt != nullptr);
+        EXPECT_EQ(gt->type, t);
+        EXPECT_EQ(gt->n_dims, 2u);
+        EXPECT_EQ(gt->ne[0], (int64_t)K);
+        EXPECT_EQ(gt->rows(), (int64_t)N);
+        EXPECT_EQ(gt->nbytes, row_bytes(t, K) * N);
+        EXPECT_EQ(gt->offset % 64, (uint64_t)0);
+        EXPECT_TRUE(gt->data != nullptr && gt->nbytes > 0);
+        double se = 0, maxerr = 0, maxw = 0;
+        for (int r = 0; r < N; ++r) {
+            const uint8_t* row = gt->data + (size_t)r * gt->row_size();
+            dequant_row(t, row, deq.data(), K);
+            double ref_dot = 0, deq_dot = 0, mag = 0;
+            for (int k = 0; k < K; ++k) {
+                double e = (double)deq[(size_t)k] - w[(size_t)r * K + k];
+                se += e * e;
+                maxerr = std::max(maxerr, std::fabs(e));
+                maxw = std::max(maxw, (double)std::fabs(w[(size_t)r * K + k]));
+                ref_dot += (double)w[(size_t)r * K + k] * x[(size_t)k];
+                deq_dot += (double)deq[(size_t)k] * x[(size_t)k];
+                mag += std::fabs((double)deq[(size_t)k] * x[(size_t)k]);
+            }
+            double vd = vec_dot(t, row, x.data(), K);
+            // vec_dot accumulates in f32 while deq_dot/ref_dot are exact f64 sums: allow f32 rounding.
+            const double sum_tol = 1e-5 * mag + 1e-6;
+            // fused dot must equal the dot of the dequantized row (up to f32 summation order)
+            if (std::fabs(vd - deq_dot) > sum_tol) {
+                fprintf(stderr, "  vec_dot mismatch type=%s row=%d: %.8f vs %.8f\n", type_traits(t).name, r, vd, deq_dot);
+                EXPECT_TRUE(false);
+            }
+            // |vd - ref| <= |vd - deq_dot| (f32 summation) + |deq_dot - ref_dot| (quantization error).
+            // F32 has kTol 0, so only the f32 summation term remains (the dequant check below demands exactness).
+            EXPECT_TRUE(std::fabs(vd - ref_dot) <= kTol[ti] * mag + sum_tol);
+        }
+        if (maxerr > kTol[ti] * maxw + 1e-7) {
+            fprintf(stderr, "  dequant error too large type=%s: %.5f (max|w| %.3f)\n", type_traits(t).name, maxerr, maxw);
+            EXPECT_TRUE(false);
+        }
+        rmse_by_type[t] = std::sqrt(se / (K * N));
+    }
+    EXPECT_EQ(rmse_by_type[GGML_F32], 0.0);
+    EXPECT_TRUE(rmse_by_type[GGML_Q5_K] < rmse_by_type[GGML_Q4_K]);
+    EXPECT_TRUE(rmse_by_type[GGML_Q6_K] < rmse_by_type[GGML_Q5_K]);
+    EXPECT_TRUE(rmse_by_type[GGML_Q8_0] < rmse_by_type[GGML_Q4_0]);
+    EXPECT_TRUE(rmse_by_type[GGML_F16] < rmse_by_type[GGML_BF16]);
+    const GgufTensor* nt = g.tensor("norm");
+    EXPECT_TRUE(nt && nt->n_dims == 1 && nt->nelements() == K);
+    EXPECT_TRUE(GgufFile::has_gguf_magic(path) && !GgufFile::has_gguf_magic(path + ".none"));
+
+    // Truncated / corrupted files are rejected with an exception, never read out of bounds.
+    const size_t cuts[] = {3, 10, 23, 40, g.data_offset() / 2, g.data_offset() - 1, g.data_offset() + 100, bytes.size() - 1};
+    std::string tpath = e7::tmp_path("trunc.gguf");
+    for (size_t c : cuts) {
+        e7::write_bytes(tpath, bytes, c);
+        if (!e7::open_throws(tpath)) {
+            fprintf(stderr, "  truncated GGUF (%zu of %zu bytes) was accepted\n", c, bytes.size());
+            EXPECT_TRUE(false);
+        }
+    }
+    auto bad = bytes;
+    bad[0] = 'X';
+    e7::write_bytes(tpath, bad);
+    EXPECT_TRUE(e7::open_throws(tpath));
+    bad = bytes;
+    bad[4] = 4; // version 4
+    e7::write_bytes(tpath, bad);
+    EXPECT_TRUE(e7::open_throws(tpath));
+    EXPECT_TRUE(e7::open_throws(path + ".does-not-exist"));
+    {
+        // Declared alignment 64 but tensors packed at 32: misaligned offset must be rejected.
+        e7::GgufBuilder mis;
+        mis.u32("general.alignment", 64);
+        mis.tensor("a", {8}, GGML_F32, std::vector<float>(8, 1.0f));
+        mis.tensor("b", {8}, GGML_F32, std::vector<float>(8, 2.0f));
+        e7::write_bytes(tpath, mis.build());
+        EXPECT_TRUE(e7::open_throws(tpath));
+        // Unknown ggml type id
+        e7::GgufBuilder unk;
+        unk.tensor_raw("u", {32}, 99u, std::vector<uint8_t>(64, 0));
+        e7::write_bytes(tpath, unk.build());
+        EXPECT_TRUE(e7::open_throws(tpath));
+        // GGUF v2 container parses
+        e7::GgufBuilder v2;
+        v2.string("general.architecture", "llama");
+        v2.tensor("a", {32}, GGML_Q8_0, std::vector<float>(32, 0.25f));
+        e7::write_bytes(tpath, v2.build(2));
+        GgufFile g2;
+        g2.open(tpath);
+        EXPECT_EQ(g2.version(), 2u);
+        float v[32];
+        dequant_row(GGML_Q8_0, g2.tensor("a")->data, v, 32);
+        EXPECT_TRUE(std::fabs(v[5] - 0.25f) < 1e-3f);
+    }
+    std::remove(tpath.c_str());
+    std::remove(path.c_str());
+}
+
+static void test_generic_model_tiny_forward_and_kv_parity() {
+    using ink::GenericTransformerModel;
+    using ink::KvCacheType;
+    struct Variant { e7::TinySpec spec; bool expect_neox; };
+    std::vector<Variant> variants;
+    { e7::TinySpec s; s.arch = "qwen2"; s.bias = true; variants.push_back({s, true}); }                         // Qwen2 / R1-Distill-Qwen body
+    { e7::TinySpec s; s.arch = "qwen3"; s.bias = false; s.qk_norm = true; s.tied = true; s.seed = 99; variants.push_back({s, true}); }
+    { e7::TinySpec s; s.arch = "llama"; s.bias = false; s.template_kind = "llama3"; s.seed = 5; variants.push_back({s, false}); }
+
+    for (const auto& var : variants) {
+        const std::string path = e7::tmp_path("tiny_" + var.spec.arch + ".gguf");
+        const e7::RefModel R = e7::build_tiny_gguf(var.spec, path);
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 4;
+        m.load(path, 4096, 64, 3);
+        EXPECT_EQ(m.cfg.rope_neox, var.expect_neox);
+        EXPECT_EQ(m.cfg.qkv_bias, var.spec.bias);
+        EXPECT_EQ(m.cfg.qk_norm, var.spec.qk_norm);
+        EXPECT_EQ(m.cfg.tied_embeddings, var.spec.tied);
+        EXPECT_EQ(m.cfg.vocab_size, R.V);
+        EXPECT_EQ(m.cfg.n_vocab_tokens, R.nV);
+        EXPECT_EQ(m.cfg.head_dim, 64);
+        EXPECT_EQ(m.kv_bytes_per_token(), (size_t)(2 * 2 * 2 * 64 * 2)); // L * {K,V} * Hkv * hd * f16
+
+        // 1) Full prefill logits vs the independent f64 reference.
+        auto toks = e7::test_tokens(40, R.nV, var.spec.seed + 1);
+        auto ref = e7::ref_forward(R, toks);
+        std::vector<float> got;
+        m.forward_all_logits(toks.data(), (int)toks.size(), 0, got, 0);
+        double maxdiff = 0, scale = e7::max_abs(ref.data(), ref.size());
+        int argmax_agree = 0;
+        for (size_t t = 0; t < toks.size(); ++t) {
+            for (int v = 0; v < R.nV; ++v) maxdiff = std::max(maxdiff, std::fabs(got[t * R.V + v] - ref[t * R.V + v]));
+            for (int v = R.nV; v < R.V; ++v) EXPECT_TRUE(std::isinf(got[t * R.V + v]) && got[t * R.V + v] < 0);
+            int ra = (int)(std::max_element(ref.begin() + (long)(t * R.V), ref.begin() + (long)(t * R.V + R.nV)) - (ref.begin() + (long)(t * R.V)));
+            argmax_agree += ra == e7::argmax_n(got.data() + t * R.V, R.nV);
+        }
+        printf("  [%s] logits vs f64 reference: max|diff| = %.2e (max|logit| %.2f), argmax agree %d/%zu\n",
+               var.spec.arch.c_str(), maxdiff, scale, argmax_agree, toks.size());
+        EXPECT_TRUE(maxdiff <= 5e-3 * scale);
+        EXPECT_TRUE(argmax_agree >= (int)toks.size() - 2);
+
+        // 2) Incremental greedy decode == argmax of a single full pass over the generated sequence.
+        m.reset_cache(1);
+        std::vector<int32_t> seq(toks.begin(), toks.begin() + 8);
+        int32_t nt = m.forward_and_greedy(seq.data(), (int)seq.size(), 0, 1);
+        std::vector<int32_t> gen{nt};
+        for (int i = 0; i < 12; ++i) {
+            int pos = (int)seq.size() + (int)gen.size() - 1;
+            nt = m.forward_and_greedy(&gen.back(), 1, pos, 1);
+            EXPECT_TRUE(nt >= 0 && nt < R.nV);
+            gen.push_back(nt);
+        }
+        std::vector<int32_t> full = seq;
+        full.insert(full.end(), gen.begin(), gen.end() - 1);
+        m.reset_cache(2);
+        std::vector<float> all;
+        m.forward_all_logits(full.data(), (int)full.size(), 0, all, 2);
+        for (size_t i = 0; i < gen.size(); ++i) {
+            EXPECT_EQ(e7::argmax_n(all.data() + (seq.size() - 1 + i) * R.V, R.nV), gen[i]);
+        }
+
+        // 3) Batched multi-slot decode == per-slot decode (bit-exact).
+        auto pa = e7::test_tokens(9, R.nV, 11), pb = e7::test_tokens(5, R.nV, 12);
+        m.reset_cache(0); m.reset_cache(1);
+        int32_t ta = m.forward_and_greedy(pa.data(), 9, 0, 0);
+        int32_t tb = m.forward_and_greedy(pb.data(), 5, 0, 1);
+        std::vector<float> la, lb, lbatch;
+        int32_t bt[2] = {ta, tb}, bs[2] = {0, 1}, bp[2] = {9, 5}, bout[2] = {-1, -1};
+        m.forward_batch_decode_logits(bt, bs, bp, 2, lbatch);
+        m.reset_cache(0); m.reset_cache(1);
+        m.forward_and_greedy(pa.data(), 9, 0, 0);
+        m.forward_and_greedy(pb.data(), 5, 0, 1);
+        m.forward_logits(&ta, 1, 9, la, 0);
+        m.forward_logits(&tb, 1, 5, lb, 1);
+        EXPECT_EQ(lbatch.size(), (size_t)2 * R.V);
+        EXPECT_TRUE(std::equal(la.begin(), la.end(), lbatch.begin()));
+        EXPECT_TRUE(std::equal(lb.begin(), lb.end(), lbatch.begin() + R.V));
+        m.reset_cache(0); m.reset_cache(1);
+        m.forward_and_greedy(pa.data(), 9, 0, 0);
+        m.forward_and_greedy(pb.data(), 5, 0, 1);
+        m.forward_batch_decode_greedy(bt, bs, bp, 2, bout);
+        EXPECT_EQ(bout[0], e7::argmax_n(la.data(), R.nV));
+        EXPECT_EQ(bout[1], e7::argmax_n(lb.data(), R.nV));
+
+        // 4) Error handling: position past max_seq_len, bad token, bad slot.
+        bool threw = false;
+        try { int32_t z = 1; m.forward_and_greedy(&z, 1, m.max_seq_len, 0); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+        threw = false;
+        try { int32_t z = R.V + 5; m.forward_and_greedy(&z, 1, 0, 0); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+        threw = false;
+        try { int32_t z = 1; m.forward_and_greedy(&z, 1, 0, 7); } catch (const std::exception&) { threw = true; }
+        EXPECT_TRUE(threw);
+        EXPECT_EQ(m.max_dspark_slots(), 0);
+        EXPECT_TRUE(!m.has_vision() && !m.supports_ragged_prefill() && !m.ssd_cache_enabled());
+        std::remove(path.c_str());
+    }
+
+    // 5) Paged KV + split-K attention + thread count invariance, and INT8 / INT4 KV parity (long sequence).
+    e7::TinySpec s;
+    s.arch = "qwen2";
+    const std::string path = e7::tmp_path("tiny_kv.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+    auto toks = e7::test_tokens(1100, R.nV, 77);
+    auto run = [&](KvCacheType kv, int threads, int page, int split_min, std::vector<float>& last_logits, size_t* kv_alloc,
+                   size_t* kv_tok) {
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.kv_type = kv;
+        m.n_threads = threads;
+        m.kv_page_tokens = page;
+        m.attn_split_min_len = split_min;
+        m.load(path, 200000, 256, 2);
+        if (m.max_seq_len != ink::kGenericMaxContext) throw std::runtime_error("max_seq_len not clamped to 128K");
+        int pos = 0;
+        int32_t nt = 0;
+        while (pos < (int)toks.size() - 1) {
+            int n = std::min(256, (int)toks.size() - 1 - pos);
+            nt = m.forward_and_greedy(toks.data() + pos, n, pos, 1);
+            pos += n;
+        }
+        (void)nt;
+        m.forward_logits(&toks.back(), 1, pos, last_logits, 1); // decode step over ~1.1K cached positions
+        if (kv_alloc) *kv_alloc = m.kv_bytes_allocated();
+        if (kv_tok) *kv_tok = m.kv_bytes_per_token();
+        m.reset_cache(1);
+        if (m.kv_bytes_allocated() != 0) throw std::runtime_error("reset_cache did not free KV pages");
+    };
+    std::vector<float> base, paged_split, single_thread, q8, q4;
+    size_t alloc_f16 = 0, alloc_q4 = 0, tok_f16 = 0, tok_q8 = 0, tok_q4 = 0;
+    run(KvCacheType::F16, 4, 256, 1 << 30, base, &alloc_f16, &tok_f16);
+    run(KvCacheType::F16, 4, 16, 64, paged_split, nullptr, nullptr);
+    run(KvCacheType::F16, 1, 256, 1 << 30, single_thread, nullptr, nullptr);
+    run(KvCacheType::Q8, 4, 256, 512, q8, nullptr, &tok_q8);
+    run(KvCacheType::Q4, 4, 256, 512, q4, &alloc_q4, &tok_q4);
+    const int nV = R.nV;
+    EXPECT_TRUE(std::equal(base.begin(), base.begin() + nV, single_thread.begin())); // no split: bit-exact across threads
+    double d_split = 0, sc = 0;
+    for (int v = 0; v < nV; ++v) { d_split = std::max(d_split, (double)std::fabs(base[v] - paged_split[v])); sc = std::max(sc, (double)std::fabs(base[v])); }
+    double cos8 = e7::cosine(base.data(), q8.data(), nV), cos4 = e7::cosine(base.data(), q4.data(), nV);
+    printf("  [kv] split-K+16-token pages max|diff| = %.2e; cos(F16,Q8) = %.6f, cos(F16,Q4) = %.6f; KV bytes/token F16=%zu Q8=%zu Q4=%zu\n",
+           d_split, cos8, cos4, tok_f16, tok_q8, tok_q4);
+    EXPECT_TRUE(d_split <= 1e-4 * sc + 1e-5);
+    EXPECT_TRUE(cos8 > 0.999);
+    EXPECT_TRUE(cos4 > 0.98);
+    EXPECT_EQ(e7::argmax_n(q8.data(), nV), e7::argmax_n(base.data(), nV));
+    EXPECT_EQ(tok_f16, (size_t)1024);
+    EXPECT_EQ(tok_q8, (size_t)(2 * 2 * 2 * 2 * 34)); // 2 Q8_0 blocks per 64-dim row
+    EXPECT_EQ(tok_q4, (size_t)(2 * 2 * 2 * 2 * 18)); // 2 Q4_0 blocks per 64-dim row
+    EXPECT_EQ(alloc_f16, (size_t)5 * 256 * tok_f16); // 1100 positions -> 5 pages of 256 (lazy, not 128K)
+    EXPECT_EQ(alloc_q4, (size_t)5 * 256 * tok_q4);
+    std::remove(path.c_str());
+}
+
+static void test_generic_tokenizer_templates_and_unsupported_archs() {
+    using ink::Tokenizer;
+    const std::string bar = "\xEF\xBD\x9C";
+    auto load_tok = [](const std::string& path, Tokenizer& tok, ink::ModelFamilyInfo& fam) {
+        ink::gguf::GgufFile g;
+        g.open(path);
+        fam = ink::detect_from_gguf(g);
+        ink::configure_tokenizer_from_gguf(g, fam, tok, true);
+    };
+    auto user_req = [](const std::string& text) {
+        return json::parse(std::string(R"({"messages":[{"role":"system","content":"sys"},{"role":"user","content":")") + text + "\"}]}");
+    };
+    {
+        e7::TinySpec s; s.arch = "qwen3"; s.qk_norm = true; s.bias = false;
+        std::string p = e7::tmp_path("tok_q3.gguf");
+        e7::build_tiny_gguf(s, p);
+        Tokenizer tok; ink::ModelFamilyInfo fam;
+        load_tok(p, tok, fam);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::ChatML);
+        EXPECT_EQ(tok.chatml_think_mode, 1);
+        EXPECT_EQ(tok.eos_id, 257);      // <|im_end|>
+        EXPECT_EQ(tok.eos_alt_id, 258);  // <|endoftext|>
+        EXPECT_EQ(tok.thinking_id, 259);
+        EXPECT_TRUE(tok.uses_think_tags());
+        auto ids = tok.encode("hello");
+        EXPECT_EQ(ids.front(), (int32_t)261); // "he" merge
+        EXPECT_EQ(tok.decode(ids), std::string("hello"));
+        auto chat = tok.encode_chat(user_req("hi"));
+        EXPECT_EQ(chat.front(), (int32_t)256);   // <|im_start|>
+        EXPECT_TRUE(std::count(chat.begin(), chat.end(), 257) == 2);
+        EXPECT_TRUE(!tok.prompt_opens_thinking(chat)); // Qwen3: the model opens <think> itself
+        std::remove(p.c_str());
+    }
+    {
+        e7::TinySpec s; s.arch = "qwen2"; s.template_kind = "r1";
+        std::string p = e7::tmp_path("tok_r1.gguf");
+        e7::build_tiny_gguf(s, p);
+        Tokenizer tok; ink::ModelFamilyInfo fam;
+        load_tok(p, tok, fam);
+        EXPECT_TRUE(fam.family == ink::ModelFamily::DeepSeekDistill);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::DeepSeekR1);
+        EXPECT_EQ(tok.bos_id, 261);
+        EXPECT_EQ(tok.eos_id, 262);
+        auto chat = tok.encode_chat(user_req("hi"));
+        EXPECT_EQ(chat.front(), (int32_t)261);
+        EXPECT_TRUE(std::find(chat.begin(), chat.end(), 263) != chat.end()); // <｜User｜>
+        EXPECT_TRUE(tok.prompt_opens_thinking(chat)); // ...<｜Assistant｜><think>\n
+        // The generic engine runs it end to end: greedy decode returns in-vocab ids.
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(p, 1024, 32, 1);
+        EXPECT_TRUE(m.cfg.family == ink::ModelFamily::DeepSeekDistill);
+        int pos = 0;
+        int32_t nt = 0;
+        while (pos < (int)chat.size()) {
+            int n = std::min(m.max_batch_tokens, (int)chat.size() - pos);
+            nt = m.forward_and_greedy(chat.data() + pos, n, pos);
+            pos += n;
+        }
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_TRUE(nt >= 0 && nt < m.cfg.n_vocab_tokens);
+            nt = m.forward_and_greedy(&nt, 1, pos++);
+        }
+        std::remove(p.c_str());
+    }
+    {
+        e7::TinySpec s; s.arch = "llama"; s.bias = false; s.template_kind = "llama3";
+        std::string p = e7::tmp_path("tok_l3.gguf");
+        e7::build_tiny_gguf(s, p);
+        Tokenizer tok; ink::ModelFamilyInfo fam;
+        load_tok(p, tok, fam);
+        EXPECT_TRUE(tok.chat_template == Tokenizer::ChatTemplate::Llama3);
+        EXPECT_EQ(tok.bos_id, 256);
+        EXPECT_EQ(tok.eos_id, 259);
+        EXPECT_TRUE(!tok.uses_think_tags());
+        auto chat = tok.encode_chat(user_req("hi"));
+        EXPECT_EQ(chat.front(), (int32_t)256);
+        std::remove(p.c_str());
+    }
+    // Architectures the generic engine refuses with a clear message (no silent garbage).
+    struct Bad { std::string arch, key, needle; };
+    const Bad bads[] = {
+        {"qwen35", "qwen35.ssm.inner_size", "DeltaNet"},
+        {"qwen3moe", "", "MoE"},
+        {"deepseek2", "deepseek2.attention.kv_lora_rank", "MLA"},
+        {"gpt2", "", "unsupported"},
+    };
+    for (const auto& b : bads) {
+        e7::TinySpec s; s.arch = b.arch; s.bias = false; s.extra_key = b.key;
+        std::string p = e7::tmp_path("bad_" + b.arch + ".gguf");
+        e7::build_tiny_gguf(s, p);
+        std::string msg;
+        try {
+            ink::GenericTransformerModel m;
+            m.quiet = true;
+            m.load(p, 1024, 32, 1);
+        } catch (const std::exception& e) {
+            msg = e.what();
+        }
+        if (msg.find(b.needle) == std::string::npos) {
+            fprintf(stderr, "  arch %s: expected error containing '%s', got '%s'\n", b.arch.c_str(), b.needle.c_str(), msg.c_str());
+            EXPECT_TRUE(false);
+        }
+        std::remove(p.c_str());
+    }
+    // RoPE scaling tables: linear divides every frequency; YaRN keeps high-frequency dims, interpolates low ones.
+    ink::GenericConfig c;
+    c.rope_dim = 128; c.rope_theta = 1e6f; c.context_length = 131072; c.rope_orig_ctx = 32768;
+    ink::RopeTable plain, lin, yarn;
+    plain.build(c, nullptr);
+    c.rope_scaling_type = "linear"; c.rope_scaling_factor = 4.0f;
+    lin.build(c, nullptr);
+    c.rope_scaling_type = "yarn";
+    yarn.build(c, nullptr);
+    EXPECT_TRUE(std::fabs(plain.inv_freq[0] - 1.0f) < 1e-7f && plain.mscale == 1.0f);
+    EXPECT_TRUE(std::fabs(lin.inv_freq[10] - plain.inv_freq[10] / 4.0f) < 1e-9f);
+    EXPECT_TRUE(std::fabs(yarn.inv_freq[0] - plain.inv_freq[0]) < 1e-7f);        // extrapolated (fast dims)
+    EXPECT_TRUE(std::fabs(yarn.inv_freq[63] - plain.inv_freq[63] / 4.0f) < 1e-12f); // interpolated (slow dims)
+    EXPECT_TRUE(std::fabs(yarn.mscale - (1.0f + 0.1f * std::log(4.0f))) < 1e-6f);
+    std::vector<float> ff(64, 1.0f);
+    ff[63] = 8.0f; // llama3-style rope_freqs factor
+    c.rope_scaling_type = "";
+    ink::RopeTable l3;
+    l3.build(c, &ff);
+    EXPECT_TRUE(std::fabs(l3.inv_freq[63] - plain.inv_freq[63] / 8.0f) < 1e-12f && l3.inv_freq[1] == plain.inv_freq[1]);
+}
+
+static void test_gguf_real_qwen35_header_if_present() {
+    const std::string path = "/home/pin/projects/llm/models/qwen35-4b/Qwen3.5-4B-Q5_K_M.gguf";
+    if (access(path.c_str(), R_OK) != 0) {
+        printf("  (skipped: %s not readable)\n", path.c_str());
+        return;
+    }
+    using namespace ink::gguf;
+    GgufFile g;
+    g.open(path);
+    EXPECT_EQ(g.version(), 3u);
+    EXPECT_EQ(g.arch(), std::string("qwen35"));
+    EXPECT_EQ(g.arch_int("block_count"), (int64_t)32);
+    EXPECT_EQ(g.arch_int("embedding_length"), (int64_t)2560);
+    EXPECT_EQ(g.arch_int("attention.head_count_kv"), (int64_t)4);
+    EXPECT_EQ(g.tensors().size(), (size_t)426);
+    size_t total = 0;
+    for (const auto& t : g.tensors()) {
+        EXPECT_TRUE(t.data != nullptr && t.offset % g.alignment() == 0);
+        EXPECT_TRUE(g.data_offset() + t.offset + t.nbytes <= g.file_size());
+        total += t.nbytes;
+    }
+    EXPECT_TRUE(total > g.file_size() * 9 / 10 && total <= g.file_size());
+    const GgufTensor* emb = g.tensor("token_embd.weight");
+    EXPECT_TRUE(emb && emb->type == GGML_Q6_K && emb->ne[0] == 2560 && emb->ne[1] == 248320);
+    const GgufTensor* q = g.tensor("blk.3.attn_q.weight");
+    EXPECT_TRUE(q && q->type == GGML_Q5_K && q->ne[1] == 8192);
+    // Fused dot == dot of the dequantized row on real Q5_K / Q6_K data.
+    std::vector<float> x(2560), deq(2560);
+    std::mt19937 rng(3);
+    std::normal_distribution<float> nd(0, 1);
+    for (auto& v : x) v = nd(rng);
+    for (const GgufTensor* t : {emb, q}) {
+        for (int64_t r : {(int64_t)0, (int64_t)1234, t->ne[1] - 1}) {
+            const uint8_t* row = t->data + (size_t)r * t->row_size();
+            dequant_row(t->type, row, deq.data(), 2560);
+            double ref = 0, mag = 0;
+            for (int k = 0; k < 2560; ++k) { ref += (double)deq[(size_t)k] * x[(size_t)k]; mag += std::fabs((double)deq[(size_t)k] * x[(size_t)k]); }
+            EXPECT_TRUE(std::isfinite(ref));
+            EXPECT_TRUE(std::fabs(vec_dot(t->type, row, x.data(), 2560) - ref) <= 1e-5 * mag + 1e-6);
+        }
+    }
+    auto fam = ink::detect_from_gguf(g);
+    EXPECT_TRUE(fam.family == ink::ModelFamily::QwenDense && fam.hybrid_linear_attention && !fam.runnable_generic);
+    EXPECT_EQ(fam.context_length, (int64_t)262144);
+    // Real 248K-token byte-level BPE tokenizer from GGUF metadata.
+    ink::Tokenizer tok;
+    ink::configure_tokenizer_from_gguf(g, fam, tok, true);
+    EXPECT_TRUE(tok.chat_template == ink::Tokenizer::ChatTemplate::ChatML && tok.chatml_think_mode == 2);
+    EXPECT_EQ(tok.eos_id, 248046);
+    const std::string text = "Hello, world! Olá, mundo — 128K context.";
+    auto ids = tok.encode(text);
+    EXPECT_TRUE(ids.size() > 4 && ids.size() < text.size());
+    EXPECT_EQ(tok.decode(ids), text);
+    printf("  [qwen3.5-4b] %zu tensors, %.2f GB, tokenizer %zu ids for %zu bytes, family=%s (%s)\n", g.tensors().size(),
+           g.file_size() / 1e9, ids.size(), text.size(), ink::model_family_name(fam.family), fam.note.c_str());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -3320,6 +4320,11 @@ int main() {
     run_test("test_qwen4_config_and_chatml", test_qwen4_config_and_chatml);
     run_test("test_qwen4_xml_tool_call_and_multiturn", test_qwen4_xml_tool_call_and_multiturn);
     run_test("test_utf8_stream_prefix_buffering", test_utf8_stream_prefix_buffering);
+    run_test("test_model_family_detection", test_model_family_detection);
+    run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
+    run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
+    run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
+    run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

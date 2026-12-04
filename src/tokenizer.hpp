@@ -162,8 +162,14 @@ class Tokenizer {
     }
 
 public:
-    enum class ChatTemplate { Inkling, Qwen4 };
+    // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
+    // Llama3: <|start_header_id|>...<|eot_id|>.
+    enum class ChatTemplate { Inkling, Qwen4, ChatML, DeepSeekR1, Llama3 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
+    // ChatML thinking style: 0 = none (Qwen2/2.5), 1 = Qwen3 (model opens <think>), 2 = Qwen3.5 (prompt opens <think>)
+    int chatml_think_mode = 0;
+    int32_t bos_id = -1;      // prepended by DeepSeekR1 / Llama3 templates when >= 0
+    std::string bos_text;     // textual BOS special token for those templates
 
     int32_t eos_id = 200006;         // <|content_model_end_sampling|> (or <|im_end|> for Qwen4)
     int32_t eos_alt_id = -1;         // <|endoftext|> for Qwen4
@@ -180,16 +186,71 @@ public:
         return id == eos_id || (eos_alt_id >= 0 && id == eos_alt_id);
     }
 
+    // Templates whose assistant turns use <think>...</think> and <tool_call> tags (stream parser mode).
+    bool uses_think_tags() const {
+        return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
+               chat_template == ChatTemplate::DeepSeekR1;
+    }
+
+    // True when the rendered prompt leaves a <think> block open (generation starts inside reasoning).
+    bool prompt_opens_thinking(const std::vector<int32_t>& ids) const {
+        if (ids.empty() || thinking_id < 0) return false;
+        if (ids.back() == thinking_id) return true;
+        if (ids.size() >= 2 && ids[ids.size() - 2] == thinking_id) {
+            std::string tail = decode_token(ids.back(), false);
+            return !tail.empty() && tail.find_first_not_of(" \t\r\n") == std::string::npos;
+        }
+        return false;
+    }
+
+    int32_t find_special_or_vocab(const std::string& s, int32_t fallback) const {
+        for (const auto& sp : special_tokens_) {
+            if (sp.first == s) return sp.second;
+        }
+        auto it = vocab_.find(s);
+        if (it != vocab_.end()) return it->second;
+        return fallback;
+    }
+
     void set_chat_template(ChatTemplate tpl) {
         chat_template = tpl;
+        if (tpl == ChatTemplate::ChatML || tpl == ChatTemplate::DeepSeekR1 || tpl == ChatTemplate::Llama3) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) { return find_special_or_vocab(s, fallback); };
+            content_text_id = -1;
+            message_model_id = -1;
+            image_token_id = -1;
+            thinking_id = find_sp("<think>", -1);
+            thinking_end_id = find_sp("</think>", -1);
+            invoke_tool_id = find_sp("<tool_call>", -1);
+            tool_call_end_id = find_sp("</tool_call>", -1);
+            if (tpl == ChatTemplate::ChatML) {
+                eos_id = find_sp("<|im_end|>", eos_id);
+                eos_alt_id = find_sp("<|endoftext|>", -1);
+                bos_id = -1;
+                bos_text.clear();
+            } else if (tpl == ChatTemplate::DeepSeekR1) {
+                const std::string bar = "\xEF\xBD\x9C"; // U+FF5C FULLWIDTH VERTICAL LINE
+                const std::string sp = "\xE2\x96\x81";  // U+2581 LOWER ONE EIGHTH BLOCK
+                bos_text = "<" + bar + "begin" + sp + "of" + sp + "sentence" + bar + ">";
+                bos_id = find_sp(bos_text, -1);
+                if (bos_id < 0) bos_text.clear();
+                eos_id = find_sp("<" + bar + "end" + sp + "of" + sp + "sentence" + bar + ">", eos_id);
+                eos_alt_id = find_sp("<|im_end|>", find_sp("<|eot_id|>", -1));
+            } else {
+                bos_text = "<|begin_of_text|>";
+                bos_id = find_sp(bos_text, -1);
+                if (bos_id < 0) bos_text.clear();
+                eos_id = find_sp("<|eot_id|>", eos_id);
+                eos_alt_id = find_sp("<|end_of_text|>", -1);
+                thinking_id = -1;
+                thinking_end_id = -1;
+            }
+            end_message_id = eos_id;
+            return;
+        }
         if (tpl == ChatTemplate::Qwen4) {
             auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
-                for (const auto& sp : special_tokens_) {
-                    if (sp.first == s) return sp.second;
-                }
-                auto it = vocab_.find(s);
-                if (it != vocab_.end()) return it->second;
-                return fallback;
+                return find_special_or_vocab(s, fallback);
             };
             eos_id = find_sp("<|im_end|>", 248046);
             eos_alt_id = find_sp("<|endoftext|>", 248044);
@@ -252,6 +313,40 @@ public:
         }
         fprintf(stderr, "[warpgrid] Loaded tokenizer: %zu vocab, %zu merges, %zu special tokens\n",
                 vocab_.size(), merges_.size(), special_tokens_.size());
+    }
+
+    // Byte-level BPE from GGUF metadata (tokenizer.ggml.model == "gpt2"): tokens[i] is id i,
+    // token_types (llama.cpp: 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte) marks
+    // control/user-defined tokens as specials; merges are "a b" strings in rank order.
+    void load_from_vocab(const std::vector<std::string>& tokens, const std::vector<double>* token_types,
+                         const std::vector<std::string>& merges, bool quiet = false) {
+        init_byte_table();
+        vocab_.clear();
+        merges_.clear();
+        special_tokens_.clear();
+        special_id_to_str_.clear();
+        vocab_.reserve(tokens.size() * 2);
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const std::string& t = tokens[i];
+            int tt = (token_types && i < token_types->size()) ? (int)(*token_types)[i] : 1;
+            bool special = (tt == 3 || tt == 4);
+            // Without types, treat "<|...|>" style tokens as specials (best effort).
+            if (!token_types && t.size() > 4 && t.compare(0, 2, "<|") == 0 && t.compare(t.size() - 2, 2, "|>") == 0) special = true;
+            if (special && !t.empty()) {
+                special_tokens_.push_back({t, (int32_t)i});
+                special_id_to_str_[(int32_t)i] = t;
+            }
+            vocab_.emplace(t, (int32_t)i);
+        }
+        std::sort(special_tokens_.begin(), special_tokens_.end(),
+                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        id_to_token_ = tokens;
+        merges_.reserve(merges.size() * 2);
+        for (size_t i = 0; i < merges.size(); ++i) merges_.emplace(merges[i], (int32_t)i);
+        if (!quiet) {
+            fprintf(stderr, "[warpgrid] Loaded GGUF tokenizer: %zu vocab, %zu merges, %zu special tokens\n",
+                    vocab_.size(), merges_.size(), special_tokens_.size());
+        }
     }
 
     void encode_into(const std::string& text, std::vector<int32_t>& ids, bool allow_special = true) const {
@@ -645,10 +740,175 @@ public:
         return segs;
     }
 
+    static std::string chat_extract_text(const json::Value& v) {
+        if (v.is_string()) return v.as_str();
+        std::string out;
+        if (v.is_array()) {
+            for (const auto& p : v.arr) {
+                if (p.is_string()) out += p.as_str();
+                else if (p.is_object() && p.contains("text") && p["text"].is_string()) out += p["text"].as_str();
+            }
+        }
+        return out;
+    }
+
+    // Thinking switch shared by the generic templates: reasoning_effort none/off or enable_thinking=false.
+    static bool chat_thinking_enabled(const json::Value& req) {
+        bool on = true;
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            const std::string& re = req["reasoning_effort"].as_str();
+            if (re == "none" || re == "off") on = false;
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("enable_thinking")) on = ctk["enable_thinking"].as_bool(true);
+        }
+        return on;
+    }
+
+    // Qwen2/2.5/3/3.5 ChatML. think_mode: 0 none, 1 Qwen3 (empty think block when disabled),
+    // 2 Qwen3.5 (prompt opens "<think>\n" when enabled).
+    static std::vector<ChatSegment> render_chatml_segments(const json::Value& req, int think_mode) {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const auto& msgs = req["messages"];
+        bool has_tools = req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty();
+        size_t first = 0;
+        std::string sys;
+        if (!msgs.arr.empty() && msgs.arr[0]["role"].is_string() &&
+            (msgs.arr[0]["role"].as_str() == "system" || msgs.arr[0]["role"].as_str() == "developer")) {
+            sys = chat_extract_text(msgs.arr[0]["content"]);
+            first = 1;
+        }
+        if (!sys.empty() || has_tools) {
+            sp("<|im_start|>system\n");
+            lit(sys);
+            if (has_tools) {
+                lit(std::string(sys.empty() ? "" : "\n\n") +
+                    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+                for (const auto& t : req["tools"].arr) lit("\n" + json::dump(t));
+                lit("\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+                    "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
+                    "\"arguments\": <args-json-object>}\n</tool_call>");
+            }
+            sp("<|im_end|>\n");
+        }
+        for (size_t mi = first; mi < msgs.arr.size(); ++mi) {
+            const auto& m = msgs.arr[mi];
+            std::string role = m["role"].as_str();
+            if (role == "developer") role = "system";
+            std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+            if (role == "system" || role == "user") {
+                sp("<|im_start|>" + role + "\n");
+                lit(content);
+                sp("<|im_end|>\n");
+            } else if (role == "assistant") {
+                sp("<|im_start|>assistant\n");
+                lit(content);
+                if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                    for (const auto& tc : m["tool_calls"].arr) {
+                        const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                        if (!fn.contains("name") || !fn["name"].is_string()) continue;
+                        std::string args = "{}";
+                        if (fn.contains("arguments")) {
+                            args = fn["arguments"].is_string() ? fn["arguments"].as_str() : json::dump(fn["arguments"]);
+                        }
+                        lit("\n");
+                        sp("<tool_call>");
+                        lit("\n{\"name\": " + json::escape_str(fn["name"].as_str()) + ", \"arguments\": " + args + "}\n");
+                        sp("</tool_call>");
+                    }
+                }
+                sp("<|im_end|>\n");
+            } else if (role == "tool") {
+                bool prev_tool = (mi > first && msgs.arr[mi - 1]["role"].as_str() == "tool");
+                bool next_tool = (mi + 1 < msgs.arr.size() && msgs.arr[mi + 1]["role"].as_str() == "tool");
+                if (!prev_tool) sp("<|im_start|>user");
+                lit("\n");
+                sp("<tool_response>");
+                lit("\n" + content + "\n");
+                sp("</tool_response>");
+                if (!next_tool) sp("<|im_end|>\n");
+            }
+        }
+        sp("<|im_start|>assistant\n");
+        bool think = chat_thinking_enabled(req);
+        if (think_mode == 2) {
+            if (think) { sp("<think>"); lit("\n"); }
+            else { sp("<think>"); lit("\n\n"); sp("</think>"); lit("\n\n"); }
+        } else if (think_mode == 1 && !think) {
+            sp("<think>"); lit("\n\n"); sp("</think>"); lit("\n\n");
+        }
+        return segs;
+    }
+
+    // DeepSeek-R1 / R1-Distill: {bos}{system}<｜User｜>u<｜Assistant｜>a<｜end▁of▁sentence｜>...<｜Assistant｜><think>\n
+    std::vector<ChatSegment> render_deepseek_r1_segments(const json::Value& req) const {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        const std::string bar = "\xEF\xBD\x9C", us = "\xE2\x96\x81";
+        const std::string user_tag = "<" + bar + "User" + bar + ">";
+        const std::string asst_tag = "<" + bar + "Assistant" + bar + ">";
+        const std::string eos_tag = "<" + bar + "end" + us + "of" + us + "sentence" + bar + ">";
+        sp(bos_text);
+        const auto& msgs = req["messages"];
+        for (const auto& m : msgs.arr) {
+            std::string role = m["role"].as_str();
+            if (role == "system" || role == "developer") lit(chat_extract_text(m["content"]));
+        }
+        for (const auto& m : msgs.arr) {
+            std::string role = m["role"].as_str();
+            std::string content = m.contains("content") ? chat_extract_text(m["content"]) : "";
+            if (role == "user" || role == "tool") {
+                sp(user_tag);
+                lit(content);
+            } else if (role == "assistant") {
+                // R1 drops prior reasoning from history (strip anything up to </think>).
+                size_t te = content.find("</think>");
+                if (te != std::string::npos) content = content.substr(te + 8);
+                sp(asst_tag);
+                lit(content);
+                sp(eos_tag);
+            }
+        }
+        sp(asst_tag);
+        if (chat_thinking_enabled(req)) { sp("<think>"); lit("\n"); }
+        else { sp("<think>"); lit("\n\n"); sp("</think>"); lit("\n\n"); }
+        return segs;
+    }
+
+    // Llama 3.x: <|begin_of_text|><|start_header_id|>role<|end_header_id|>\n\ncontent<|eot_id|>...
+    std::vector<ChatSegment> render_llama3_segments(const json::Value& req) const {
+        std::vector<ChatSegment> segs;
+        auto sp = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, true}); };
+        auto lit = [&](const std::string& s) { if (!s.empty()) segs.push_back({s, false}); };
+        sp(bos_text);
+        for (const auto& m : req["messages"].arr) {
+            std::string role = m["role"].as_str();
+            if (role == "developer") role = "system";
+            if (role == "tool") role = "ipython";
+            sp("<|start_header_id|>");
+            lit(role);
+            sp("<|end_header_id|>");
+            lit("\n\n" + (m.contains("content") ? chat_extract_text(m["content"]) : std::string()));
+            sp("<|eot_id|>");
+        }
+        sp("<|start_header_id|>");
+        lit("assistant");
+        sp("<|end_header_id|>");
+        lit("\n\n");
+        return segs;
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
-        const auto segs = (chat_template == ChatTemplate::Qwen4)
-            ? render_qwen4_chat_segments(req)
+        const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req)
+            : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
+            : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
+            : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)
             : render_chat_segments(req, image_token_counts);
         for (const auto& seg : segs) {
             encode_into(seg.text, ids, seg.allow_special);
