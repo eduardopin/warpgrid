@@ -5682,6 +5682,31 @@ static void test_q3_q2_and_single_expert_cuda_vs_cpu_golden() {
     cudaFree(d_w2_lo); cudaFree(d_w2_hi); cudaFree(d_w2_sc); cudaFree(d_w2_mn);
 }
 
+static void test_tier_lfu_aged_lru_phase_change() {
+    const int slots = 2;
+    EXPECT_TRUE(ink::TierLfuAgedLruPolicy::decay_period(slots) == 256u);
+
+    std::vector<uint32_t> hits = {64u, 8u};
+    std::vector<uint64_t> scores = {64u, 8u};
+    std::vector<uint64_t> last_steps = {250u, 255u};
+    auto select = [&](uint64_t candidate_score, uint64_t now) {
+        return ink::TierLfuAgedLruPolicy::select_slot(
+            slots, candidate_score, now,
+            [](int) { return true; },
+            [&](int s) { return scores[(size_t)s]; },
+            [&](int s) { return last_steps[(size_t)s]; });
+    };
+
+    // A new phase cannot immediately displace the still-frequent old working set.
+    EXPECT_TRUE(select(4u, 256u) == -1);
+
+    // After periodic aging, the once-hot but now-old entry becomes the eviction victim.
+    for (int i = 0; i < 6; ++i) ink::TierLfuAgedLruPolicy::decay(hits);
+    for (int i = 0; i < slots; ++i) scores[(size_t)i] = std::max<uint64_t>(1u, hits[(size_t)i]);
+    EXPECT_TRUE(hits[0] == 1u && hits[1] == 0u);
+    EXPECT_TRUE(select(4u, 6u * 256u) == 0);
+}
+
 static void test_moe_tier_manager_3tier_parity() {
     // Build a synthetic 2-layer Q3_G64 safetensors checkpoint on disk and run MoeTierManager
     // exercising ALL 3 tiers: VRAM slot hits + overlapped CPU AVX2 misses + async PCIe streaming + bounded RAM LRU!
@@ -5752,16 +5777,20 @@ static void test_moe_tier_manager_3tier_parity() {
     cublasCreate(&cublas);
     cublasSetStream(cublas, stream);
 
-    // Constrain VRAM pool via vram_budget_gb so only a subset of experts fit in VRAM,
-    // and set cpu_max_m_override = 1 so M=1 runs on CPU AVX2 and M>=2 streams over PCIe!
+    // Constrain VRAM so only a subset fits, bound RAM to force Tier-3 paging, and stream
+    // every miss so the test covers both pinned DMA and mapped-host UVA for cold M=1.
     size_t free_m = 0, total_m = 0;
     CHECK_CUDA_TEST(cudaMemGetInfo(&free_m, &total_m));
     double used_gb = (double)(total_m - free_m) / (1024.0 * 1024.0 * 1024.0);
     // Allow ~2 experts in VRAM pool (each synthetic expert is ~44 KB)
     ink::MoeTierManager tm;
+    tm.set_uva_zerocopy(true);
     tm.register_layers(&st, num_layers, E, D, inter, K, T, gate_cap, up_cap, 1, 2, 3);
-    tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 1, stream); // forces VRAM + CPU + PCIe + bounded RAM LRU!
+    tm.finalize_allocations(used_gb + 0.00012, 0.00020, 4, 0, stream);
     EXPECT_TRUE(tm.active());
+    EXPECT_TRUE(tm.bounded_ram_mode());
+    EXPECT_TRUE(tm.ram_pool_is_pinned());
+    EXPECT_TRUE(tm.uva_zerocopy_available());
 
     std::vector<__nv_bfloat16> h_x((size_t)T * D);
     for (auto& v : h_x) v = __float2bfloat16(xdist(rng));
@@ -5829,14 +5858,17 @@ static void test_moe_tier_manager_3tier_parity() {
         }
         float max_err = 0.0f;
         for (int i = 0; i < T * D; ++i) {
-            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - ref[i]));
+            const float cpu_bf16 = __bfloat162float(__float2bfloat16(ref[i]));
+            max_err = std::max(max_err, std::fabs(__bfloat162float(got[i]) - cpu_bf16));
         }
-        EXPECT_TRUE(max_err < 0.05f);
+        EXPECT_TRUE(max_err < 1e-3f);
     }
 
-    // Verify all 3 execution paths were exercised (VRAM hits or misses across CPU + PCIe)
+    // Verify resident VRAM, direct pinned DMA, and cold mapped-host zero-copy all ran.
     EXPECT_TRUE(tm.stats().total_expert_calls == 8);
-    EXPECT_TRUE(tm.stats().cpu_executions >= 1 || tm.stats().pcie_streams >= 1);
+    EXPECT_TRUE(tm.stats().vram_hits >= 1);
+    EXPECT_TRUE(tm.stats().ram_pinned_dmas >= 1);
+    EXPECT_TRUE(tm.stats().ram_uva_zerocopy >= 1);
 
     cudaFree(d_x); cudaFree(d_out); cudaFree(d_ids); cudaFree(d_wts);
     cudaFree(d_etok); cudaFree(d_egam); cudaFree(d_act); cudaFree(d_of32);
@@ -6077,6 +6109,7 @@ int main() {
     run_test("test_batched_fp8_attn_overlay_and_nvfp4_grid_parity", test_batched_fp8_attn_overlay_and_nvfp4_grid_parity);
     run_test("test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head", test_spark_architectural_trio_inline_rel_k256_moe_and_df2_head);
     run_test("test_q3_q2_and_single_expert_cuda_vs_cpu_golden", test_q3_q2_and_single_expert_cuda_vs_cpu_golden);
+    run_test("test_tier_lfu_aged_lru_phase_change", test_tier_lfu_aged_lru_phase_change);
     run_test("test_moe_tier_manager_3tier_parity", test_moe_tier_manager_3tier_parity);
     run_test("test_shared_prefix_cascade_attention_parity", test_shared_prefix_cascade_attention_parity);
     printf("CUDA DFlash2 tests: %d passed, %d skipped, %d failed\n", g_passed, g_skipped, g_failed);
