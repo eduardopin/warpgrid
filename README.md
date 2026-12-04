@@ -283,3 +283,9 @@ Optional authentication: pass `--api-key <key>` or set `WARPGRID_API_KEY=<key>` 
 ## License
 
 MIT
+
+
+## Community Benchmarks
+
+See [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md) for verified consumer GPU (6 GB NVIDIA), integrated GPU (Intel ANV Vulkan), and CPU 128K benchmarks and submission guidelines.
+
