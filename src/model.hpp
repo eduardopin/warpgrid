@@ -143,6 +143,19 @@ struct VisitCache {
     __nv_bfloat16* v_conv_prefill_snap = nullptr;    // [max_slots, 3, 1024]
     __nv_bfloat16* attn_conv_prefill_snap = nullptr; // [max_slots, 3, 2304]
     __nv_bfloat16* mlp_conv_prefill_snap = nullptr;  // [max_slots, 3, 2304]
+
+    // Pinned host-RAM tier of the same arrays for snapshot ids >= snapshots_in_vram
+    // (single-slot --low-mem: snapshot 1 lives here so VRAM stays identical).
+    __nv_bfloat16* local_k_prefill_snap_h = nullptr;
+    __nv_bfloat16* local_v_prefill_snap_h = nullptr;
+    uint8_t* local_k_prefill_snap_fp8_h = nullptr;
+    uint8_t* local_v_prefill_snap_fp8_h = nullptr;
+    float* local_k_sc_prefill_snap_h = nullptr;
+    float* local_v_sc_prefill_snap_h = nullptr;
+    __nv_bfloat16* k_conv_prefill_snap_h = nullptr;
+    __nv_bfloat16* v_conv_prefill_snap_h = nullptr;
+    __nv_bfloat16* attn_conv_prefill_snap_h = nullptr;
+    __nv_bfloat16* mlp_conv_prefill_snap_h = nullptr;
 };
 
 class Inkling2Model {
@@ -193,6 +206,8 @@ public:
 
     // Extra GPU allocations owned by model
     std::vector<void*> extra_allocs;
+    // Pinned host arena backing the host tier of prefix-cache boundary snapshots (cudaFreeHost).
+    void* snap_host_arena = nullptr;
 
     static constexpr int kMoeStreams = 8;
     cudaStream_t moe_streams[kMoeStreams] = {};
@@ -222,6 +237,7 @@ public:
     int max_blocks_per_seq = 0;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    int snapshots_in_vram = 0;               // ids >= snapshots_in_vram live in pinned host RAM
 
     int32_t* d_tokens = nullptr;
     int32_t* d_pos = nullptr;                // [1] device pos for CUDA graph decode

@@ -28,6 +28,16 @@
 
 namespace ink {
 
+// Median of `n` timing samples (n >= 1; the input is not modified). Used by the hybrid-MoE startup
+// calibration so a single cold page-fault / NVMe spike cannot skew the CPU-vs-PCIe crossover.
+inline double calibration_median(const double* samples, int n) {
+    if (samples == nullptr || n <= 0) return 0.0;
+    std::vector<double> v(samples, samples + n);
+    std::sort(v.begin(), v.end());
+    const int mid = n / 2;
+    return (n % 2) ? v[mid] : 0.5 * (v[mid - 1] + v[mid]);
+}
+
 enum class MoeQuantKind : uint8_t {
     NVFP4 = 0,
     MXFP8 = 1,

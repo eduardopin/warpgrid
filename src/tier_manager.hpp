@@ -789,6 +789,7 @@ public:
                     ram_pool_pinned_ = nullptr;
                     cudaGetLastError();
                     ram_pool_.resize(total_ram_bytes);
+                    warpgrid_advise_hugepage(ram_pool_.data(), ram_pool_.size());  // pageable fallback: THP
                 } else {
                     int device = 0;
                     int can_map = 0;
@@ -883,28 +884,44 @@ public:
 
         // Measure CPU 1-expert at M=1 across distinct experts (busting L3 cache to measure true DRAM bandwidth!)
         // and M=4 (warmed to exclude cold mmap page faults and first thread wakeup).
-        std::vector<uint8_t> fb;
-        const int n_cal = std::min(E_, 16);
+        // Robustness: resolve every expert view BEFORE any timer starts (get_cpu_expert_view can page in
+        // cold NVMe/mmap data or fill a RAM-LRU slot), warm each expert once, then take kM1Samples timed
+        // samples of kM1PerSample distinct experts and use the MEDIAN. A single page-fault spike used to
+        // inflate the plain mean (0.709 ms vs 0.215 ms) and pin cpu_pcie_threshold_=1 for the whole run.
+        constexpr int kM1Samples = 5;
+        constexpr int kM1PerSample = 3;
+        int n_cal = std::min(E_, 16);
+        if (bounded_ram_mode_ && num_ram_slots_ > 0) n_cal = std::min(n_cal, num_ram_slots_);  // no LRU slot reuse
+        // No zero-copy view (no mmap tensor_ptr and no RAM-LRU slot): each expert view would need its own
+        // packed copy (total_bytes each), a 16x temporary RAM spike. Calibrate on one reused buffer instead.
+        const bool view_needs_copy = bounded_ram_mode_ ? (num_ram_slots_ <= 0) : (layers_[0].p_w13_a == nullptr);
+        if (view_needs_copy) n_cal = std::min(n_cal, 1);
+        std::vector<std::vector<uint8_t>> fbs((size_t)n_cal);  // one buffer per expert: views must not alias
+        std::vector<ExpertWeightView> cal_views((size_t)n_cal);
+        for (int e = 0; e < n_cal; ++e) cal_views[(size_t)e] = get_cpu_expert_view(0, e, fbs[(size_t)e]);
         for (int e = 0; e < n_cal; ++e) {
-            ExpertWeightView vw_w = get_cpu_expert_view(0, e, fb);
-            cpu_exec_->run_single_expert(vw_w, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+            cpu_exec_->run_single_expert(cal_views[(size_t)e], h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
         }
-        auto c0 = std::chrono::steady_clock::now();
-        for (int e = 0; e < n_cal; ++e) {
-            ExpertWeightView vw_m = get_cpu_expert_view(0, e, fb);
-            cpu_exec_->run_single_expert(vw_m, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+        double m1_samples[kM1Samples];
+        int next_e = 0;  // round-robin from the least recently touched expert (keeps the L3 cold)
+        for (int r = 0; r < kM1Samples; ++r) {
+            auto c0 = std::chrono::steady_clock::now();
+            for (int j = 0; j < kM1PerSample; ++j) {
+                cpu_exec_->run_single_expert(cal_views[(size_t)next_e], h_x_bf16_, tids, gams, h_cpu_out_fp32_, 1, D_, inter_, gate_cap_, up_cap_);
+                next_e = (next_e + 1) % n_cal;
+            }
+            m1_samples[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count() / (double)kM1PerSample;
         }
-        double cpu_m1_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count() / (double)n_cal;
+        double cpu_m1_ms = calibration_median(m1_samples, kM1Samples);
 
-        ExpertWeightView vw = get_cpu_expert_view(0, 0, fb);
+        const ExpertWeightView& vw = cal_views[0];
         double m4_samples[3];
         for (int r = 0; r < 3; ++r) {
             auto c1 = std::chrono::steady_clock::now();
             cpu_exec_->run_single_expert(vw, h_x_bf16_, tids, gams, h_cpu_out_fp32_, 4, D_, inter_, gate_cap_, up_cap_);
             m4_samples[r] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c1).count();
         }
-        std::sort(m4_samples, m4_samples + 3);
-        double cpu_m4_ms = m4_samples[1];
+        double cpu_m4_ms = calibration_median(m4_samples, 3);
 
         cal_h2d_ms_ = h2d_ms;
         cal_cpu_m1_ms_ = cpu_m1_ms;
