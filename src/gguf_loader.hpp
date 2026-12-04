@@ -644,21 +644,86 @@ inline float f16_scale(const uint8_t* p) {
 #endif
 }
 
+// Rare path of the activation quantizer, shared by the scalar and AVX2 paths so every ISA sees the same
+// bytes: a block with any NaN / +-Inf element, or with amax so small that 127 / amax overflows. Nothing
+// non-finite is ever converted to int. Non-finite block -> q = 0, s = 0, d = NaN: the NaN reaches every
+// dot product that reads the block (d multiplies the block's integer sum), identically on scalar / AVX2 /
+// AVX-VNNI. Tiny finite block -> round-half-even(x / amax * 127), clamped to [-127, 127].
+inline void quantize_act_block_q8_special(const float* x, int8_t* q, float* d, float* s) {
+    bool finite = true;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = std::fabs(x[j]);
+        finite = finite && a <= std::numeric_limits<float>::max(); // false for NaN and Inf
+        amax = std::max(amax, a);
+    }
+    if (!finite) {
+        std::memset(q, 0, 32);
+        *d = std::numeric_limits<float>::quiet_NaN();
+        *s = 0.0f;
+        return;
+    }
+    int isum = 0;
+    for (int j = 0; j < 32; ++j) {
+        const int v = amax > 0.0f ? std::clamp((int)std::nearbyint(x[j] / amax * 127.0f), -127, 127) : 0;
+        q[j] = (int8_t)v;
+        isum += v;
+    }
+    *d = amax / 127.0f;
+    *s = *d * (float)isum;
+}
+
+// Portable path for one 32-element block (also the reference the AVX2 path must match byte for byte).
+inline void quantize_act_block_q8_scalar(const float* x, int8_t* q, float* d, float* s) {
+    bool finite = true;
+    float amax = 0.0f;
+    for (int j = 0; j < 32; ++j) {
+        const float a = std::fabs(x[j]);
+        finite = finite && a <= std::numeric_limits<float>::max();
+        amax = std::max(amax, a);
+    }
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    if (!finite || !(id <= std::numeric_limits<float>::max())) {
+        quantize_act_block_q8_special(x, q, d, s);
+        return;
+    }
+    int isum = 0;
+    for (int j = 0; j < 32; ++j) {
+        const int v = std::clamp((int)std::nearbyint(x[j] * id), -127, 127);
+        q[j] = (int8_t)v;
+        isum += v;
+    }
+    *d = amax / 127.0f;
+    *s = *d * (float)isum;
+}
+
 // Quantize one activation row of K (multiple of 32) floats: d = amax / 127, q = round-half-even(x * 127 / amax).
-// The AVX2 and scalar paths produce identical bytes / scales.
+// The AVX2 and scalar paths produce identical bytes / scales. Finite block with finite 127 / amax: every
+// |x * id| <= 127 * (1 + 2^-23)^2, so the AVX2 conversion lands in [-127, 127] without a clamp. Anything else
+// (NaN / Inf, or a subnormal-scale amax) takes quantize_act_block_q8_special on both paths.
 inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, float* s) {
     for (int64_t b = 0; b < K / 32; ++b, x += 32, q += 32) {
 #if WG_GGUF_AVX2
         const __m256 sign = _mm256_set1_ps(-0.0f);
         const __m256 v0 = _mm256_loadu_ps(x), v1 = _mm256_loadu_ps(x + 8), v2 = _mm256_loadu_ps(x + 16),
                      v3 = _mm256_loadu_ps(x + 24);
-        __m256 mx = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(sign, v0), _mm256_andnot_ps(sign, v1)),
-                                  _mm256_max_ps(_mm256_andnot_ps(sign, v2), _mm256_andnot_ps(sign, v3)));
+        const __m256 a0 = _mm256_andnot_ps(sign, v0), a1 = _mm256_andnot_ps(sign, v1),
+                     a2 = _mm256_andnot_ps(sign, v2), a3 = _mm256_andnot_ps(sign, v3);
+        // maxps drops NaN, so finiteness is checked on its own: |x| > FLT_MAX or unordered (NaN / Inf).
+        const __m256 big = _mm256_set1_ps(std::numeric_limits<float>::max());
+        const __m256 bad = _mm256_or_ps(
+            _mm256_or_ps(_mm256_cmp_ps(a0, big, _CMP_NLE_UQ), _mm256_cmp_ps(a1, big, _CMP_NLE_UQ)),
+            _mm256_or_ps(_mm256_cmp_ps(a2, big, _CMP_NLE_UQ), _mm256_cmp_ps(a3, big, _CMP_NLE_UQ)));
+        __m256 mx = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
         __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
         m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
         m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
         const float amax = _mm_cvtss_f32(m4);
         const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+        if (_mm256_movemask_ps(bad) != 0 || !(id <= std::numeric_limits<float>::max())) {
+            quantize_act_block_q8_special(x, q, d + b, s + b);
+            continue;
+        }
         const __m256 vid = _mm256_set1_ps(id);
         const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, vid)), i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, vid));
         const __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, vid)), i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, vid));
@@ -670,19 +735,11 @@ inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, 
         __m256i p = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
         p = _mm256_permutevar8x32_epi32(p, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), p);
-#else
-        float amax = 0.0f;
-        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[j]));
-        const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
-        int isum = 0;
-        for (int j = 0; j < 32; ++j) {
-            const int v = std::clamp((int)std::nearbyint(x[j] * id), -127, 127);
-            q[j] = (int8_t)v;
-            isum += v;
-        }
-#endif
         d[b] = amax / 127.0f;
         s[b] = d[b] * (float)isum;
+#else
+        quantize_act_block_q8_scalar(x, q, d + b, s + b);
+#endif
     }
 }
 

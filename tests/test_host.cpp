@@ -6208,6 +6208,138 @@ static void test_gguf_q8_activation_gemm_vnni_parity() {
     }
 }
 
+// ---- Codex review of e594903: NaN / Inf activations never reach a float->int conversion ----
+static void test_gguf_q8_activation_nonfinite() {
+    using namespace ink::gguf;
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    [[maybe_unused]] const bool vnni = cpu_has_avx_vnni();
+    std::vector<Q8Isa> isas{Q8Isa::Scalar};
+#if WG_GGUF_AVX2
+    isas.push_back(Q8Isa::Avx2);
+    if (vnni) isas.push_back(Q8Isa::Vnni);
+#endif
+    const int64_t K = 256, NB = K / 32;
+    const int T = 4;
+    std::mt19937 rng(77);
+    std::vector<float> X = e7::randn(rng, (size_t)T * K, 1.0f);
+    // Row 0: finite control. Row 1: NaN in block 0, +Inf in block 3. Row 2: -Inf in block 5.
+    // Row 3: finite, with a subnormal-scale block 2 (127 / amax overflows) and an all-zero block 4.
+    X[(size_t)K + 5] = nan;
+    X[(size_t)K + 3 * 32 + 31] = inf;
+    X[(size_t)2 * K + 5 * 32] = -inf;
+    for (int j = 0; j < 32; ++j) X[(size_t)3 * K + 2 * 32 + j] = (float)(j - 16) * 1e-40f;
+    for (int j = 0; j < 32; ++j) X[(size_t)3 * K + 4 * 32 + j] = 0.0f;
+    auto bad_block = [](int t, int64_t b) { return (t == 1 && (b == 0 || b == 3)) || (t == 2 && b == 5); };
+
+    Q8ActBuffer A;
+    A.quantize(X.data(), T, K);
+    for (int t = 0; t < T; ++t) {
+        const Q8ActRow r = A.row(t);
+        for (int64_t b = 0; b < NB; ++b) {
+            int sum = 0;
+            bool zero = true, in_range = true;
+            for (int j = 0; j < 32; ++j) {
+                const int v = r.q[b * 32 + j];
+                sum += v;
+                zero = zero && v == 0;
+                in_range = in_range && v >= -127 && v <= 127;
+            }
+            EXPECT_TRUE(in_range);
+            if (bad_block(t, b)) {
+                EXPECT_TRUE(zero && std::isnan(r.d[b]) && r.s[b] == 0.0f);
+            } else {
+                EXPECT_TRUE(std::isfinite(r.d[b]) && std::isfinite(r.s[b]) && r.s[b] == r.d[b] * (float)sum);
+            }
+            // The compiled row quantizer (AVX2 when built with it) == the portable block quantizer, byte for byte.
+            int8_t q_ref[32];
+            float d_ref, s_ref;
+            quantize_act_block_q8_scalar(X.data() + (size_t)t * K + b * 32, q_ref, &d_ref, &s_ref);
+            EXPECT_TRUE(std::memcmp(q_ref, r.q + b * 32, 32) == 0);
+            EXPECT_TRUE(std::memcmp(&d_ref, &r.d[b], sizeof(float)) == 0 && std::memcmp(&s_ref, &r.s[b], sizeof(float)) == 0);
+        }
+    }
+    const Q8ActRow r3 = A.row(3); // subnormal-scale block keeps its shape: -16 * 1e-40 / amax -> -127
+    EXPECT_TRUE(r3.q[2 * 32 + 0] == -127 && r3.q[2 * 32 + 16] == 0 && r3.q[2 * 32 + 31] == 119);
+    EXPECT_TRUE(r3.d[4] == 0.0f && r3.s[4] == 0.0f);
+
+    // Dot products: rows that read a non-finite block are NaN on every ISA and tile width; the rest are finite.
+    // AVX2 and AVX-VNNI stay bit-identical.
+    const uint32_t types[] = {GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    for (uint32_t type : types) {
+        const size_t rb = row_bytes(type, K);
+        std::vector<float> W = e7::randn(rng, (size_t)K, 0.5f);
+        std::vector<uint8_t> Wq(rb);
+        quantize_row(type, W.data(), Wq.data(), K);
+        std::vector<std::vector<float>> by_isa;
+        for (Q8Isa isa : isas) {
+            std::vector<float> out1(T), outT(T);
+            for (int t = 0; t < T; ++t) {
+                const Q8ActRow xs = A.row(t);
+                q8_dot_fn(type, 1, isa)(Wq.data(), &xs, K, &out1[(size_t)t]);
+            }
+            Q8ActRow xs[kQ8MaxTile];
+            for (int i = 0; i < T; ++i) xs[i] = A.row(i);
+            q8_dot_fn(type, T, isa)(Wq.data(), xs, K, outT.data());
+            for (int t = 0; t < T; ++t) {
+                const bool want_nan = t == 1 || t == 2;
+                if (want_nan != (bool)std::isnan(out1[(size_t)t]) || (!want_nan && !std::isfinite(out1[(size_t)t]))) {
+                    fprintf(stderr, "  %s/%s t=%d: got %f\n", type_traits(type).name, q8_isa_name(isa), t, out1[(size_t)t]);
+                    EXPECT_TRUE(false);
+                }
+                EXPECT_TRUE(std::memcmp(&out1[(size_t)t], &outT[(size_t)t], sizeof(float)) == 0 ||
+                            (std::isnan(out1[(size_t)t]) && std::isnan(outT[(size_t)t])));
+            }
+            by_isa.push_back(out1);
+        }
+#if WG_GGUF_AVX2
+        if (vnni) {
+            for (int t = 0; t < T; ++t) {
+                EXPECT_TRUE(std::memcmp(&by_isa[1][(size_t)t], &by_isa[2][(size_t)t], sizeof(float)) == 0 ||
+                            (std::isnan(by_isa[1][(size_t)t]) && std::isnan(by_isa[2][(size_t)t])));
+            }
+        }
+#endif
+    }
+}
+
+// ---- Codex review of e594903: set_slot_block_table validation (empty, duplicate, oversize) ----
+static void test_generic_block_table_validation() {
+    const std::string path = e7::tmp_path("tiny_blocktable.gguf");
+    e7::TinySpec spec;
+    spec.seed = 4322;
+    (void)e7::build_tiny_gguf(spec, path);
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.load(path, 512, 64, 4); // 512 / 64 = 8 blocks per sequence
+    const int per_seq = 512 / ink::kKvBlockSize;
+    auto throws = [](auto&& f) {
+        try { f(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+
+    // Empty table, null pointer: no UB, the slot is mapped and owns nothing.
+    EXPECT_TRUE(!throws([&] { m.set_slot_block_table(1, nullptr, 0); }));
+    EXPECT_TRUE(m.slot_uses_block_table(1));
+    EXPECT_TRUE(throws([&] { int32_t z = 1; m.forward_and_greedy(&z, 1, 0, 1); }));
+    EXPECT_TRUE(throws([&] { m.set_slot_block_table(1, nullptr, 1); }));
+
+    // Duplicate physical block inside one slot's table.
+    const int32_t dup[3] = {3, 7, 3};
+    EXPECT_TRUE(throws([&] { m.set_slot_block_table(2, dup, 3); }));
+    const int32_t dup_adjacent[2] = {5, 5};
+    EXPECT_TRUE(throws([&] { m.set_slot_block_table(2, dup_adjacent, 2); }));
+    const int32_t ok[3] = {3, 7, 4};
+    EXPECT_TRUE(!throws([&] { m.set_slot_block_table(2, ok, 3); }));
+
+    // More blocks than one sequence of max_seq_len can address.
+    std::vector<int32_t> ids((size_t)per_seq + 1);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t)i;
+    EXPECT_TRUE(throws([&] { m.set_slot_block_table(0, ids.data(), per_seq + 1); }));
+    EXPECT_TRUE(!throws([&] { m.set_slot_block_table(0, ids.data(), per_seq); }));
+    std::remove(path.c_str());
+}
+
 static void test_gguf_real_qwen35_header_if_present() {
     const std::string path = "/home/pin/projects/llm/models/qwen35-4b/Qwen3.5-4B-Q5_K_M.gguf";
     if (access(path.c_str(), R_OK) != 0) {
@@ -6353,6 +6485,8 @@ int main() {
     run_test("test_generic_rejects_unknown_rope_scaling", test_generic_rejects_unknown_rope_scaling);
     run_test("test_generic_shared_block_pool_prefix_cache", test_generic_shared_block_pool_prefix_cache);
     run_test("test_gguf_q8_activation_gemm_vnni_parity", test_gguf_q8_activation_gemm_vnni_parity);
+    run_test("test_gguf_q8_activation_nonfinite", test_gguf_q8_activation_nonfinite);
+    run_test("test_generic_block_table_validation", test_generic_block_table_validation);
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

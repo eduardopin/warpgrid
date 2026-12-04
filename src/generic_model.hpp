@@ -568,13 +568,33 @@ public:
         if (slot_id < 0 || slot_id >= (int)slots_.size() || n < 0 || (n > 0 && !blocks)) {
             throw std::runtime_error("GenericTransformerModel: bad set_slot_block_table arguments");
         }
+        const int max_blocks_per_seq = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
+        if (n > max_blocks_per_seq) {
+            throw std::runtime_error("GenericTransformerModel: block table of " + std::to_string(n) +
+                                     " blocks exceeds max_seq_len (" + std::to_string(max_blocks_per_seq) + " blocks)");
+        }
+        SlotKv& s = slots_[(size_t)slot_id];
+        if (n == 0) { // empty table: no pointer arithmetic on a possibly null `blocks`
+            s.pages.clear();
+            s.sink.reset();
+            s.external = true;
+            s.table.clear();
+            return;
+        }
         for (int i = 0; i < n; ++i) {
             if (blocks[i] < 0 || blocks[i] >= num_kv_blocks) {
                 throw std::runtime_error("GenericTransformerModel: KV block id " + std::to_string(blocks[i]) +
                                          " outside the pool of " + std::to_string(num_kv_blocks));
             }
         }
-        SlotKv& s = slots_[(size_t)slot_id];
+        // Two logical blocks of one sequence on the same physical block would overwrite each other's KV.
+        std::vector<int32_t> sorted(blocks, blocks + n);
+        std::sort(sorted.begin(), sorted.end());
+        const auto dup = std::adjacent_find(sorted.begin(), sorted.end());
+        if (dup != sorted.end()) {
+            throw std::runtime_error("GenericTransformerModel: KV block id " + std::to_string(*dup) +
+                                     " appears twice in slot " + std::to_string(slot_id) + "'s block table");
+        }
         s.pages.clear();
         s.sink.reset();
         s.external = true;
@@ -711,8 +731,12 @@ public:
     template <typename... Args> void rollback_conv_states(Args&&...) {}
     template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) { unsupported("forward_ragged_prefill_greedy"); }
-    void reset_profile() { prof_ = StageProfile{}; }
+    void reset_profile() {
+        std::lock_guard<std::mutex> lk(mu_);
+        prof_ = StageProfile{};
+    }
     void print_profile() const {
+        std::lock_guard<std::mutex> lk(mu_);
         double tot = prof_.proj_ms + prof_.attn_ms + prof_.ffn_ms + prof_.head_ms;
         fprintf(stderr, "[generic-profile] steps=%d proj=%.1fms attn=%.1fms ffn=%.1fms head=%.1fms total=%.1fms\n",
                 prof_.steps, prof_.proj_ms, prof_.attn_ms, prof_.ffn_ms, prof_.head_ms, tot);
