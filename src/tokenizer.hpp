@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -10,8 +11,202 @@
 
 namespace ink {
 
+// ---------------------------------------------------------------------------
+// Unicode character classes for the GGUF (tokenizer.ggml.pre) pre-tokenizers: \p{L}, \p{N}, \s, other.
+// Compact sorted range tables (binary search) instead of a regex engine. Non-ASCII code points are letters
+// unless listed as numbers / other (punctuation, symbols, combining marks, format, private use); coverage is
+// exact for ASCII/Latin-1 and the common blocks (Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Bengali,
+// Thai, CJK, general punctuation, symbols, emoji), approximate for the combining marks of other scripts.
+// ---------------------------------------------------------------------------
+namespace pretok {
+
+enum CharClass : uint8_t { kOther = 0, kLetter = 1, kNumber = 2, kSpace = 3 };
+
+struct CpRange { uint32_t lo, hi; };
+
+// \p{N} (Nd, Nl, No) outside ASCII.
+inline constexpr CpRange kNumberRanges[] = {
+    {0x00B2, 0x00B3}, {0x00B9, 0x00B9}, {0x00BC, 0x00BE}, {0x0660, 0x0669}, {0x06F0, 0x06F9}, {0x07C0, 0x07C9},
+    {0x0966, 0x096F}, {0x09E6, 0x09EF}, {0x09F4, 0x09F9}, {0x0A66, 0x0A6F}, {0x0AE6, 0x0AEF}, {0x0B66, 0x0B6F},
+    {0x0B72, 0x0B77}, {0x0BE6, 0x0BF2}, {0x0C66, 0x0C6F}, {0x0C78, 0x0C7E}, {0x0CE6, 0x0CEF}, {0x0D58, 0x0D5E},
+    {0x0D66, 0x0D78}, {0x0DE6, 0x0DEF}, {0x0E50, 0x0E59}, {0x0ED0, 0x0ED9}, {0x0F20, 0x0F33}, {0x1040, 0x1049},
+    {0x1090, 0x1099}, {0x1369, 0x137C}, {0x16EE, 0x16F0}, {0x17E0, 0x17E9}, {0x17F0, 0x17F9}, {0x1810, 0x1819},
+    {0x1946, 0x194F}, {0x19D0, 0x19DA}, {0x1A80, 0x1A89}, {0x1A90, 0x1A99}, {0x1B50, 0x1B59}, {0x1BB0, 0x1BB9},
+    {0x1C40, 0x1C49}, {0x1C50, 0x1C59}, {0x2070, 0x2070}, {0x2074, 0x2079}, {0x2080, 0x2089}, {0x2150, 0x2182},
+    {0x2185, 0x2189}, {0x2460, 0x249B}, {0x24EA, 0x24FF}, {0x2776, 0x2793}, {0x2CFD, 0x2CFD}, {0x3007, 0x3007},
+    {0x3021, 0x3029}, {0x3038, 0x303A}, {0x3192, 0x3195}, {0x3220, 0x3229}, {0x3248, 0x324F}, {0x3251, 0x325F},
+    {0x3280, 0x3289}, {0x32B1, 0x32BF}, {0xA620, 0xA629}, {0xA6E6, 0xA6EF}, {0xA830, 0xA835}, {0xA8D0, 0xA8D9},
+    {0xA900, 0xA909}, {0xA9D0, 0xA9D9}, {0xA9F0, 0xA9F9}, {0xAA50, 0xAA59}, {0xABF0, 0xABF9}, {0xFF10, 0xFF19},
+    {0x10107, 0x10133}, {0x1D7CE, 0x1D7FF}, {0x1F100, 0x1F10C}, {0x1FBF0, 0x1FBF9},
+};
+
+// Neither \p{L} nor \p{N} nor \s outside ASCII: controls, punctuation, symbols, marks, format, private use.
+inline constexpr CpRange kOtherRanges[] = {
+    {0x0080, 0x00A9}, {0x00AB, 0x00B1}, {0x00B4, 0x00B4}, {0x00B6, 0x00B8}, {0x00BB, 0x00BB}, {0x00BF, 0x00BF},
+    {0x00D7, 0x00D7}, {0x00F7, 0x00F7}, {0x02C2, 0x02C5}, {0x02D2, 0x02DF}, {0x02E5, 0x02EB}, {0x02ED, 0x02ED},
+    {0x02EF, 0x036F}, {0x0375, 0x0375}, {0x037E, 0x037E}, {0x0384, 0x0385}, {0x0387, 0x0387}, {0x03F6, 0x03F6},
+    {0x0482, 0x0489}, {0x055A, 0x055F}, {0x0589, 0x058A}, {0x058D, 0x058F}, {0x0591, 0x05C7}, {0x05F3, 0x05F4},
+    {0x0600, 0x061F}, {0x064B, 0x065F}, {0x066A, 0x066D}, {0x0670, 0x0670}, {0x06D4, 0x06D4}, {0x06D6, 0x06E4},
+    {0x06E7, 0x06ED}, {0x06FD, 0x06FE}, {0x0700, 0x070F}, {0x0711, 0x0711}, {0x0730, 0x074A}, {0x0900, 0x0903},
+    {0x093A, 0x093C}, {0x093E, 0x094F}, {0x0951, 0x0957}, {0x0962, 0x0965}, {0x0970, 0x0970}, {0x0981, 0x0983},
+    {0x09BC, 0x09BC}, {0x09BE, 0x09CD}, {0x09D7, 0x09D7}, {0x09E2, 0x09E3}, {0x09F2, 0x09F3}, {0x09FA, 0x09FB},
+    {0x0E31, 0x0E31}, {0x0E34, 0x0E3A}, {0x0E3F, 0x0E3F}, {0x0E47, 0x0E4F}, {0x0E5A, 0x0E5B}, {0x1AB0, 0x1AFF},
+    {0x1DC0, 0x1DFF}, {0x200B, 0x2027}, {0x202A, 0x202E}, {0x2030, 0x205E}, {0x2060, 0x206F}, {0x207A, 0x207E},
+    {0x208A, 0x208E}, {0x20A0, 0x20C0}, {0x20D0, 0x20F0}, {0x2100, 0x2101}, {0x2103, 0x2106}, {0x2108, 0x2109},
+    {0x2114, 0x2114}, {0x2116, 0x2118}, {0x211E, 0x2123}, {0x2125, 0x2125}, {0x2127, 0x2127}, {0x2129, 0x2129},
+    {0x212E, 0x212E}, {0x213A, 0x213B}, {0x2140, 0x2144}, {0x214A, 0x214D}, {0x214F, 0x214F}, {0x218A, 0x218B},
+    {0x2190, 0x245F}, {0x249C, 0x24E9}, {0x2500, 0x2775}, {0x2794, 0x2BFF}, {0x2CE5, 0x2CEA}, {0x2CEF, 0x2CF1},
+    {0x2CF9, 0x2CFC}, {0x2CFE, 0x2CFF}, {0x2E00, 0x2FFF}, {0x3001, 0x3004}, {0x3008, 0x3020}, {0x302A, 0x3030},
+    {0x3036, 0x3037}, {0x303D, 0x303F}, {0x3099, 0x309C}, {0x30A0, 0x30A0}, {0x30FB, 0x30FB}, {0x3190, 0x3191},
+    {0x3196, 0x319F}, {0x31C0, 0x31E3}, {0x3200, 0x321E}, {0x322A, 0x3247}, {0x3250, 0x3250}, {0x3260, 0x327F},
+    {0x328A, 0x32B0}, {0x32C0, 0x33FF}, {0x4DC0, 0x4DFF}, {0xA490, 0xA4C6}, {0xA4FE, 0xA4FF}, {0xA60D, 0xA60F},
+    {0xA66F, 0xA67E}, {0xA6F0, 0xA6F7}, {0xA700, 0xA716}, {0xA720, 0xA721}, {0xA789, 0xA78A}, {0xA828, 0xA82C},
+    {0xA836, 0xA839}, {0xA874, 0xA877}, {0xD800, 0xF8FF}, {0xFB29, 0xFB29}, {0xFD3E, 0xFD3F}, {0xFDFC, 0xFDFF},
+    {0xFE00, 0xFE6F}, {0xFEFF, 0xFEFF}, {0xFF01, 0xFF0F}, {0xFF1A, 0xFF20}, {0xFF3B, 0xFF40}, {0xFF5B, 0xFF65},
+    {0xFFE0, 0xFFEE}, {0xFFF9, 0xFFFD}, {0x1D000, 0x1D24F}, {0x1F000, 0x1F0FF}, {0x1F10D, 0x1FAFF},
+    {0x1FB00, 0x1FBEF}, {0xE0000, 0xE007F}, {0xE0100, 0xE01EF}, {0xF0000, 0x10FFFF},
+};
+
+template <size_t N>
+inline bool in_ranges(const CpRange (&r)[N], uint32_t cp) {
+    size_t lo = 0, hi = N;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (cp < r[mid].lo) hi = mid;
+        else if (cp > r[mid].hi) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+// Unicode White_Space (what \s matches in the HF / llama.cpp pre-tokenizer regexes).
+inline bool is_space(uint32_t cp) {
+    return (cp >= 0x09 && cp <= 0x0D) || cp == 0x20 || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
+           cp == 0x3000;
+}
+
+inline uint8_t classify(uint32_t cp) {
+    if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return kLetter;
+        if (cp >= '0' && cp <= '9') return kNumber;
+        return is_space(cp) ? kSpace : kOther;
+    }
+    if (is_space(cp)) return kSpace;
+    if (in_ranges(kNumberRanges, cp)) return kNumber;
+    if (in_ranges(kOtherRanges, cp)) return kOther;
+    return kLetter;
+}
+
+struct Cp {
+    uint32_t cp;
+    uint32_t off; // byte offset in the text
+    uint8_t len;  // UTF-8 byte length (invalid bytes: 1, class other)
+    uint8_t cls;
+};
+
+inline void decode_utf8(const std::string& s, std::vector<Cp>& out) {
+    out.clear();
+    out.reserve(s.size());
+    const size_t n = s.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = (unsigned char)s[i];
+        uint32_t cp = c;
+        size_t len = 1;
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { len = 3; cp = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+        bool ok = c < 0x80 || len > 1;
+        if (len > 1) {
+            if (i + len > n) ok = false;
+            for (size_t k = 1; ok && k < len; ++k) {
+                const unsigned char cc = (unsigned char)s[i + k];
+                if ((cc & 0xC0) != 0x80) ok = false;
+                else cp = (cp << 6) | (cc & 0x3F);
+            }
+        }
+        if (!ok) {
+            out.push_back({0xFFFD, (uint32_t)i, 1, kOther});
+            ++i;
+            continue;
+        }
+        out.push_back({cp, (uint32_t)i, (uint8_t)len, classify(cp)});
+        i += len;
+    }
+}
+
+} // namespace pretok
+
 // Native C++ Byte-Level BPE Tokenizer + Inkling Chat Template + Reasoning/Tool Parser
 class Tokenizer {
+public:
+    // Split applied before byte-level BPE. Legacy is the Inkling2 / Qwen4 (tokenizer.json) splitter and the
+    // default; the others reproduce llama.cpp's tokenizer.ggml.pre regexes exactly (for the classes above):
+    //   Gpt2   's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+    //   Llama3 (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|
+    //          \s*[\r\n]+|\s+(?!\S)|\s+                               (+ ignore_merges: whole-word vocab hit)
+    //   Smaug  the Llama3 regex without ignore_merges (smaug-bpe: SmolLM3, dbrx)
+    //   Qwen2  the Llama3 regex with \p{N} (one digit per piece) (qwen2, deepseek-r1-qwen)
+    //   SmolLM \p{N} pieces first, then the Gpt2 regex on the rest (smollm, starcoder, command-r, ...)
+    enum class PreTokenizer { Legacy, Gpt2, Llama3, Smaug, Qwen2, SmolLM };
+    PreTokenizer pre_tokenizer = PreTokenizer::Legacy;
+
+    static const char* pre_tokenizer_name(PreTokenizer p) {
+        switch (p) {
+            case PreTokenizer::Legacy: return "legacy";
+            case PreTokenizer::Gpt2: return "gpt2";
+            case PreTokenizer::Llama3: return "llama3";
+            case PreTokenizer::Smaug: return "llama3-regex";
+            case PreTokenizer::Qwen2: return "qwen2";
+            case PreTokenizer::SmolLM: return "smollm";
+        }
+        return "?";
+    }
+
+    // Map a GGUF tokenizer.ggml.pre value (llama.cpp names). Unknown values fall back to the Llama-3 regex
+    // (without ignore_merges) and set *known = false; a missing value means llama.cpp's GPT-2 style default.
+    static PreTokenizer pre_tokenizer_from_gguf(const std::string& pre, bool* known = nullptr) {
+        auto any_of = [&](std::initializer_list<const char*> names) {
+            for (const char* n : names) if (pre == n) return true;
+            return false;
+        };
+        if (known) *known = true;
+        if (any_of({"llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "pixtral", "midm-2.0", "lfm2"}))
+            return PreTokenizer::Llama3;
+        if (any_of({"smaug-bpe", "dbrx"})) return PreTokenizer::Smaug;
+        if (any_of({"qwen2", "deepseek-r1-qwen", "stablelm2", "megrez"})) return PreTokenizer::Qwen2;
+        if (any_of({"smollm", "starcoder", "refact", "command-r", "codeshell", "exaone", "minerva-7b"}))
+            return PreTokenizer::SmolLM;
+        if (any_of({"gpt-2", "gpt2", "phi-2", "jina-es", "jina-de", "jina-v1-en", "jina-v2-es", "jina-v2-de",
+                    "jina-v2-code", "roberta-bpe", "gigachat", "olmo", "mellum", "a.x-4.0", "default"}))
+            return PreTokenizer::Gpt2;
+        if (known) *known = false;
+        return pre.empty() ? PreTokenizer::Gpt2 : PreTokenizer::Smaug;
+    }
+
+    static void pretokenize(PreTokenizer p, const std::string& text, std::vector<std::string>& pieces) {
+        if (p == PreTokenizer::Legacy) {
+            pretokenize_plain(text, pieces);
+            return;
+        }
+        std::vector<pretok::Cp> cps;
+        pretok::decode_utf8(text, cps);
+        const size_t n = cps.size();
+        if (p == PreTokenizer::SmolLM) {
+            size_t b = 0;
+            for (size_t i = 0; i <= n; ++i) {
+                if (i < n && cps[i].cls != pretok::kNumber) continue;
+                if (i > b) split_gpt2(text, cps, b, i, pieces);
+                if (i < n) emit_piece(text, cps, i, i + 1, pieces);
+                b = i + 1;
+            }
+            return;
+        }
+        if (p == PreTokenizer::Gpt2) split_gpt2(text, cps, 0, n, pieces);
+        else split_llama3(text, cps, 0, n, p == PreTokenizer::Qwen2 ? 1 : 3, pieces);
+    }
+
+private:
     std::unordered_map<std::string, int32_t> vocab_;
     std::vector<std::string> id_to_token_;
     std::unordered_map<std::string, int32_t> merges_;
@@ -79,6 +274,13 @@ class Tokenizer {
     void bpe_encode_piece(const std::string& piece, std::vector<int32_t>& out) const {
         if (piece.empty()) return;
         std::string bpe = bytes_to_bpe_str(piece);
+        if (pre_tokenizer == PreTokenizer::Llama3) { // llama.cpp / HF ignore_merges: whole piece in vocab wins
+            auto it = vocab_.find(bpe);
+            if (it != vocab_.end()) {
+                out.push_back(it->second);
+                return;
+            }
+        }
         // Split into UTF-8 symbols
         std::vector<std::string> syms;
         for (size_t i = 0; i < bpe.size(); ) {
@@ -115,6 +317,96 @@ class Tokenizer {
         for (const auto& s : syms) {
             auto it = vocab_.find(s);
             if (it != vocab_.end()) out.push_back(it->second);
+        }
+    }
+
+    // ---- GGUF pre-tokenizers (see PreTokenizer); all helpers work on code points [b, e) ----
+    static void emit_piece(const std::string& text, const std::vector<pretok::Cp>& c, size_t i, size_t j,
+                           std::vector<std::string>& out) {
+        const size_t end = (size_t)c[j - 1].off + c[j - 1].len;
+        out.push_back(text.substr(c[i].off, end - c[i].off));
+    }
+
+    // Length (in code points) of an English contraction 's 't 're 've 'm 'll 'd at i, 0 when none.
+    static size_t contraction_len(const std::vector<pretok::Cp>& c, size_t i, size_t e, bool icase) {
+        if (c[i].cp != '\'') return 0;
+        auto ch = [&](size_t k) -> uint32_t {
+            if (k >= e) return 0;
+            uint32_t cp = c[k].cp;
+            return (icase && cp >= 'A' && cp <= 'Z') ? cp + 32 : cp;
+        };
+        const uint32_t a = ch(i + 1), b = ch(i + 2);
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+        return 0;
+    }
+
+    // Whitespace alternatives shared by both regex families: "\s+(?!\S)|\s+" (plus "\s*[\r\n]+" first
+    // when crlf_first). Returns the end of the match starting at the whitespace code point i.
+    static size_t match_space(const std::vector<pretok::Cp>& c, size_t i, size_t e, bool crlf_first) {
+        size_t j = i;
+        while (j < e && c[j].cls == pretok::kSpace) ++j;
+        if (crlf_first) {
+            for (size_t k = j; k > i; --k) {
+                if (c[k - 1].cp == '\r' || c[k - 1].cp == '\n') return k; // greedy \s* then [\r\n]+
+            }
+        }
+        if (j == e || j - i == 1) return j; // \s+(?!\S) at end of text, else plain \s+ for a single space
+        return j - 1;                        // leave the last space to prefix the next word
+    }
+
+    static void split_gpt2(const std::string& text, const std::vector<pretok::Cp>& c, size_t b, size_t e,
+                           std::vector<std::string>& out) {
+        using namespace pretok;
+        size_t i = b;
+        while (i < e) {
+            size_t j = i;
+            if (size_t k = contraction_len(c, i, e, false)) {
+                j = i + k;
+            } else if (c[i].cls == kSpace && c[i].cp != ' ') {
+                j = match_space(c, i, e, false);
+            } else {
+                // " ?\p{L}+ | ?\p{N}+ | ?[^\s\p{L}\p{N}]+": optional single space, then a run of one class
+                const size_t s = (c[i].cp == ' ' && i + 1 < e && c[i + 1].cls != kSpace) ? i + 1 : i;
+                if (c[s].cls == kSpace) {
+                    j = match_space(c, i, e, false);
+                } else {
+                    const uint8_t cls = c[s].cls;
+                    j = s + 1;
+                    while (j < e && c[j].cls == cls) ++j;
+                }
+            }
+            emit_piece(text, c, i, j, out);
+            i = j;
+        }
+    }
+
+    static void split_llama3(const std::string& text, const std::vector<pretok::Cp>& c, size_t b, size_t e,
+                             int max_digits, std::vector<std::string>& out) {
+        using namespace pretok;
+        auto is_crlf = [&](size_t k) { return k < e && (c[k].cp == '\r' || c[k].cp == '\n'); };
+        auto cls_at = [&](size_t k) -> int { return k < e ? (int)c[k].cls : -1; };
+        size_t i = b;
+        while (i < e) {
+            size_t j = i;
+            const uint8_t cls = c[i].cls;
+            if (size_t k = contraction_len(c, i, e, true)) {
+                j = i + k; // (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            } else if (cls == kLetter || (cls != kNumber && !is_crlf(i) && cls_at(i + 1) == kLetter)) {
+                j = cls == kLetter ? i + 1 : i + 2; // [^\r\n\p{L}\p{N}]?\p{L}+
+                while (j < e && c[j].cls == kLetter) ++j;
+            } else if (cls == kNumber) {
+                j = i + 1; // \p{N}{1,max_digits}
+                while (j < e && c[j].cls == kNumber && (int)(j - i) < max_digits) ++j;
+            } else if (cls == kOther || (c[i].cp == ' ' && cls_at(i + 1) == kOther)) {
+                j = cls == kOther ? i + 1 : i + 2; // " ?[^\s\p{L}\p{N}]+[\r\n]*"
+                while (j < e && c[j].cls == kOther) ++j;
+                while (is_crlf(j)) ++j;
+            } else {
+                j = match_space(c, i, e, true); // \s*[\r\n]+|\s+(?!\S)|\s+
+            }
+            emit_piece(text, c, i, j, out);
+            i = j;
         }
     }
 
@@ -353,7 +645,7 @@ public:
         if (text.empty()) return;
         if (!allow_special) {
             std::vector<std::string> pieces;
-            pretokenize_plain(text, pieces);
+            pretokenize(pre_tokenizer, text, pieces);
             for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
             return;
         }
@@ -373,7 +665,7 @@ public:
             std::string chunk = (next_pos == std::string::npos) ? text.substr(pos) : text.substr(pos, next_pos - pos);
             if (!chunk.empty()) {
                 std::vector<std::string> pieces;
-                pretokenize_plain(chunk, pieces);
+                pretokenize(pre_tokenizer, chunk, pieces);
                 for (const auto& pc : pieces) bpe_encode_piece(pc, ids);
             }
             if (next_pos == std::string::npos) break;

@@ -16,6 +16,7 @@
 #include "../src/gguf_loader.hpp"
 #include "../src/model_family.hpp"
 #include "../src/generic_model.hpp"
+#include "../src/server.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -3418,6 +3419,9 @@ struct TinySpec {
     std::string template_kind = "chatml"; // chatml | llama3 | r1
     std::string extra_key;                // optional metadata key (uint32 = 1) to trigger unsupported paths
     uint32_t seed = 1234;
+    std::vector<std::pair<std::string, std::string>> extra_str; // optional string metadata (e.g. rope.scaling.type)
+    std::vector<std::pair<std::string, float>> extra_f32;       // optional f32 metadata
+    float rope_freqs = 0.0f;                                     // > 0: add rope_freqs.weight filled with this factor
 };
 
 static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
@@ -3437,6 +3441,8 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     gb.f32(a + ".rope.freq_base", R.theta);
     gb.f32(a + ".attention.layer_norm_rms_epsilon", R.eps);
     if (!sp.extra_key.empty()) gb.u32(sp.extra_key, 1);
+    for (const auto& kv : sp.extra_str) gb.string(kv.first, kv.second);
+    for (const auto& kv : sp.extra_f32) gb.f32(kv.first, kv.second);
 
     std::vector<std::string> toks = gpt2_byte_tokens();
     std::vector<int32_t> types(256, 1);
@@ -3467,6 +3473,7 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     auto ones_ish = [&](size_t n) { auto v = randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
     R.emb = gb.tensor("token_embd.weight", {R.D, R.V}, GGML_Q8_0, randn(rng, (size_t)R.V * R.D, 1.0f));
     R.onorm = gb.tensor("output_norm.weight", {R.D}, GGML_F32, ones_ish((size_t)R.D));
+    if (sp.rope_freqs > 0.0f) gb.tensor("rope_freqs.weight", {R.hd / 2}, GGML_F32, std::vector<float>((size_t)R.hd / 2, sp.rope_freqs));
     if (sp.tied) R.out = R.emb;
     else R.out = gb.tensor("output.weight", {R.D, R.V}, GGML_BF16, randn(rng, (size_t)R.V * R.D, 0.08f));
     for (int l = 0; l < R.L; ++l) {
@@ -4201,6 +4208,430 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
     EXPECT_TRUE(std::fabs(l3.inv_freq[63] - plain.inv_freq[63] / 8.0f) < 1e-12f && l3.inv_freq[1] == plain.inv_freq[1]);
 }
 
+// ---- Codex E7.1 review, H1: GenericTransformerModel must size OpenAIServer's KV block pool ----
+namespace e7 {
+static int free_tcp_port() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    socklen_t len = sizeof(a);
+    int port = -1;
+    if (::bind(fd, (sockaddr*)&a, sizeof(a)) == 0 && ::getsockname(fd, (sockaddr*)&a, &len) == 0) port = ntohs(a.sin_port);
+    ::close(fd);
+    return port;
+}
+
+// One HTTP/1.1 request to 127.0.0.1:port (retries the connect while the server starts); returns the body.
+static std::string http_post(int port, const std::string& path, const std::string& body) {
+    int fd = -1;
+    for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = htons((uint16_t)port);
+        if (::connect(fd, (sockaddr*)&a, sizeof(a)) != 0) {
+            ::close(fd);
+            fd = -1;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+    if (fd < 0) return "";
+    std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+    ::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, (size_t)n);
+    }
+    ::close(fd);
+    size_t p = resp.find("\r\n\r\n");
+    return p == std::string::npos ? std::string() : resp.substr(p + 4);
+}
+} // namespace e7
+
+static void test_generic_kv_block_pool_serves_openai_requests() {
+    using ink::GenericTransformerModel;
+    const std::string path = e7::tmp_path("tiny_kvpool.gguf");
+    e7::TinySpec spec;
+    e7::build_tiny_gguf(spec, path);
+
+    // 1) num_kv_blocks covers every slot at max_seq_len: max_slots * ceil(max_seq / kKvBlockSize).
+    {
+        GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.load(path, 1000, 64, 3);
+        EXPECT_TRUE(m.num_kv_blocks > 0);
+        EXPECT_EQ(m.num_kv_blocks, 3 * ((1000 + ink::kKvBlockSize - 1) / ink::kKvBlockSize));
+        m.load(path, 200000, 64, 4); // clamped to 128K
+        EXPECT_EQ(m.max_seq_len, ink::kGenericMaxContext);
+        EXPECT_EQ(m.num_kv_blocks, 4 * (ink::kGenericMaxContext / ink::kKvBlockSize));
+
+        // 2) The server's allocator (RadixPrefixCache, same calls as OpenAIServer::ensure_blocks) can hold
+        //    every slot at full context simultaneously while the engine decodes on each slot.
+        m.load(path, 256, 64, 2);
+        ink::RadixPrefixCache pc;
+        pc.init(m.num_kv_blocks, m.num_snapshots);
+        std::vector<std::vector<int32_t>> blocks(2);
+        auto toks = e7::test_tokens(70, 200, 3);
+        for (int sid = 0; sid < 2; ++sid) {
+            int needed = (m.max_seq_len + ink::kKvBlockSize - 1) / ink::kKvBlockSize;
+            while ((int)blocks[sid].size() < needed) {
+                int32_t blk = pc.alloc_block();
+                EXPECT_TRUE(blk >= 0);
+                blocks[sid].push_back(blk);
+            }
+            m.set_slot_block_table(sid, blocks[sid].data(), (int)blocks[sid].size());
+            int32_t nt = m.forward_and_greedy(toks.data(), (int)toks.size(), 0, sid);
+            for (int i = 0; i < 4; ++i) nt = m.forward_and_greedy(&nt, 1, (int)toks.size() + i, sid);
+            EXPECT_TRUE(nt >= 0 && nt < m.cfg.n_vocab_tokens);
+        }
+        EXPECT_EQ(pc.free_block_count(), 0); // sized exactly: no slack, no shortfall
+        for (auto& b : blocks) pc.release_slot_blocks(b);
+        EXPECT_EQ(pc.free_block_count(), m.num_kv_blocks);
+    }
+
+    // 3) End to end through OpenAIServer<GenericTransformerModel> over loopback HTTP: multi-block prompts
+    //    and multi-token generations on both slots, sequential and concurrent. Before the fix every request
+    //    finished with 0 tokens ("KV cache block pool exhausted"). The server's run() never returns, so the
+    //    server, model and tokenizer are intentionally leaked for the rest of the process.
+    auto* model = new GenericTransformerModel;
+    model->quiet = true;
+    model->n_threads = 2;
+    model->load(path, 512, 64, 2);
+    auto* tok = new ink::Tokenizer;
+    ink::configure_tokenizer_from_gguf(model->gguf, model->family_info, *tok, true);
+    // Random tiny weights may sample <|im_end|> at any step; disable stop tokens so each request must
+    // decode exactly max_tokens (the assertion below then proves blocks were granted for every step).
+    tok->eos_id = -7;
+    tok->eos_alt_id = -1;
+    tok->end_message_id = -7;
+    const int port = e7::free_tcp_port();
+    EXPECT_TRUE(port > 0);
+    auto* srv = new ink::OpenAIServer<GenericTransformerModel>(*model, *tok, "tiny-generic", port, "", "", 0.0f, 1.0f,
+                                                               false, /*loop_stop=*/false);
+    std::thread([srv] { srv->run(); }).detach();
+
+    const std::string prompt(150, 'a'); // > 2 KV blocks of prompt (byte-level vocab: 1 token per byte)
+    const std::string body = "{\"model\":\"tiny-generic\",\"temperature\":0,\"max_tokens\":12,"
+                             "\"messages\":[{\"role\":\"user\",\"content\":\"" + prompt + "\"}]}";
+    auto check = [&](const std::string& resp_body, int* completion, int* prompt_toks) {
+        try {
+            auto j = json::parse(resp_body);
+            *completion = j["usage"]["completion_tokens"].as_int(-1);
+            *prompt_toks = j["usage"]["prompt_tokens"].as_int(-1);
+        } catch (const std::exception&) {
+            *completion = *prompt_toks = -1;
+        }
+    };
+    for (int r = 0; r < 2; ++r) {
+        int completion = -1, prompt_toks = -1;
+        std::string resp = e7::http_post(port, "/v1/chat/completions", body);
+        EXPECT_TRUE(!resp.empty());
+        check(resp, &completion, &prompt_toks);
+        EXPECT_TRUE(prompt_toks > 2 * ink::kKvBlockSize);
+        EXPECT_EQ(completion, 12);
+    }
+    std::string ra, rb;
+    std::thread ta([&] { ra = e7::http_post(port, "/v1/chat/completions", body); });
+    std::thread tb([&] { rb = e7::http_post(port, "/v1/chat/completions", body); });
+    ta.join();
+    tb.join();
+    int ca = -1, cb = -1, pa = -1, pb = -1;
+    check(ra, &ca, &pa);
+    check(rb, &cb, &pb);
+    printf("  [kv-pool] num_kv_blocks=%d (2 slots x 512 ctx); HTTP completions: concurrent %d + %d tokens\n",
+           model->num_kv_blocks, ca, cb);
+    EXPECT_EQ(ca, 12);
+    EXPECT_EQ(cb, 12);
+    std::remove(path.c_str());
+}
+
+// ---- Codex E7.1 review, H2: tokenizer.ggml.pre pre-tokenizers (contractions, digits, whitespace) ----
+static void test_gguf_pretokenizers_contractions_digits_whitespace() {
+    using ink::Tokenizer;
+    using PT = Tokenizer::PreTokenizer;
+    using V = std::vector<std::string>;
+    auto split = [](PT p, const std::string& s) {
+        V out;
+        Tokenizer::pretokenize(p, s, out);
+        return out;
+    };
+
+    // Name mapping (llama.cpp names), including the values found in the real downloaded GGUFs.
+    struct Name { const char* pre; PT want; };
+    const Name names[] = {{"qwen2", PT::Qwen2}, {"deepseek-r1-qwen", PT::Qwen2}, {"llama-bpe", PT::Llama3},
+                          {"llama3", PT::Llama3}, {"smaug-bpe", PT::Smaug}, {"smollm", PT::SmolLM},
+                          {"gpt-2", PT::Gpt2}};
+    for (const auto& n : names) {
+        bool known = false;
+        EXPECT_TRUE(Tokenizer::pre_tokenizer_from_gguf(n.pre, &known) == n.want);
+        EXPECT_TRUE(known);
+    }
+    bool known = true;
+    EXPECT_TRUE(Tokenizer::pre_tokenizer_from_gguf("some-new-pre", &known) == PT::Smaug);
+    EXPECT_TRUE(!known);
+
+    const V hello_ws = {"hello", "  ", " world", "\n\n"};
+    for (const char* pre : {"qwen2", "llama-bpe", "deepseek-r1-qwen", "smollm", "smaug-bpe"}) {
+        const PT p = Tokenizer::pre_tokenizer_from_gguf(pre);
+        EXPECT_TRUE(split(p, "I'm") == (V{"I", "'m"}));
+        EXPECT_TRUE(split(p, "don't") == (V{"don", "'t"}));
+        EXPECT_TRUE(split(p, "they're") == (V{"they", "'re"}));
+        EXPECT_TRUE(split(p, "we've you'll he'd it's") == (V{"we", "'ve", " you", "'ll", " he", "'d", " it", "'s"}));
+        EXPECT_TRUE(split(p, "hello   world\n\n") == hello_ws);
+        const bool three_digits = (p == PT::Llama3 || p == PT::Smaug);
+        EXPECT_TRUE(split(p, "12345") == (three_digits ? V{"123", "45"} : V{"1", "2", "3", "4", "5"}));
+        // Llama-3 / Qwen2 contractions are case-insensitive; the GPT-2 regex (smollm) is not.
+        EXPECT_TRUE(split(p, "I'M") == (p == PT::SmolLM ? V{"I", "'", "M"} : V{"I", "'M"}));
+    }
+    // Regex differences: one non-letter may prefix a word (Llama-3/Qwen2) but not in GPT-2; newlines join
+    // the preceding punctuation run; smollm isolates digits before the GPT-2 regex.
+    EXPECT_TRUE(split(PT::Qwen2, "(hello) x") == (V{"(hello", ")", " x"}));
+    EXPECT_TRUE(split(PT::Gpt2, "(hello) x") == (V{"(", "hello", ")", " x"}));
+    EXPECT_TRUE(split(PT::Llama3, "ok.\n\nNext") == (V{"ok", ".\n\n", "Next"}));
+    EXPECT_TRUE(split(PT::Llama3, "a \n b") == (V{"a", " \n", " b"}));
+    EXPECT_TRUE(split(PT::Gpt2, "x 2024 y") == (V{"x", " 2024", " y"}));
+    EXPECT_TRUE(split(PT::SmolLM, "x 2024 y") == (V{"x", " ", "2", "0", "2", "4", " y"}));
+    EXPECT_TRUE(split(PT::Gpt2, "tab\tx") == (V{"tab", "\t", "x"}));
+    EXPECT_TRUE(split(PT::Llama3, "tab\tx") == (V{"tab", "\tx"}));
+    // UTF-8 letters / numbers / punctuation / Unicode whitespace.
+    EXPECT_TRUE(split(PT::Llama3, "Ol\xC3\xA1, \xE4\xB8\x96\xE7\x95\x8C! \xC2\xBD") ==
+                (V{"Ol\xC3\xA1", ",", " \xE4\xB8\x96\xE7\x95\x8C", "!", " ", "\xC2\xBD"})); // "Olá, 世界! ½"
+    EXPECT_TRUE(split(PT::Qwen2, "\xD9\xA1\xD9\xA2 caf\xC3\xA9\xC2\xA0x") ==                      // "١٢ café x"
+                (V{"\xD9\xA1", "\xD9\xA2", " caf\xC3\xA9", "\xC2\xA0x"}));
+    EXPECT_TRUE(split(PT::Llama3, "hi \xF0\x9F\x98\x80\xF0\x9F\x98\x80!") == (V{"hi", " \xF0\x9F\x98\x80\xF0\x9F\x98\x80!"})); // emoji = other
+    // Concatenating the pieces always restores the input (also for invalid UTF-8).
+    const std::string messy = "A\xFF\xC3 b'S  \r\n\t9\xE2\x80\x83z";
+    for (PT p : {PT::Gpt2, PT::Llama3, PT::Smaug, PT::Qwen2, PT::SmolLM}) {
+        std::string joined;
+        for (const auto& pc : split(p, messy)) { EXPECT_TRUE(!pc.empty()); joined += pc; }
+        EXPECT_EQ(joined, messy);
+    }
+    // The Inkling2 / Qwen4 (tokenizer.json) splitter is untouched and remains the default.
+    EXPECT_TRUE(split(PT::Legacy, "I'm") == (V{"I", "'", "m"}));
+    EXPECT_TRUE(Tokenizer{}.pre_tokenizer == PT::Legacy);
+
+    // Range tables: sorted, non-ASCII, and numbers/other disjoint.
+    auto sorted = [](const ink::pretok::CpRange* r, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            if (r[i].lo > r[i].hi || r[i].lo < 0x80) return false;
+            if (i && r[i].lo <= r[i - 1].hi) return false;
+        }
+        return true;
+    };
+    EXPECT_TRUE(sorted(ink::pretok::kNumberRanges, std::size(ink::pretok::kNumberRanges)));
+    EXPECT_TRUE(sorted(ink::pretok::kOtherRanges, std::size(ink::pretok::kOtherRanges)));
+    for (const auto& nr : ink::pretok::kNumberRanges)
+        for (const auto& orr : ink::pretok::kOtherRanges) EXPECT_TRUE(nr.hi < orr.lo || orr.hi < nr.lo);
+
+    // Token IDs end to end through a GGUF tokenizer: "'m" is one token (merge "' m"); "hello" is in the vocab
+    // without a merge path, so only llama-bpe (ignore_merges) emits it whole.
+    std::vector<std::string> toks = e7::gpt2_byte_tokens();
+    toks.push_back("'m");
+    toks.push_back("hello");
+    const int32_t id_m = 256, id_hello = 257;
+    for (const char* pre : {"qwen2", "llama-bpe", "deepseek-r1-qwen", "smollm", "smaug-bpe"}) {
+        Tokenizer t;
+        t.load_from_vocab(toks, nullptr, {"' m"}, true);
+        t.pre_tokenizer = Tokenizer::pre_tokenizer_from_gguf(pre);
+        EXPECT_TRUE(t.encode("I'm", false) == (std::vector<int32_t>{'I', id_m}));
+        const bool whole = std::string(pre) == "llama-bpe";
+        EXPECT_TRUE(t.encode("hello", false) ==
+                    (whole ? std::vector<int32_t>{id_hello} : std::vector<int32_t>{'h', 'e', 'l', 'l', 'o'}));
+        EXPECT_EQ(t.decode(t.encode("I'm hello 12345\n\n", false)), std::string("I'm hello 12345\n\n"));
+    }
+    Tokenizer legacy;
+    legacy.load_from_vocab(toks, nullptr, {"' m"}, true);
+    EXPECT_TRUE(legacy.encode("I'm", false) == (std::vector<int32_t>{'I', '\'', 'm'})); // the old behaviour
+
+    // configure_tokenizer_from_gguf reads tokenizer.ggml.pre from the file.
+    {
+        e7::TinySpec s;
+        s.template_kind = "r1";
+        const std::string path = e7::tmp_path("tiny_pre_r1.gguf");
+        e7::build_tiny_gguf(s, path);
+        ink::gguf::GgufFile g;
+        g.open(path);
+        Tokenizer t;
+        ink::configure_tokenizer_from_gguf(g, ink::detect_from_gguf(g), t, true);
+        EXPECT_TRUE(t.pre_tokenizer == PT::Qwen2);
+        std::remove(path.c_str());
+    }
+
+    // Real downloaded GGUFs (when present): their tokenizer.ggml.pre is known and "I'm" -> ["I", "'m"].
+    struct Real { const char* file; const char* pre; PT want; };
+    const Real reals[] = {
+        {"/home/pin/projects/llm/models/gguf/DeepSeek-R1-Distill-Qwen-1.5B-Q4_0.gguf", "deepseek-r1-qwen", PT::Qwen2},
+        {"/home/pin/projects/llm/models/gguf/Qwen3-1.7B-Q4_0.gguf", "qwen2", PT::Qwen2},
+        {"/home/pin/projects/llm/models/gguf/SmolLM3-3B-Q4_0.gguf", "smaug-bpe", PT::Smaug},
+    };
+    for (const auto& r : reals) {
+        if (access(r.file, R_OK) != 0) {
+            printf("  (skipped: %s not readable)\n", r.file);
+            continue;
+        }
+        ink::gguf::GgufFile g;
+        g.open(r.file);
+        EXPECT_EQ(g.get_str("tokenizer.ggml.pre"), std::string(r.pre));
+        Tokenizer t;
+        ink::configure_tokenizer_from_gguf(g, ink::detect_from_gguf(g), t, true);
+        EXPECT_TRUE(t.pre_tokenizer == r.want);
+        auto ids = t.encode("I'm sure they're here, don't worry: 12345", false);
+        std::vector<std::string> pieces;
+        for (int32_t id : ids) pieces.push_back(t.decode_token(id));
+        EXPECT_TRUE(pieces.size() >= 2 && pieces[0] == "I" && pieces[1] == "'m");
+        EXPECT_EQ(t.decode(ids), std::string("I'm sure they're here, don't worry: 12345"));
+        std::string shown;
+        for (const auto& pc : pieces) shown += "[" + pc + "]";
+        printf("  [%s] pre=%s: %s\n", std::filesystem::path(r.file).filename().c_str(), r.pre, shown.c_str());
+    }
+}
+
+// ---- Codex E7.1 review, H3: Llama-3 RoPE frequency scaling from metadata ----
+namespace e7 {
+// Meta's reference (llama3 apply_scaling), written independently of RopeTable.
+static double ref_llama3_inv_freq(double f, double factor, double lo, double hi, double orig) {
+    const double pi = 3.14159265358979323846;
+    double wavelen = 2.0 * pi / f;
+    if (wavelen < orig / hi) return f;
+    if (wavelen > orig / lo) return f / factor;
+    double smooth = (orig / wavelen - lo) / (hi - lo);
+    return (1.0 - smooth) * f / factor + smooth * f;
+}
+} // namespace e7
+
+static void test_generic_llama3_rope_scaling() {
+    // 1) Llama 3.1 parameters: theta 500000, 128-dim rotary, factor 8, low 1, high 4, original context 8192.
+    ink::GenericConfig c;
+    c.rope_dim = 128;
+    c.rope_theta = 500000.0f;
+    c.rope_scaling_type = "llama3";
+    c.rope_scaling_factor = 8.0f;
+    c.rope_low_freq_factor = 1.0f;
+    c.rope_high_freq_factor = 4.0f;
+    c.rope_orig_ctx = 8192;
+    ink::RopeTable t;
+    t.build(c, nullptr);
+    EXPECT_EQ(t.inv_freq.size(), (size_t)64);
+    EXPECT_EQ(t.mscale, 1.0f);
+    const double pi = 3.14159265358979323846;
+    int n_high = 0, n_mid = 0, n_low = 0;
+    std::vector<float> cs(128);
+    const int64_t pos = 131000;
+    t.angles(pos, cs.data());
+    double max_unscaled_gap = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        const double base = std::pow(500000.0, -2.0 * i / 128.0);
+        const double wavelen = 2.0 * pi / base;
+        const double want = e7::ref_llama3_inv_freq(base, 8.0, 1.0, 4.0, 8192.0);
+        if (wavelen < 2048.0) { ++n_high; EXPECT_TRUE(std::fabs(want - base) <= 1e-15); }
+        else if (wavelen > 8192.0) { ++n_low; EXPECT_TRUE(std::fabs(want - base / 8.0) <= 1e-15); }
+        else { ++n_mid; EXPECT_TRUE(want > base / 8.0 && want < base); }
+        EXPECT_TRUE(std::fabs((double)t.inv_freq[(size_t)i] - want) <= 1e-7 * want);
+        // Angles at 128K: cos/sin(pos * inv_freq) within the float rounding of inv_freq.
+        const double tol = (double)pos * want * 2.4e-7 + 1e-5;
+        EXPECT_TRUE(std::fabs(cs[(size_t)(2 * i)] - std::cos((double)pos * want)) <= tol);
+        EXPECT_TRUE(std::fabs(cs[(size_t)(2 * i + 1)] - std::sin((double)pos * want)) <= tol);
+        if (wavelen > 8192.0) {
+            double gap = std::fabs(std::cos((double)pos * base) - std::cos((double)pos * want));
+            max_unscaled_gap = std::max(max_unscaled_gap, gap / tol);
+        }
+    }
+    printf("  [llama3-rope] bands high/smooth/low = %d/%d/%d; unscaled cos at pos %lld is off by up to %.0fx the tolerance\n",
+           n_high, n_mid, n_low, (long long)pos, max_unscaled_gap);
+    EXPECT_TRUE(n_high > 0 && n_mid > 0 && n_low > 0);
+    EXPECT_TRUE(max_unscaled_gap > 100.0); // the test would catch the old (unscaled) frequencies
+    EXPECT_EQ(t.inv_freq[0], 1.0f);
+    // Exact smooth-band value for one pair (i = 32, wavelength ~4443): smooth = (8192 / wavelen - 1) / 3.
+    {
+        const double base = std::pow(500000.0, -64.0 / 128.0), wl = 2.0 * pi / base;
+        EXPECT_TRUE(wl > 2048.0 && wl < 8192.0);
+        const double sm = (8192.0 / wl - 1.0) / 3.0;
+        EXPECT_TRUE(sm > 0.0 && sm < 1.0);
+        EXPECT_TRUE(std::fabs((double)t.inv_freq[32] - ((1.0 - sm) * base / 8.0 + sm * base)) <= 1e-7 * base);
+    }
+    // Same table helper also used for rope_freqs files: never scale twice.
+    std::vector<float> ff(64, 2.0f);
+    ink::RopeTable tf;
+    tf.build(c, &ff);
+    for (int i = 0; i < 64; ++i) {
+        const double base = std::pow(500000.0, -2.0 * i / 128.0) / 2.0;
+        EXPECT_TRUE(std::fabs((double)tf.inv_freq[(size_t)i] - base) <= 1e-7 * base);
+    }
+
+    // 2) GGUF metadata path with only rope.scaling.type = "llama3": Llama 3.1 defaults are applied.
+    e7::TinySpec s;
+    s.arch = "llama";
+    s.bias = false;
+    s.template_kind = "llama3";
+    s.extra_str = {{"llama.rope.scaling.type", "llama3"}};
+    const std::string p_meta = e7::tmp_path("tiny_llama3_rope.gguf");
+    e7::build_tiny_gguf(s, p_meta);
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.load(p_meta, 4096, 64, 1);
+    EXPECT_EQ(m.cfg.rope_scaling_factor, 8.0f);
+    EXPECT_EQ(m.cfg.rope_orig_ctx, (int64_t)8192);
+    EXPECT_EQ(m.cfg.rope_low_freq_factor, 1.0f);
+    EXPECT_EQ(m.cfg.rope_high_freq_factor, 4.0f);
+    n_high = n_mid = n_low = 0;
+    for (int i = 0; i < 32; ++i) {
+        const double base = std::pow(10000.0, -2.0 * i / 64.0), wl = 2.0 * pi / base;
+        n_high += wl < 2048.0;
+        n_low += wl > 8192.0;
+        n_mid += wl >= 2048.0 && wl <= 8192.0;
+        const double want = e7::ref_llama3_inv_freq(base, 8.0, 1.0, 4.0, 8192.0);
+        EXPECT_TRUE(std::fabs((double)m.rope.inv_freq[(size_t)i] - want) <= 1e-7 * want);
+    }
+    EXPECT_TRUE(n_high > 0 && n_mid > 0 && n_low > 0);
+    // Explicit metadata overrides the defaults.
+    s.extra_f32 = {{"llama.rope.scaling.factor", 32.0f}, {"llama.rope.scaling.low_freq_factor", 2.0f},
+                   {"llama.rope.scaling.high_freq_factor", 8.0f}};
+    e7::build_tiny_gguf(s, p_meta);
+    m.load(p_meta, 4096, 64, 1);
+    for (int i = 0; i < 32; ++i) {
+        const double base = std::pow(10000.0, -2.0 * i / 64.0);
+        const double want = e7::ref_llama3_inv_freq(base, 32.0, 2.0, 8.0, 8192.0);
+        EXPECT_TRUE(std::fabs((double)m.rope.inv_freq[(size_t)i] - want) <= 1e-7 * want);
+    }
+
+    // 3) rope_freqs.weight + llama3 metadata: the tensor wins (no double scaling); a later reload of a
+    //    checkpoint without rope_freqs must not inherit the previous factors.
+    s.extra_f32.clear();
+    s.rope_freqs = 4.0f;
+    const std::string p_freqs = e7::tmp_path("tiny_llama3_freqs.gguf");
+    e7::build_tiny_gguf(s, p_freqs);
+    m.load(p_freqs, 4096, 64, 1);
+    for (int i = 0; i < 32; ++i) {
+        const double want = std::pow(10000.0, -2.0 * i / 64.0) / 4.0;
+        EXPECT_TRUE(std::fabs((double)m.rope.inv_freq[(size_t)i] - want) <= 1e-7 * want);
+    }
+    e7::TinySpec plain;
+    plain.arch = "llama";
+    plain.bias = false;
+    plain.template_kind = "llama3";
+    const std::string p_plain = e7::tmp_path("tiny_llama_plain.gguf");
+    e7::build_tiny_gguf(plain, p_plain);
+    m.load(p_plain, 4096, 64, 1);
+    for (int i = 0; i < 32; ++i) {
+        const double want = std::pow(10000.0, -2.0 * i / 64.0);
+        EXPECT_TRUE(std::fabs((double)m.rope.inv_freq[(size_t)i] - want) <= 1e-7 * want);
+    }
+    int32_t z[3] = {5, 6, 7};
+    EXPECT_TRUE(m.forward_and_greedy(z, 3, 0, 0) >= 0);
+    std::remove(p_meta.c_str());
+    std::remove(p_freqs.c_str());
+    std::remove(p_plain.c_str());
+}
+
 static void test_gguf_real_qwen35_header_if_present() {
     const std::string path = "/home/pin/projects/llm/models/qwen35-4b/Qwen3.5-4B-Q5_K_M.gguf";
     if (access(path.c_str(), R_OK) != 0) {
@@ -4324,6 +4755,9 @@ int main() {
     run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
     run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
+    run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
+    run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
+    run_test("test_generic_llama3_rope_scaling", test_generic_llama3_rope_scaling);
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

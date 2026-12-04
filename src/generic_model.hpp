@@ -7,7 +7,7 @@
 //   x += Wdown * (silu(Wgate*n(x)) * Wup*n(x))                                                (SwiGLU)
 // with RMSNorm everywhere, optional Q/K bias (Qwen2/2.5, DeepSeek-R1-Distill-Qwen), optional per-head Q/K
 // RMSNorm (Qwen3), RoPE in GGML "norm" (llama) or "neox" (qwen) layout, partial rotary, linear / YaRN /
-// llama3 (rope_freqs) scaling. Weights stay memory-mapped in their GGUF encoding
+// llama3 (rope_freqs tensor or rope.scaling.type metadata) scaling. Weights stay memory-mapped in their GGUF encoding
 // (F32/F16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K) and are consumed by the fused vec_dot kernels (AVX2/FMA when built
 // with -mavx2 -mfma, scalar otherwise).
 //
@@ -18,6 +18,7 @@
 // Qwen4Model; speculative decoding / vision / paged prefix cache hooks are inert stubs.
 #include "gguf_loader.hpp"
 #include "model_family.hpp"
+#include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "tokenizer.hpp"
 #include <algorithm>
@@ -169,9 +170,12 @@ struct GenericConfig {
     int rope_dim = 0;
     bool rope_neox = false;
     int64_t context_length = 0;
-    std::string rope_scaling_type; // "", "none", "linear", "yarn"
+    std::string rope_scaling_type; // "", "none", "linear", "yarn", "llama3"
     float rope_scaling_factor = 1.0f;
     int64_t rope_orig_ctx = 0;
+    // Llama-3 ("llama3") frequency-dependent scaling; defaults are Llama 3.1's (read_config fills them).
+    float rope_low_freq_factor = 1.0f;
+    float rope_high_freq_factor = 4.0f;
     float yarn_beta_fast = 32.0f;
     float yarn_beta_slow = 1.0f;
     float yarn_ext_factor = -1.0f; // <0: auto (1 for yarn, 0 otherwise)
@@ -199,6 +203,21 @@ struct GenericLayer {
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
 };
 
+// Llama-3 RoPE frequency scaling (Meta's apply_scaling / HF rope_type "llama3"): high-frequency pairs
+// (wavelength < orig_ctx / high_freq_factor) are kept, low-frequency pairs (wavelength > orig_ctx /
+// low_freq_factor) are divided by `factor`, and the band in between is interpolated smoothly.
+inline double llama3_scaled_inv_freq(double inv_freq, double factor, double low_freq_factor, double high_freq_factor,
+                                     double orig_ctx) {
+    const double kTwoPi = 2.0 * 3.14159265358979323846;
+    const double wavelen = kTwoPi / inv_freq;
+    const double high_freq_wavelen = orig_ctx / high_freq_factor;
+    const double low_freq_wavelen = orig_ctx / low_freq_factor;
+    if (wavelen < high_freq_wavelen) return inv_freq;
+    if (wavelen > low_freq_wavelen || high_freq_factor <= low_freq_factor) return inv_freq / factor;
+    const double smooth = (orig_ctx / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor);
+    return (1.0 - smooth) * (inv_freq / factor) + smooth * inv_freq;
+}
+
 // Precomputed RoPE frequencies (YaRN/linear/llama3 folded into an effective inverse frequency per pair).
 struct RopeTable {
     std::vector<float> inv_freq; // [rope_dim / 2]
@@ -210,6 +229,10 @@ struct RopeTable {
         mscale = 1.0f;
         std::string st = c.rope_scaling_type;
         float factor = c.rope_scaling_factor > 0.0f ? c.rope_scaling_factor : 1.0f;
+        // rope_freqs.weight already encodes the llama3 per-pair factors (llama.cpp convert): never apply both.
+        const bool has_freq_factors = freq_factors && !freq_factors->empty();
+        const bool llama3 = st == "llama3" && !has_freq_factors && factor != 1.0f;
+        const double llama3_orig_ctx = c.rope_orig_ctx > 0 ? (double)c.rope_orig_ctx : 8192.0;
         bool scaled = (st == "linear" || st == "yarn") && factor != 1.0f;
         float freq_scale = scaled ? 1.0f / factor : 1.0f;
         float ext = c.yarn_ext_factor >= 0.0f ? c.yarn_ext_factor : (st == "yarn" ? 1.0f : 0.0f);
@@ -230,6 +253,10 @@ struct RopeTable {
         for (int i = 0; i < half; ++i) {
             double base = std::pow((double)c.rope_theta, -2.0 * i / (double)c.rope_dim);
             if (freq_factors && i < (int)freq_factors->size() && (*freq_factors)[i] > 0.0f) base /= (*freq_factors)[i];
+            if (llama3) {
+                base = llama3_scaled_inv_freq(base, factor, c.rope_low_freq_factor, c.rope_high_freq_factor,
+                                              llama3_orig_ctx);
+            }
             double eff = base * freq_scale;
             if (ext != 0.0f) {
                 double y = ((double)i - corr0) / std::max(0.001, (double)(corr1 - corr0));
@@ -311,6 +338,13 @@ inline void configure_tokenizer_from_gguf(const gguf::GgufFile& g, const ModelFa
     }
     static const std::vector<std::string> kNoMerges;
     tok.load_from_vocab(*tokens, g.get_arr_num("tokenizer.ggml.token_type"), merges ? *merges : kNoMerges, quiet);
+    const std::string pre = g.get_str("tokenizer.ggml.pre");
+    bool pre_known = true;
+    tok.pre_tokenizer = Tokenizer::pre_tokenizer_from_gguf(pre, &pre_known);
+    if (!pre_known && !quiet) {
+        fprintf(stderr, "[warpgrid] warning: unknown tokenizer.ggml.pre '%s', using the %s pre-tokenizer\n", pre.c_str(),
+                Tokenizer::pre_tokenizer_name(tok.pre_tokenizer));
+    }
     const std::string& arch = fam.arch;
     if (fam.family == ModelFamily::DeepSeekDistill) {
         tok.set_chat_template(Tokenizer::ChatTemplate::DeepSeekR1);
@@ -339,7 +373,10 @@ public:
     int max_slots = 4;
     int max_seq_len = 32768;
     int max_batch_tokens = 512;
-    int num_kv_blocks = 0; // paged prefix cache disabled (in-place slot reuse still works)
+    // Logical KV block budget for OpenAIServer's block allocator (kKvBlockSize tokens per block). The engine
+    // keeps its own lazily-paged per-slot KV (set_slot_block_table is a no-op), but the server refuses to
+    // prefill/decode when its pool is empty, so size it for every slot at max_seq_len: set in load().
+    int num_kv_blocks = 0;
     int num_snapshots = 0;
     int draft_k = 0;
     int tp_size = 1;
@@ -376,6 +413,7 @@ public:
             }
         }
         gguf.open(file);
+        rope_freq_factors_.clear(); // a reload must not inherit the previous checkpoint's rope_freqs.weight
         family_info = detect_from_gguf(gguf);
         if (!family_info.runnable_generic) {
             throw std::runtime_error("generic engine cannot run '" + family_info.arch + "' (" +
@@ -398,6 +436,7 @@ public:
         max_seq_len = max_seq;
         max_batch_tokens = std::max(1, max_chunk);
         max_slots = std::max(1, n_slots);
+        num_kv_blocks = max_slots * ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
         if (kv_page_tokens <= 0) kv_page_tokens = 256;
         if (kv_type != KvCacheType::F16 && cfg.head_dim % 32 != 0) {
             if (!quiet) fprintf(stderr, "[generic] head_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", cfg.head_dim);
@@ -557,9 +596,14 @@ private:
         cfg.rope_neox = gguf_arch_uses_neox_rope(cfg.arch);
         cfg.context_length = g.arch_int("context_length", 0);
         cfg.rope_scaling_type = g.get_str(cfg.arch + ".rope.scaling.type");
-        cfg.rope_scaling_factor = (float)g.arch_f("rope.scaling.factor", 1.0);
+        const bool llama3_rope = cfg.rope_scaling_type == "llama3";
+        cfg.rope_scaling_factor = (float)g.arch_f("rope.scaling.factor", llama3_rope ? 8.0 : 1.0);
         if (cfg.rope_scaling_factor <= 0.0f) cfg.rope_scaling_factor = 1.0f;
-        cfg.rope_orig_ctx = g.arch_int("rope.scaling.original_context_length", 0);
+        cfg.rope_orig_ctx = g.arch_int("rope.scaling.original_context_length", llama3_rope ? 8192 : 0);
+        cfg.rope_low_freq_factor = (float)g.arch_f("rope.scaling.low_freq_factor", 1.0);
+        cfg.rope_high_freq_factor = (float)g.arch_f("rope.scaling.high_freq_factor", 4.0);
+        if (cfg.rope_low_freq_factor <= 0.0f) cfg.rope_low_freq_factor = 1.0f;
+        if (cfg.rope_high_freq_factor <= 0.0f) cfg.rope_high_freq_factor = 4.0f;
         cfg.yarn_beta_fast = (float)g.arch_f("rope.scaling.yarn_beta_fast", 32.0);
         cfg.yarn_beta_slow = (float)g.arch_f("rope.scaling.yarn_beta_slow", 1.0);
         cfg.yarn_ext_factor = (float)g.arch_f("rope.scaling.yarn_ext_factor", -1.0);
