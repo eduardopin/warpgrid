@@ -5,8 +5,8 @@
 // SPIR-V 1.0 Core (Shader capability, Uniform+BufferBlock storage buffers, PushConstant blocks,
 // Workgroup shared memory, GLSL.std.450), so the same words run on every Vulkan 1.1+ driver:
 // Intel ANV (UHD/Iris Xe/Arc), AMD RADV, NVIDIA, Apple MoltenVK and Mesa Lavapipe. No extension
-// and no optional feature is required (fp16 GGUF scales are read with GLSL.std.450
-// UnpackHalf2x16 from 32-bit words; no Float16/Int8/8-bit-storage capability).
+// and no optional feature is required (fp16 GGUF scales are decoded exactly, subnormals included,
+// with integer ops from 32-bit words; no Float16/Int8/8-bit-storage capability).
 //
 // Kernels (all workgroups are kLocalSize x 1 x 1 invocations, 128 = the Vulkan guaranteed minimum
 // of maxComputeWorkGroupInvocations):
@@ -879,6 +879,27 @@ inline std::vector<uint32_t> k_gemv_f32(uint32_t* nb = nullptr, uint32_t* pb = n
 
 enum class Q4Fmt { F32Scale, GgufQ4_0, GgufQ4_1 };
 
+// Exact IEEE fp16 -> fp32 of the low 16 bits of `h` (u32; upper bits ignored), for every half pattern.
+// GLSL.std.450 UnpackHalf2x16 may flush fp16 subnormals to zero, which would zero tiny GGUF d/m
+// scales; this matches fp16_to_f32 in vulkan_kernels.hpp bit for bit:
+//   e == 0  : +-mant * 2^-24 (ConvertUToF of mant < 2^10 and a power-of-two scale are exact, and the
+//             result is >= 2^-24, an fp32 normal, so no fp32 denormal is ever produced)
+//   e == 31 : sign | 0x7F800000 | mant << 13      (inf / NaN, payload kept)
+//   else    : sign | (e + 112) << 23 | mant << 13
+inline Val half_to_f32(Module& m, Val h) {
+    const Val e = (h >> 10) & 31.0;
+    const Val mant = h & 1023.0;
+    const Val sign = (h & 32768.0) << 16;
+    const Val mbits = mant << 13;
+    const Val en = (e + 112.0) << 23;
+    const Val norm = sign | en | mbits;
+    const Val infnan = (sign | 2139095040.0) | mbits;  // 0x7F800000
+    const Val sub_f = m.to_f32(mant) * 0x1.0p-24;
+    const Val sub = m.op(op::Bitcast, Ty::U32, {sub_f}) | sign;
+    const Val hi = m.select(m.eq(e, 31), infnan, norm);
+    return m.bitcast_f32(m.select(m.eq(e, 0), sub, hi));
+}
+
 // y[M] (+)= dequant(Wq)[M,K] x[K]; K % 32 == 0. Element j (0..15) of a block is the low nibble of qs[j],
 // element j+16 the high nibble (ggml order).
 //   F32Scale (gemv_q4_0):       20 B = f32 d | qs[16];        w = (q - 8) * d
@@ -967,8 +988,7 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                 const Val ns = 16.0 - s16;       // 16 or 0
                 const Val dw = m.load(W[wi]);
                 const Val dh = dw >> s16;
-                const Val dv = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {dh});
-                d = dv[0];
+                d = half_to_f32(m, dh);
                 const Val wb = wi + w0;
                 Val words[WPL + 1];
                 for (uint32_t k = 0; k <= WPL; ++k) words[k] = m.load(W[wb + k]);
@@ -984,9 +1004,9 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                 if (fmt == Q4Fmt::F32Scale) {
                     d = m.bitcast_f32(hdr);
                 } else {
-                    const Val dm = m.ext(glsl::UnpackHalf2x16, Ty::V2F, {hdr});
-                    d = dm[0];
-                    mn = dm[1];
+                    d = half_to_f32(m, hdr);
+                    const Val mh = hdr >> 16u;
+                    mn = half_to_f32(m, mh);
                 }
             }
             Val t{};

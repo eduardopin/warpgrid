@@ -398,6 +398,55 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
         }
     }
 
+    // fp16 subnormal d/m scales must decode exactly (GLSL UnpackHalf2x16 may flush them to zero). One
+    // row per scale pattern; nibbles and x are chosen so every product in a row has the same sign (no
+    // cancellation), and x ~ 2^24 so the outputs are O(1): a flushed scale gives a relative error of 1
+    // (parity()'s max(1, |ref|) floor would hide it), so the check is relative per row and got != 0.
+    // nb = 3 (odd) puts Q4_0 blocks on both 4-byte and 2-byte offsets.
+    for (GgufQ4 f : {GgufQ4::Q4_0, GgufQ4::Q4_1}) {
+        const char* fname = f == GgufQ4::Q4_0 ? "gemv_q4_0_gguf(18B)" : "gemv_q4_1_gguf(20B)";
+        // {d, m}: subnormals of both signs (min, max, mid), signed zero m, normal controls.
+        const std::vector<std::pair<uint16_t, uint16_t>> scales = {
+            {0x0001, 0x0001}, {0x03FF, 0x0200}, {0x8001, 0x8001}, {0x83FF, 0x8000}, {0x0200, 0x03FF},
+            {0x0001, 0x0000}, {0x8200, 0x83FF}, {0x0400, 0x0001}, {0x3C00, 0x0002}};
+        const uint32_t M = static_cast<uint32_t>(scales.size()), K = 96, nb = K / 32;  // M = 9: tail rows
+        const size_t bb = gguf_block_bytes(f), raw = gguf_q4_bytes(f, M, K);
+        Rng srng(f == GgufQ4::Q4_0 ? 401 : 402);  // own stream: leaves the shared rng sequence untouched
+        std::vector<uint8_t> q(raw);
+        for (uint32_t r = 0; r < M; ++r)
+            for (uint32_t b = 0; b < nb; ++b) {
+                uint8_t* blk = q.data() + (size_t(r) * nb + b) * bb;
+                std::memcpy(blk, &scales[r].first, 2);
+                if (f == GgufQ4::Q4_1) std::memcpy(blk + 2, &scales[r].second, 2);
+                // Q4_0: nibbles 9..15 (q - 8 > 0); Q4_1: 1..15 (d and m share a sign).
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint32_t lo = f == GgufQ4::Q4_0 ? 9 + srng.next() % 7 : 1 + srng.next() % 15;
+                    const uint32_t hi = f == GgufQ4::Q4_0 ? 9 + srng.next() % 7 : 1 + srng.next() % 15;
+                    blk[(f == GgufQ4::Q4_0 ? 2 : 4) + j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        auto x = rand_vec(srng, K, 0.5f, 1.0f);
+        for (float& v : x) v *= 0x1.0p24f;
+        std::vector<float> want(M);
+        ref::gemv_gguf_q4(f, q.data(), x.data(), want.data(), M, K);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), raw), bx(ctx, K * 4), by(ctx, M * 4);
+        bx.upload(x);
+        run_one(ctx, [&](VkBatch& b) { k.gemv_gguf_q4(b, f, bW, bx, by, M, K); });
+        const auto got = by.download_vec<float>(M);
+        bool ok = true;
+        double worst = 0;
+        size_t wi = 0;
+        for (uint32_t r = 0; r < M; ++r) {
+            const double rel = std::fabs(double(got[r]) - want[r]) / std::fabs(double(want[r]));
+            if (!(rel <= worst)) worst = rel, wi = r;
+            ok = ok && want[r] != 0.0f && got[r] != 0.0f && rel <= 1e-5;
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "%s fp16 subnormal d/m exact (no flush) rel_err=%.2e worst d=0x%04X got=%.6g ref=%.6g",
+                      fname, worst, scales[wi].first, double(got[wi]), double(want[wi]));
+        report(ok, buf);
+    }
+
     for (auto [rows, n, amp] : {std::tuple<uint32_t, uint32_t, float>{4, 1000, 20.0f}, {1, 151936, 30.0f}, {2, 1, 5.0f}}) {
         auto x = rand_vec(rng, size_t(rows) * n, -amp, amp);
         std::vector<float> want(x.size());
