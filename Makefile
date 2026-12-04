@@ -148,9 +148,10 @@ endif
 endif
 
 # Portable Vulkan compute backend (opt-in; needs only <vulkan/vulkan.h> and the Vulkan loader).
+# SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spirv_shaders.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp
 VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function
 VULKAN_LDFLAGS := -lvulkan -lpthread -ldl
 

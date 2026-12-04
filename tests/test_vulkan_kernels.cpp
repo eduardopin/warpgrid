@@ -12,6 +12,7 @@
 #include "../src/vulkan/vulkan_kernels.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -51,15 +53,70 @@ void parity(const std::string& what, const std::vector<float>& got, const std::v
 // ---------------------------------------------------------------------------
 // Host-only tests (no GPU needed)
 // ---------------------------------------------------------------------------
+uint64_t fnv1a(const std::vector<uint32_t>& w) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t v : w)
+        for (int b = 0; b < 4; ++b) h = (h ^ ((v >> (8 * b)) & 0xFF)) * 1099511628211ull;
+    return h;
+}
+
+double g_spirv_cold_ms = -1, g_spirv_warm_ms = -1;
+
 void host_tests() {
     std::printf("== host tests ==\n");
-    // SPIR-V table sanity
-    bool ok = static_cast<uint32_t>(Kernel::count) == 7;
-    for (const auto& s : spirv::kShaders)
-        ok = ok && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 && s.words > 5 &&
+    // Runtime SPIR-V codegen: first (cold) build of all kernels = the startup cost, then the median of
+    // warm rebuilds. Measured before anything else touches the builder.
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        auto cold = spirv::build_all();
+        auto t1 = std::chrono::steady_clock::now();
+        g_spirv_cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::vector<double> warm;
+        for (int i = 0; i < 25; ++i) {
+            auto a = std::chrono::steady_clock::now();
+            auto s = spirv::build_all();
+            auto z = std::chrono::steady_clock::now();
+            warm.push_back(std::chrono::duration<double, std::milli>(z - a).count());
+        }
+        std::sort(warm.begin(), warm.end());
+        g_spirv_warm_ms = warm[warm.size() / 2];
+        size_t words = 0;
+        for (const auto& s : cold) words += s.code.size();
+        char nm[160];
+        std::snprintf(nm, sizeof(nm), "runtime SPIR-V codegen: %zu kernels, %zu words in %.3f ms cold / %.3f ms warm (< 2 ms)",
+                      cold.size(), words, g_spirv_cold_ms, g_spirv_warm_ms);
+        report(g_spirv_cold_ms < 2.0 && g_spirv_warm_ms < 2.0, nm);
+    }
+    // SPIR-V table sanity + structural validation of every module
+    const auto& shaders = spirv::shaders();
+    bool ok = static_cast<uint32_t>(Kernel::count) == 9 && shaders.size() == 9;
+    std::string why;
+    for (const auto& s : shaders) {
+        ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
              s.num_bindings >= 1 && s.num_bindings <= 4 && s.push_constant_bytes % 4 == 0 &&
              s.push_constant_bytes <= 128;  // 128 B is the guaranteed maxPushConstantsSize
-    report(ok, "7 SPIR-V 1.0 modules: magic, version, schema, bindings, push <= 128 B");
+        const std::string v = spirv::validate(s.code);
+        if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
+    }
+    report(ok && why.empty(), "9 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    // The 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
+    // (FNV-1a 64 of the words of the former generated header).
+    {
+        struct Golden { Kernel k; size_t words; uint64_t h; };
+        const Golden gold[] = {{Kernel::rmsnorm_f32, 967, 0xb9c72dd324048540ull},
+                               {Kernel::silu_mul_f32, 332, 0x6b126627006c237full},
+                               {Kernel::rope_f32, 828, 0xf817fe289e30530eull},
+                               {Kernel::gemv_f32, 999, 0xad743f6d5a3229e6ull},
+                               {Kernel::gemv_q4_0, 3243, 0x96fa3f863fdebe2bull},
+                               {Kernel::softmax_f32, 1462, 0x16d11f0095d0bd46ull},
+                               {Kernel::attn_decode_f32, 2070, 0x37aad6d370238814ull}};
+        bool same = true;
+        for (const auto& g : gold) {
+            const auto& s = shaders[static_cast<uint32_t>(g.k)];
+            same = same && s.code.size() == g.words && fnv1a(s.code) == g.h;
+        }
+        report(same, "7 existing kernels bit-identical to the pre-builder SPIR-V (FNV-1a 64)");
+    }
 
     // Q4_0 round trip: |w - dq(q(w))| <= |d|/2 except the clamped side (nibble 15 instead of 16,
     // error up to |d|, same as llama.cpp), exact zero block, nibble order
@@ -93,6 +150,71 @@ void host_tests() {
         float d1;
         std::memcpy(&d1, &q1[0], 4);
         report(d1 == 1.0f && (q1[1] & 0xFF) == 0xF0, "Q4_0 layout: f32 d, elem j = low nibble, elem j+16 = high nibble");
+    }
+
+    // fp16 helpers (exact decode, round-to-nearest-even encode)
+    {
+        bool h = f32_to_fp16(1.0f) == 0x3C00 && f32_to_fp16(-2.0f) == 0xC000 && f32_to_fp16(65504.0f) == 0x7BFF &&
+                 f32_to_fp16(65520.0f) == 0x7C00 && f32_to_fp16(0.0f) == 0 && f32_to_fp16(std::ldexp(1.0f, -24)) == 1 &&
+                 f32_to_fp16(1.0f + std::ldexp(1.0f, -11)) == 0x3C00 &&                     // tie -> even
+                 f32_to_fp16(1.0f + 3 * std::ldexp(1.0f, -11)) == 0x3C02 &&                 // tie -> even (up)
+                 fp16_to_f32(0x3555) == 0x1.554p-2f && fp16_to_f32(0x0001) == std::ldexp(1.0f, -24) &&
+                 fp16_to_f32(0x8400) == -std::ldexp(1.0f, -14) && std::isinf(fp16_to_f32(0x7C00));
+        for (uint32_t v = 0; v < 0x7C00 && h; ++v)  // every finite half round-trips exactly
+            h = f32_to_fp16(fp16_to_f32(static_cast<uint16_t>(v))) == v &&
+                f32_to_fp16(fp16_to_f32(static_cast<uint16_t>(v | 0x8000))) == (v | 0x8000);
+        report(h, "fp16 <-> fp32: exact decode, RNE encode, all 63488 finite halves round-trip");
+    }
+
+    // Native GGUF Q4_0 (18 B) / Q4_1 (20 B): byte layout identical to ggml block_q4_0 / block_q4_1
+    {
+        std::vector<float> one(32, 0.0f);
+        one[0] = -8.0f;  // d = 1 -> nibble 0 at element 0 (low nibble, byte 2)
+        one[16] = 7.0f;  // element 16 -> high nibble of qs[0] = 15
+        auto q0 = quantize_gguf_q4(GgufQ4::Q4_0, one.data(), 1, 32);
+        uint16_t dh;
+        std::memcpy(&dh, q0.data(), 2);
+        bool l0 = q0.size() == 20 && gguf_q4_bytes(GgufQ4::Q4_0, 1, 32) == 18 && dh == 0x3C00 && q0[2] == 0xF0 && q0[3] == 0x88;
+        std::vector<float> ramp(32);
+        for (int j = 0; j < 32; ++j) ramp[j] = 0.5f * static_cast<float>(j) - 3.0f;  // min -3, d = 15.5/15
+        auto q1 = quantize_gguf_q4(GgufQ4::Q4_1, ramp.data(), 1, 32);
+        uint16_t d1, m1;
+        std::memcpy(&d1, q1.data(), 2);
+        std::memcpy(&m1, q1.data() + 2, 2);
+        bool l1 = q1.size() == 20 && d1 == f32_to_fp16(15.5f / 15.0f) && m1 == f32_to_fp16(-3.0f) && (q1[4] & 0xF) == 0 &&
+                  (q1[4 + 15] >> 4) == 15;
+        report(l0 && l1 && gguf_block_bytes(GgufQ4::Q4_0) == 18 && gguf_block_bytes(GgufQ4::Q4_1) == 20,
+               "GGUF layout: Q4_0 = fp16 d | qs[16] (18 B), Q4_1 = fp16 d | fp16 m | qs[16] (20 B), ggml nibble order");
+
+        // Round trip within half a step (+ fp16 rounding of d/m) for random rows, odd block counts.
+        Rng rng(11);
+        const size_t M = 3, K = 96;  // nb = 3 -> blocks alternate 4-byte / 2-byte alignment
+        std::vector<float> w(M * K), back(M * K);
+        rng.fill(w, -2.0f, 2.0f);
+        bool rt = true;
+        for (GgufQ4 f : {GgufQ4::Q4_0, GgufQ4::Q4_1}) {
+            auto q = quantize_gguf_q4(f, w.data(), M, K);
+            dequantize_gguf_q4(f, q.data(), M, K, back.data());
+            rt = rt && q.size() == pad4(gguf_q4_bytes(f, M, K));
+            for (size_t g = 0; g < M * K / 32; ++g) {
+                uint16_t h16;
+                std::memcpy(&h16, q.data() + g * gguf_block_bytes(f), 2);
+                const float d = std::fabs(fp16_to_f32(h16));
+                for (size_t j = 0; j < 32; ++j) {
+                    const size_t i = g * 32 + j;
+                    // clamped side of Q4_0 (nibble 15 for +8 d) may be off by a full step, like llama.cpp
+                    const float bound = d * (f == GgufQ4::Q4_0 ? 1.0f : 0.5f) + 4e-3f * std::fabs(w[i]) + 2e-3f;
+                    if (std::fabs(w[i] - back[i]) > bound) rt = false;
+                }
+            }
+            // double golden from raw bytes == double gemv over the float dequantization (to fp32 rounding)
+            std::vector<float> x(K), y1(M), y2(M);
+            rng.fill(x, -1.0f, 1.0f);
+            ref::gemv_gguf_q4(f, q.data(), x.data(), y1.data(), M, K);
+            ref::gemv(back.data(), x.data(), y2.data(), M, K);
+            rt = rt && max_err(y1.data(), y2.data(), M) < 1e-6;
+        }
+        report(rt, "GGUF Q4_0/Q4_1 round trip (odd nb), raw-byte double golden == dequantized golden");
     }
 
     // grid_2d covers every group exactly once-or-more and respects max_x
@@ -227,6 +349,104 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
         }
     }
 
+    // Native GGUF Q4_0 (18 B) / Q4_1 (20 B) straight from the raw tensor bytes vs the exact double golden.
+    // nb odd (K = 96, 4128) makes consecutive blocks alternate between 4-byte and 2-byte alignment and
+    // leaves M*nb*18 = 2 mod 4 (padded tail); M % 8 != 0 exercises the tail rows of the row tile.
+    for (GgufQ4 f : {GgufQ4::Q4_0, GgufQ4::Q4_1}) {
+        const char* fname = f == GgufQ4::Q4_0 ? "gemv_q4_0_gguf(18B)" : "gemv_q4_1_gguf(20B)";
+        for (auto [M, K] : {std::pair<uint32_t, uint32_t>{513, 2048}, {128, 14336}, {1, 32}, {3, 96}, {77, 4128},
+                            {2048, 8192}}) {
+            auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, K, -1.0f, 1.0f);
+            auto q = quantize_gguf_q4(f, W.data(), M, K);
+            auto y0 = rand_vec(rng, M, -1.0f, 1.0f);
+            const size_t raw = gguf_q4_bytes(f, M, K);
+            VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), raw), bx(ctx, K * 4), by(ctx, M * 4);
+            bx.upload(x);
+            for (bool acc : {false, true}) {
+                std::vector<float> want = y0;
+                ref::gemv_gguf_q4(f, q.data(), x.data(), want.data(), M, K, acc);
+                by.upload(y0);
+                run_one(ctx, [&](VkBatch& b) { k.gemv_gguf_q4(b, f, bW, bx, by, M, K, acc); });
+                parity(std::string(fname) + " M=" + std::to_string(M) + " K=" + std::to_string(K) + (acc ? " +=" : ""),
+                       by.download_vec<float>(M), want);
+            }
+        }
+        // Tensor living inside a bigger "mmap'd file" buffer: bound at an aligned offset, no copy/requant.
+        {
+            const uint32_t M = 33, K = 160;  // nb = 5 (odd)
+            auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, K, -1.0f, 1.0f);
+            auto q = quantize_gguf_q4(f, W.data(), M, K);
+            const uint64_t align = std::max<uint64_t>(32, ctx.info().min_storage_offset_align);
+            const uint64_t off = ((1000 + align - 1) / align) * align, raw = gguf_q4_bytes(f, M, K);
+            std::vector<uint8_t> file(off + pad4(raw), 0xA5);  // junk before and after the tensor
+            std::memcpy(file.data() + off, q.data(), raw);
+            VkBuf bfile(ctx, file.size()), bx(ctx, K * 4), by(ctx, M * 4);
+            bfile.upload(file.data(), file.size());
+            bx.upload(x);
+            std::vector<float> want(M);
+            ref::gemv_gguf_q4(f, q.data(), x.data(), want.data(), M, K);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_gguf_q4(b, f, BufView(bfile, off, pad4(raw)), bx, by, M, K); });
+            parity(std::string(fname) + " tensor @offset " + std::to_string(off) + " of a file buffer",
+                   by.download_vec<float>(M), want);
+            bool threw = false;
+            try {
+                run_one(ctx, [&](VkBatch& b) { k.gemv_gguf_q4(b, f, BufView(bfile, off, raw - 4), bx, by, M, K); });
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            report(threw, std::string(fname) + " rejects a weight binding shorter than the padded tensor");
+        }
+    }
+
+    // fp16 subnormal d/m scales must decode exactly (GLSL UnpackHalf2x16 may flush them to zero). One
+    // row per scale pattern; nibbles and x are chosen so every product in a row has the same sign (no
+    // cancellation), and x ~ 2^24 so the outputs are O(1): a flushed scale gives a relative error of 1
+    // (parity()'s max(1, |ref|) floor would hide it), so the check is relative per row and got != 0.
+    // nb = 3 (odd) puts Q4_0 blocks on both 4-byte and 2-byte offsets.
+    for (GgufQ4 f : {GgufQ4::Q4_0, GgufQ4::Q4_1}) {
+        const char* fname = f == GgufQ4::Q4_0 ? "gemv_q4_0_gguf(18B)" : "gemv_q4_1_gguf(20B)";
+        // {d, m}: subnormals of both signs (min, max, mid), signed zero m, normal controls.
+        const std::vector<std::pair<uint16_t, uint16_t>> scales = {
+            {0x0001, 0x0001}, {0x03FF, 0x0200}, {0x8001, 0x8001}, {0x83FF, 0x8000}, {0x0200, 0x03FF},
+            {0x0001, 0x0000}, {0x8200, 0x83FF}, {0x0400, 0x0001}, {0x3C00, 0x0002}};
+        const uint32_t M = static_cast<uint32_t>(scales.size()), K = 96, nb = K / 32;  // M = 9: tail rows
+        const size_t bb = gguf_block_bytes(f), raw = gguf_q4_bytes(f, M, K);
+        Rng srng(f == GgufQ4::Q4_0 ? 401 : 402);  // own stream: leaves the shared rng sequence untouched
+        std::vector<uint8_t> q(raw);
+        for (uint32_t r = 0; r < M; ++r)
+            for (uint32_t b = 0; b < nb; ++b) {
+                uint8_t* blk = q.data() + (size_t(r) * nb + b) * bb;
+                std::memcpy(blk, &scales[r].first, 2);
+                if (f == GgufQ4::Q4_1) std::memcpy(blk + 2, &scales[r].second, 2);
+                // Q4_0: nibbles 9..15 (q - 8 > 0); Q4_1: 1..15 (d and m share a sign).
+                for (uint32_t j = 0; j < 16; ++j) {
+                    const uint32_t lo = f == GgufQ4::Q4_0 ? 9 + srng.next() % 7 : 1 + srng.next() % 15;
+                    const uint32_t hi = f == GgufQ4::Q4_0 ? 9 + srng.next() % 7 : 1 + srng.next() % 15;
+                    blk[(f == GgufQ4::Q4_0 ? 2 : 4) + j] = static_cast<uint8_t>(lo | (hi << 4));
+                }
+            }
+        auto x = rand_vec(srng, K, 0.5f, 1.0f);
+        for (float& v : x) v *= 0x1.0p24f;
+        std::vector<float> want(M);
+        ref::gemv_gguf_q4(f, q.data(), x.data(), want.data(), M, K);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), raw), bx(ctx, K * 4), by(ctx, M * 4);
+        bx.upload(x);
+        run_one(ctx, [&](VkBatch& b) { k.gemv_gguf_q4(b, f, bW, bx, by, M, K); });
+        const auto got = by.download_vec<float>(M);
+        bool ok = true;
+        double worst = 0;
+        size_t wi = 0;
+        for (uint32_t r = 0; r < M; ++r) {
+            const double rel = std::fabs(double(got[r]) - want[r]) / std::fabs(double(want[r]));
+            if (!(rel <= worst)) worst = rel, wi = r;
+            ok = ok && want[r] != 0.0f && got[r] != 0.0f && rel <= 1e-5;
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "%s fp16 subnormal d/m exact (no flush) rel_err=%.2e worst d=0x%04X got=%.6g ref=%.6g",
+                      fname, worst, scales[wi].first, double(got[wi]), double(want[wi]));
+        report(ok, buf);
+    }
+
     for (auto [rows, n, amp] : {std::tuple<uint32_t, uint32_t, float>{4, 1000, 20.0f}, {1, 151936, 30.0f}, {2, 1, 5.0f}}) {
         auto x = rand_vec(rng, size_t(rows) * n, -amp, amp);
         std::vector<float> want(x.size());
@@ -263,37 +483,97 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
     }
 }
 
+// Several threads share one VkContext + VkKernels: each records its own batches, fills the RoPE
+// frequency cache with a fresh (head_dim, theta) and submits on the shared queue; staging uploads /
+// downloads go through the shared command pool. Exercises the queue / pool / RoPE-cache mutexes.
+void concurrency_test(VkContext& ctx, const VkKernels& k) {
+    constexpr int kThreads = 4, kIters = 6;
+    std::vector<int> bad(kThreads, 0);
+    std::vector<std::string> err(kThreads);
+    std::vector<std::thread> th;
+    for (int t = 0; t < kThreads; ++t) {
+        th.emplace_back([&, t] {
+            try {
+                Rng rng(1000 + t);
+                for (int it = 0; it < kIters; ++it) {
+                    const uint32_t hd = 64, heads = 4, pos = 77 + 13 * it;
+                    const float theta = 10000.0f + 1000.0f * (t * kIters + it);  // new cache entry every time
+                    auto x = rand_vec(rng, size_t(heads) * hd, -2.0f, 2.0f);
+                    auto want = x;
+                    ref::rope(want.data(), pos, hd, heads, theta);
+                    VkBuf bx(ctx, x.size() * 4);
+                    bx.upload(x);
+                    run_one(ctx, [&](VkBatch& b) { k.rope(b, bx, pos, hd, heads, theta); });
+                    auto got = bx.download_vec<float>(x.size());
+                    if (max_err(got.data(), want.data(), got.size()) > kTol) ++bad[t];
+                }
+            } catch (const std::exception& e) {
+                err[t] = e.what();
+                ++bad[t];
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+    int total_bad = 0;
+    std::string msg;
+    for (int t = 0; t < kThreads; ++t) {
+        total_bad += bad[t];
+        if (!err[t].empty()) msg += " [" + err[t] + "]";
+    }
+    report(total_bad == 0, std::to_string(kThreads) + " threads x " + std::to_string(kIters) +
+                               " concurrent rope+submit on one context (queue/pool/RoPE-cache mutexes)" + msg);
+}
+
 // ---------------------------------------------------------------------------
 // Bandwidth + transformer block benchmark
 // ---------------------------------------------------------------------------
+constexpr WeightFormat kFormats[] = {WeightFormat::F32, WeightFormat::Q4_0, WeightFormat::GGUF_Q4_0,
+                                     WeightFormat::GGUF_Q4_1};
+
 struct DeviceSummary {
     std::string name;
     int passed = 0, failed = 0;
-    double gemv_f32_gbps = 0, gemv_q4_gbps = 0;
-    double block_f32_ms = -1, block_q4_ms = -1, block_f32_gbps = 0, block_q4_gbps = 0;
+    double gemv_gbps[4] = {0, 0, 0, 0};             // per WeightFormat
+    double block_ms[4] = {-1, -1, -1, -1}, block_gbps[4] = {0, 0, 0, 0};
+    double l1b_gguf_ms = -1, l1b_gguf_gbps = 0;     // llama-1b GGUF Q4_0 (18 B) layer, every device
     uint32_t layers = 0;
     std::string shape;
     std::string error;
 };
 
-double gemv_bandwidth(VkContext& ctx, const VkKernels& k, bool q4, uint32_t M, uint32_t K, int iters) {
+size_t weight_bytes_of(WeightFormat f, uint32_t M, uint32_t K) {
+    switch (f) {
+        case WeightFormat::Q4_0: return q4_0_words(M, K) * 4;
+        case WeightFormat::GGUF_Q4_0: return gguf_q4_bytes(GgufQ4::Q4_0, M, K);
+        case WeightFormat::GGUF_Q4_1: return gguf_q4_bytes(GgufQ4::Q4_1, M, K);
+        default: return size_t(M) * K * 4;
+    }
+}
+
+double gemv_bandwidth(VkContext& ctx, const VkKernels& k, WeightFormat f, uint32_t M, uint32_t K, int iters) {
     Rng rng(99);
-    const size_t wbytes = q4 ? q4_0_words(M, K) * 4 : size_t(M) * K * 4;
-    VkBuf bW(ctx, wbytes), bx(ctx, K * 4), by(ctx, M * 4);
+    const size_t wbytes = weight_bytes_of(f, M, K);
+    VkBuf bW(ctx, pad4(wbytes)), bx(ctx, K * 4), by(ctx, M * 4);
     {
         // Content does not matter for bandwidth; fill in 64 MiB chunks to bound host memory.
-        std::vector<uint32_t> chunk(std::min<size_t>(wbytes / 4, 16u << 20));
-        for (auto& v : chunk) v = static_cast<uint32_t>(rng.next()) & 0x3F7F7F7Fu;  // finite floats / sane Q4 scales
-        for (size_t off = 0; off < wbytes; off += chunk.size() * 4)
-            bW.upload(chunk.data(), std::min<size_t>(chunk.size() * 4, wbytes - off), off);
+        // Masks keep f32 values / f32 scales finite and fp16 scales (GGUF) finite and < 1.
+        const uint32_t mask = f == WeightFormat::GGUF_Q4_0 || f == WeightFormat::GGUF_Q4_1 ? 0x3B7F3B7Fu : 0x3F7F7F7Fu;
+        std::vector<uint32_t> chunk(std::min<size_t>(pad4(wbytes) / 4, 16u << 20));
+        for (auto& v : chunk) v = static_cast<uint32_t>(rng.next()) & mask;
+        for (size_t off = 0; off < pad4(wbytes); off += chunk.size() * 4)
+            bW.upload(chunk.data(), std::min<size_t>(chunk.size() * 4, pad4(wbytes) - off), off);
         bx.upload(rand_vec(rng, K, -1.0f, 1.0f));
     }
     const int reps = 10;
     VkBatch b(ctx, reps + 2);
     b.begin();
     for (int r = 0; r < reps; ++r) {
-        if (q4) k.gemv_q4_0(b, bW, bx, by, M, K);
-        else k.gemv_f32(b, bW, bx, by, M, K);
+        switch (f) {
+            case WeightFormat::Q4_0: k.gemv_q4_0(b, bW, bx, by, M, K); break;
+            case WeightFormat::GGUF_Q4_0: k.gemv_q4_0_gguf(b, bW, bx, by, M, K); break;
+            case WeightFormat::GGUF_Q4_1: k.gemv_q4_1_gguf(b, bW, bx, by, M, K); break;
+            default: k.gemv_f32(b, bW, bx, by, M, K);
+        }
         b.barrier();
     }
     b.end();
@@ -328,8 +608,9 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
     try {
         VkContext ctx(inst, di);
         VkKernels k(ctx);
-        report(true, "7 compute pipelines created from embedded SPIR-V");
+        report(true, "9 compute pipelines created from runtime-built SPIR-V");
         kernel_parity(ctx, k);
+        concurrency_test(ctx, k);
 
         if (opt.bench) {
             const bool gpu = di.is_gpu();
@@ -337,10 +618,26 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             uint32_t M = gpu ? 8192 : 2048, K = 4096;
             const uint64_t maxbytes = std::min<uint64_t>(di.max_storage_buffer_range, di.device_local_bytes / 4);
             while (uint64_t(M) * K * 4 > maxbytes && M > 256) M /= 2;
-            s.gemv_f32_gbps = gemv_bandwidth(ctx, k, false, M, K, opt.iters);
-            s.gemv_q4_gbps = gemv_bandwidth(ctx, k, true, M, K, opt.iters);
-            std::printf("  gemv_f32  %ux%u: %7.1f GB/s   gemv_q4_0 %ux%u: %7.1f GB/s (weight bytes streamed)\n", M, K,
-                        s.gemv_f32_gbps, M, K, s.gemv_q4_gbps);
+            std::printf("  gemv %ux%u (weight bytes streamed):", M, K);
+            for (WeightFormat f : kFormats) {
+                s.gemv_gbps[static_cast<int>(f)] = gemv_bandwidth(ctx, k, f, M, K, opt.iters);
+                std::printf("  %s %.1f GB/s", weight_format_name(f), s.gemv_gbps[static_cast<int>(f)]);
+            }
+            std::printf("\n");
+            auto run_block = [&](const BlockShape& S, WeightFormat f, int iters, uint32_t lps, uint32_t layers) {
+                BlockResult r = bench_transformer_block(ctx, k, S, f, iters, lps);
+                // End-to-end layer (K up to 14336 reductions, 13 dispatches) vs double golden.
+                char nm[160];
+                std::snprintf(nm, sizeof(nm), "transformer block %s %s (13 dispatches) vs CPU golden max_err=%.2e (tol 1e-4)",
+                              S.name.c_str(), weight_format_name(f), r.max_err);
+                report(r.verified && r.max_err <= kTol, nm);
+                const double ms = r.ms_gpu > 0 ? r.ms_gpu : r.ms_wall;
+                std::printf("  block %-8s %-14s: %.3f ms/layer (gpu %s, wall %.3f) %.1f MiB/layer -> %.1f GB/s; "
+                            "~%.1f tok/s for %u layers (no lm_head)\n",
+                            S.name.c_str(), weight_format_name(f), ms, r.ms_gpu > 0 ? "ts" : "n/a", r.ms_wall,
+                            r.bytes / (1 << 20), r.gbps, 1000.0 / (ms * layers), layers);
+                return std::pair<double, double>{ms, r.gbps};
+            };
 
             std::string shape = opt.shape;
             if (shape == "auto") shape = gpu ? "llama-1b" : "tiny";
@@ -357,25 +654,24 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
             s.layers = layers_of(S.name);
             const int block_iters = gpu ? opt.iters : 2;
             const uint32_t lps = gpu ? 8 : 1;
-            for (bool q4 : {false, true}) {
+            for (WeightFormat f : kFormats) {
                 if (!fits) break;
-                BlockResult r = bench_transformer_block(ctx, k, S, q4, block_iters, lps);
-                // End-to-end layer (K up to 14336 reductions, 13 dispatches) vs double golden.
-                char nm[128];
-                std::snprintf(nm, sizeof(nm), "transformer block %s %s (13 dispatches) vs CPU golden", S.name.c_str(),
-                              q4 ? "Q4_0" : "FP32");
-                report(r.verified && r.max_err <= kTol, std::string(nm) + " max_err=" + [&] {
-                    char e[32];
-                    std::snprintf(e, sizeof(e), "%.2e (tol 1e-4)", r.max_err);
-                    return std::string(e);
-                }());
-                const double ms = r.ms_gpu > 0 ? r.ms_gpu : r.ms_wall;
-                std::printf("  block %-8s %-4s: %.3f ms/layer (gpu %s, wall %.3f) %.1f MiB/layer -> %.1f GB/s; "
-                            "~%.1f tok/s for %u layers (no lm_head)\n",
-                            S.name.c_str(), q4 ? "Q4_0" : "FP32", ms, r.ms_gpu > 0 ? "ts" : "n/a", r.ms_wall,
-                            r.bytes / (1 << 20), r.gbps, 1000.0 / (ms * s.layers), s.layers);
-                (q4 ? s.block_q4_ms : s.block_f32_ms) = ms;
-                (q4 ? s.block_q4_gbps : s.block_f32_gbps) = r.gbps;
+                auto [ms, gbps] = run_block(S, f, block_iters, lps, s.layers);
+                s.block_ms[static_cast<int>(f)] = ms;
+                s.block_gbps[static_cast<int>(f)] = gbps;
+                if (S.name == "llama-1b" && f == WeightFormat::GGUF_Q4_0) s.l1b_gguf_ms = ms, s.l1b_gguf_gbps = gbps;
+            }
+            // llama-1b with native GGUF Q4_0 (18 B) weights on every device (CPU devices default to `tiny`
+            // above; a Q4 llama-1b layer is ~40 MiB, well inside lavapipe's 128 MiB SSBO range).
+            if (s.l1b_gguf_ms < 0) {
+                const BlockShape L = BlockShape::llama_1b();
+                if (uint64_t(L.ffn) * L.hidden / 32 * 18 <= di.max_storage_buffer_range &&
+                    L.weight_elems() <= di.device_local_bytes / 2) {
+                    auto [ms, gbps] = run_block(L, WeightFormat::GGUF_Q4_0, gpu ? opt.iters : 2, gpu ? 8 : 1,
+                                                layers_of(L.name));
+                    s.l1b_gguf_ms = ms;
+                    s.l1b_gguf_gbps = gbps;
+                }
             }
         }
     } catch (const std::exception& e) {
@@ -460,11 +756,17 @@ int main(int argc, char** argv) {
     std::printf("\n== summary ==\n");
     for (const auto& s : sums) {
         std::printf("  %-40s %3d pass %2d fail", s.name.c_str(), s.passed, s.failed);
-        if (s.gemv_f32_gbps > 0)
-            std::printf(" | gemv f32 %6.1f GB/s q4 %6.1f GB/s | %s layer f32 %.3f ms q4 %.3f ms", s.gemv_f32_gbps,
-                        s.gemv_q4_gbps, s.shape.c_str(), s.block_f32_ms, s.block_q4_ms);
+        if (s.gemv_gbps[0] > 0) {
+            std::printf("\n      gemv GB/s: f32 %.1f | q4_0 %.1f | gguf-q4_0(18B) %.1f | gguf-q4_1(20B) %.1f", s.gemv_gbps[0],
+                        s.gemv_gbps[1], s.gemv_gbps[2], s.gemv_gbps[3]);
+            std::printf("\n      %s layer ms: f32 %.3f | q4_0 %.3f | gguf-q4_0 %.3f | gguf-q4_1 %.3f", s.shape.c_str(),
+                        s.block_ms[0], s.block_ms[1], s.block_ms[2], s.block_ms[3]);
+            if (s.l1b_gguf_ms > 0)
+                std::printf("\n      llama-1b GGUF Q4_0(18B) layer: %.3f ms (%.1f GB/s)", s.l1b_gguf_ms, s.l1b_gguf_gbps);
+        }
         std::printf("\n");
     }
+    std::printf("SPIR-V codegen: %.3f ms cold, %.3f ms warm (9 kernels, pure C++20)\n", g_spirv_cold_ms, g_spirv_warm_ms);
     std::printf("TOTAL: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
