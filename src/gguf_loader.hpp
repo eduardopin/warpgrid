@@ -631,6 +631,8 @@ inline void quantize_row_q4_0(const float* x, uint8_t* out, int64_t n) {
 }
 
 // Q4_1 / Q5_1 reference (ggml quantize_row_q{4,5}_1_ref): d = (max - min) / (2^bits - 1), m = min.
+// The codes are computed against the FP16-rounded (d, m) the dequantizer will actually read, so the
+// reconstruction error stays <= d/2 even when |min| is large (e.g. outlier keys in the Q4_1 KV cache).
 template <int kBits>
 inline void quantize_row_qm_1(const float* x, uint8_t* out, int64_t n) {
     constexpr int kMaxQ = (1 << kBits) - 1;
@@ -638,9 +640,10 @@ inline void quantize_row_qm_1(const float* x, uint8_t* out, int64_t n) {
     for (int64_t b = 0; b < n / 32; ++b, x += 32, out += kBytes) {
         float mn = x[0], mx = x[0];
         for (int j = 1; j < 32; ++j) { mn = std::min(mn, x[j]); mx = std::max(mx, x[j]); }
-        const float d = (mx - mn) / (float)kMaxQ;
+        const uint16_t dh = f32_to_fp16((mx - mn) / (float)kMaxQ), mh = f32_to_fp16(mn);
+        const float d = fp16_to_f32(dh);
+        mn = fp16_to_f32(mh);
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        const uint16_t dh = f32_to_fp16(d), mh = f32_to_fp16(mn);
         std::memcpy(out, &dh, 2);
         std::memcpy(out + 2, &mh, 2);
         uint32_t qh = 0;

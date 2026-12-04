@@ -144,12 +144,18 @@ private:
 enum class KvCacheType { F16, Q8, Q4 };
 
 inline const char* kv_cache_type_name(KvCacheType t) {
-    return t == KvCacheType::Q8 ? "Q8_0 (INT8)" : t == KvCacheType::Q4 ? "Q4_0 (INT4)" : "F16";
+    return t == KvCacheType::Q8 ? "Q8_0 (INT8)" : t == KvCacheType::Q4 ? "K=Q8_0/V=Q4_1 (INT4-V) + 16 sink tokens F16" : "F16";
 }
 
+// Row type of the paged KV. INT4 KV is asymmetric Q4_1 (min + scale): post-RoPE / qkv-bias K rows are
+// not zero-centred, and Q4_1 costs 20 B per 32 dims vs 18 B for symmetric Q4_0.
 inline uint32_t kv_cache_ggml_type(KvCacheType t) {
-    return t == KvCacheType::Q8 ? gguf::GGML_Q8_0 : t == KvCacheType::Q4 ? gguf::GGML_Q4_0 : gguf::GGML_F16;
+    return t == KvCacheType::Q8 ? gguf::GGML_Q8_0 : t == KvCacheType::Q4 ? gguf::GGML_Q4_1 : gguf::GGML_F16;
 }
+
+// INT4 KV keeps the first kKvSinkTokens positions (attention sinks: outlier keys that every later query
+// attends to) in exact F16, in a small per-slot buffer beside the pages (SealKV-style).
+constexpr int kKvSinkTokens = 16;
 
 constexpr int kGenericMaxContext = 131072;
 
@@ -453,8 +459,11 @@ public:
             if (!quiet) fprintf(stderr, "[generic] head_dim %d is not a multiple of 32: quantized KV disabled, using F16\n", cfg.head_dim);
             kv_type = KvCacheType::F16;
         }
-        kv_row_type_ = kv_cache_ggml_type(kv_type);
-        kv_row_bytes_ = gguf::row_bytes(kv_row_type_, cfg.head_dim);
+        k_row_type_ = kv_type == KvCacheType::Q4 ? gguf::GGML_Q8_0 : kv_cache_ggml_type(kv_type);
+        v_row_type_ = kv_cache_ggml_type(kv_type);
+        k_row_bytes_ = gguf::row_bytes(k_row_type_, cfg.head_dim);
+        v_row_bytes_ = gguf::row_bytes(v_row_type_, cfg.head_dim);
+        sink_tokens_ = kv_type == KvCacheType::Q4 ? kKvSinkTokens : 0;
         slots_.clear();
         slots_.resize((size_t)max_slots);
         pool_.resize(n_threads);
@@ -474,17 +483,77 @@ public:
     }
 
     size_t kv_bytes_per_token() const {
-        return (size_t)cfg.num_layers * 2 * (size_t)cfg.num_kv_heads * kv_row_bytes_;
+        return (size_t)cfg.num_layers * (size_t)cfg.num_kv_heads * (k_row_bytes_ + v_row_bytes_);
     }
     size_t kv_bytes_allocated() const {
         size_t n = 0;
-        for (const auto& s : slots_) for (const auto& p : s.pages) if (p) n += page_bytes();
+        for (const auto& s : slots_) {
+            for (const auto& p : s.pages) if (p) n += page_bytes();
+            if (s.sink) n += sink_bytes();
+        }
         return n;
     }
+    int kv_sink_tokens() const { return sink_tokens_; }
 
     void reset_cache(int slot_id = 0) {
         if (slot_id < 0 || slot_id >= (int)slots_.size()) return;
         slots_[(size_t)slot_id].pages.clear();
+        slots_[(size_t)slot_id].sink.reset();
+    }
+
+    // Copy of the first n_tokens cached positions of a slot (F16 sink rows + the KV pages that hold them).
+    struct KvPrefixSnapshot {
+        int n_tokens = 0;
+        std::vector<uint8_t> sink;
+        std::vector<std::vector<uint8_t>> pages;
+    };
+    KvPrefixSnapshot snapshot_prefix(int slot_id, int n_tokens) const {
+        if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
+        const SlotKv& s = slots_[(size_t)slot_id];
+        const size_t n_pages = n_tokens > 0 ? (size_t)((n_tokens - 1) / kv_page_tokens) + 1 : 0;
+        if (n_tokens < 0 || s.pages.size() < n_pages || (n_tokens > 0 && sink_tokens_ > 0 && !s.sink)) {
+            throw std::runtime_error("GenericTransformerModel: snapshot_prefix past the cached positions");
+        }
+        KvPrefixSnapshot snap;
+        snap.n_tokens = n_tokens;
+        if (n_tokens > 0 && s.sink) snap.sink.assign(s.sink.get(), s.sink.get() + sink_bytes());
+        snap.pages.resize(n_pages);
+        for (size_t i = 0; i < n_pages; ++i) {
+            if (!s.pages[i]) throw std::runtime_error("GenericTransformerModel: snapshot_prefix over an unallocated page");
+            snap.pages[i].assign(s.pages[i].get(), s.pages[i].get() + page_bytes());
+        }
+        return snap;
+    }
+    // Replace the slot's cache with a snapshot; decoding continues at position snap.n_tokens.
+    void restore_prefix(int slot_id, const KvPrefixSnapshot& snap) {
+        if (slot_id < 0 || slot_id >= (int)slots_.size()) throw std::runtime_error("GenericTransformerModel: bad slot id");
+        if ((!snap.sink.empty() && snap.sink.size() != sink_bytes()) ||
+            std::any_of(snap.pages.begin(), snap.pages.end(), [&](const std::vector<uint8_t>& p) { return p.size() != page_bytes(); })) {
+            throw std::runtime_error("GenericTransformerModel: snapshot layout does not match this model's KV cache");
+        }
+        reset_cache(slot_id);
+        SlotKv& s = slots_[(size_t)slot_id];
+        if (!snap.sink.empty()) {
+            s.sink.reset(new uint8_t[sink_bytes()]);
+            std::memcpy(s.sink.get(), snap.sink.data(), sink_bytes());
+        }
+        s.pages.resize(snap.pages.size());
+        for (size_t i = 0; i < snap.pages.size(); ++i) {
+            s.pages[i].reset(new uint8_t[page_bytes()]);
+            std::memcpy(s.pages[i].get(), snap.pages[i].data(), page_bytes());
+        }
+    }
+
+    // Test / debug access to one cached K (kv=0) or V (kv=1) row, through the same store/dequant path as forward.
+    void write_kv_row(int slot_id, int layer, int kv, int pos, int head, const float* src) {
+        if (slot_id < 0 || slot_id >= (int)slots_.size() || pos < 0 || pos >= max_seq_len) {
+            throw std::runtime_error("GenericTransformerModel: write_kv_row out of range");
+        }
+        ensure_pages(slot_id, pos);
+        store_kv_row(src, kv_row(slot_id, layer, kv, pos, head), kv, pos);
+    }
+    void read_kv_row(int slot_id, int layer, int kv, int pos, int head, float* dst) const {
+        dequant_kv_row(kv_row(slot_id, layer, kv, pos, head), dst, kv, pos);
     }
 
     // ---- forward entry points ----
@@ -557,6 +626,7 @@ public:
 private:
     struct SlotKv {
         std::vector<std::unique_ptr<uint8_t[]>> pages;
+        std::unique_ptr<uint8_t[]> sink; // F16 rows of positions < sink_tokens_ (INT4 KV only)
     };
     struct StageProfile {
         double proj_ms = 0, attn_ms = 0, ffn_ms = 0, head_ms = 0;
@@ -565,8 +635,11 @@ private:
 
     CpuThreadPool pool_{1};
     std::vector<SlotKv> slots_;
-    uint32_t kv_row_type_ = gguf::GGML_F16;
-    size_t kv_row_bytes_ = 0;
+    uint32_t k_row_type_ = gguf::GGML_F16;
+    uint32_t v_row_type_ = gguf::GGML_F16;
+    size_t k_row_bytes_ = 0;
+    size_t v_row_bytes_ = 0;
+    int sink_tokens_ = 0; // positions [0, sink_tokens_) live in SlotKv::sink as F16
     std::vector<float> rope_freq_factors_;
 
     // Scratch
@@ -722,14 +795,26 @@ private:
 
     // ---- KV pages ----
     size_t page_bytes() const {
-        return (size_t)cfg.num_layers * 2 * (size_t)kv_page_tokens * (size_t)cfg.num_kv_heads * kv_row_bytes_;
+        return (size_t)cfg.num_layers * (size_t)kv_page_tokens * (size_t)cfg.num_kv_heads * (k_row_bytes_ + v_row_bytes_);
+    }
+    size_t sink_row_bytes() const { return (size_t)cfg.head_dim * 2; }
+    size_t sink_bytes() const {
+        return (size_t)cfg.num_layers * 2 * (size_t)sink_tokens_ * (size_t)cfg.num_kv_heads * sink_row_bytes();
+    }
+    uint32_t kv_row_type_at(int kv, int pos) const {
+        return pos < sink_tokens_ ? gguf::GGML_F16 : (kv == 0 ? k_row_type_ : v_row_type_);
     }
     uint8_t* kv_row(int slot, int layer, int kv, int pos, int head) const {
         const SlotKv& s = slots_[(size_t)slot];
+        if (pos < sink_tokens_) {
+            size_t idx = (((size_t)layer * 2 + (size_t)kv) * (size_t)sink_tokens_ + (size_t)pos) * (size_t)cfg.num_kv_heads + (size_t)head;
+            return s.sink.get() + idx * sink_row_bytes();
+        }
         uint8_t* page = s.pages[(size_t)(pos / kv_page_tokens)].get();
-        size_t idx = (((size_t)layer * 2 + (size_t)kv) * (size_t)kv_page_tokens + (size_t)(pos % kv_page_tokens)) *
-                         (size_t)cfg.num_kv_heads + (size_t)head;
-        return page + idx * kv_row_bytes_;
+        const size_t pair_bytes = k_row_bytes_ + v_row_bytes_;
+        const size_t idx = ((size_t)layer * (size_t)kv_page_tokens + (size_t)(pos % kv_page_tokens)) *
+                               (size_t)cfg.num_kv_heads + (size_t)head;
+        return page + idx * pair_bytes + (kv ? k_row_bytes_ : 0);
     }
     void ensure_pages(int slot, int last_pos) {
         SlotKv& s = slots_[(size_t)slot];
@@ -738,6 +823,7 @@ private:
         for (size_t i = 0; i < need; ++i) {
             if (!s.pages[i]) s.pages[i].reset(new uint8_t[page_bytes()]);
         }
+        if (sink_tokens_ > 0 && !s.sink) s.sink.reset(new uint8_t[sink_bytes()]);
     }
 
     // ---- matmul: y[t*N + n] = dot(W[n], x[t*K]) (+ bias) ----
@@ -763,11 +849,14 @@ private:
         });
     }
 
-    void store_kv_row(const float* src, uint8_t* dst) const { gguf::quantize_row(kv_row_type_, src, dst, cfg.head_dim); }
+    void store_kv_row(const float* src, uint8_t* dst, int kv, int pos) const {
+        gguf::quantize_row(kv_row_type_at(kv, pos), src, dst, cfg.head_dim);
+    }
 
-    void dequant_kv_row(const uint8_t* src, float* dst) const {
+    void dequant_kv_row(const uint8_t* src, float* dst, int kv, int pos) const {
+        const uint32_t type = kv_row_type_at(kv, pos);
 #if WG_GGUF_AVX2 && defined(__F16C__)
-        if (kv_row_type_ == gguf::GGML_F16) {
+        if (type == gguf::GGML_F16) {
             int i = 0;
             for (; i + 8 <= cfg.head_dim; i += 8)
                 _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * i))));
@@ -775,7 +864,7 @@ private:
             return;
         }
 #endif
-        gguf::dequant_row(kv_row_type_, src, dst, cfg.head_dim);
+        gguf::dequant_row(type, src, dst, cfg.head_dim);
     }
 
     // ---- attention over the KV cache for every (token, kv-head, split) ----
@@ -820,8 +909,9 @@ private:
             for (int g = 0; g < G; ++g) mm[g] = -std::numeric_limits<float>::infinity();
             for (int j = 0; j < n; ++j) {
                 const uint8_t* krow = kv_row(slot, layer, 0, j0 + j, kvh);
+                const uint32_t ktype = kv_row_type_at(0, j0 + j);
                 for (int g = 0; g < G; ++g) {
-                    float s = gguf::vec_dot(kv_row_type_, krow, qbase + (size_t)g * hd, hd) * scale;
+                    float s = gguf::vec_dot(ktype, krow, qbase + (size_t)g * hd, hd) * scale;
                     sc[(size_t)g * n + j] = s;
                     mm[g] = std::max(mm[g], s);
                 }
@@ -841,7 +931,7 @@ private:
                 ll[g] = (float)l;
             }
             for (int j = 0; j < n; ++j) {
-                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data());
+                dequant_kv_row(kv_row(slot, layer, 1, j0 + j, kvh), vrow.data(), 1, j0 + j);
                 for (int g = 0; g < G; ++g) {
                     float p = sc[(size_t)g * n + j];
                     out = part ? part + (size_t)g * (hd + 2) + 2 : att_out + (size_t)g * hd;
@@ -943,8 +1033,8 @@ private:
                     float* kh = k_.data() + (size_t)t * kvd + (size_t)h * hd;
                     if (!L.k_norm.empty()) rms_norm_row(kh, L.k_norm.data(), kh, hd, cfg.rms_eps);
                     if (use_rope) RopeTable::apply(kh, cs, cfg.rope_dim, cfg.rope_neox);
-                    store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h));
-                    store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h));
+                    store_kv_row(kh, kv_row(slots[t], l, 0, pos[t], h), 0, pos[t]);
+                    store_kv_row(v_.data() + (size_t)t * kvd + (size_t)h * hd, kv_row(slots[t], l, 1, pos[t], h), 1, pos[t]);
                 }
             }
             auto t1 = clk::now();

@@ -4970,9 +4970,137 @@ static void test_generic_model_tiny_forward_and_kv_parity() {
     EXPECT_EQ(e7::argmax_n(q8.data(), nV), e7::argmax_n(base.data(), nV));
     EXPECT_EQ(tok_f16, (size_t)1024);
     EXPECT_EQ(tok_q8, (size_t)(2 * 2 * 2 * 2 * 34)); // 2 Q8_0 blocks per 64-dim row
-    EXPECT_EQ(tok_q4, (size_t)(2 * 2 * 2 * 2 * 18)); // 2 Q4_0 blocks per 64-dim row
+    EXPECT_EQ(tok_q4, (size_t)(2 * 2 * (2 * 34 + 2 * 20))); // K=Q8_0 (2*34B) + V=Q4_1 (2*20B) per 64-dim row
     EXPECT_EQ(alloc_f16, (size_t)5 * 256 * tok_f16); // 1100 positions -> 5 pages of 256 (lazy, not 128K)
-    EXPECT_EQ(alloc_q4, (size_t)5 * 256 * tok_q4);
+    EXPECT_EQ(alloc_q4, (size_t)5 * 256 * tok_q4 + (size_t)2 * 2 * 16 * 2 * 64 * 2); // + F16 sink (16 tokens)
+    std::remove(path.c_str());
+}
+
+// ---- Loop 4: INT4 KV = asymmetric Q4_1 + 16 attention-sink tokens in exact F16 (snapshot/restore included) ----
+static void test_generic_kv_int4_sink_f16_and_q4_1() {
+    using namespace ink::gguf;
+    using ink::GenericTransformerModel;
+    using ink::KvCacheType;
+
+    // 1) Q4_1 quantize_row: per-block error <= d/2 (d, m as stored in FP16), exact block layout, and
+    //    more accurate than symmetric Q4_0 on offset (non zero-centred) rows.
+    std::mt19937 rng(4242);
+    const int n = 256;
+    std::vector<float> x = e7::randn(rng, n, 1.0f);
+    for (int i = 0; i < n; ++i) x[(size_t)i] += 3.0f; // asymmetric, like post-RoPE / qkv-bias keys
+    x[5] = 50.0f;                                       // outlier key component
+    x[100] = -20.0f;
+    std::vector<uint8_t> q41(row_bytes(GGML_Q4_1, n)), q40(row_bytes(GGML_Q4_0, n));
+    EXPECT_EQ(q41.size(), (size_t)(n / 32 * 20));
+    quantize_row(GGML_Q4_1, x.data(), q41.data(), n);
+    quantize_row(GGML_Q4_0, x.data(), q40.data(), n);
+    std::vector<float> y41((size_t)n), y40((size_t)n);
+    dequant_row(GGML_Q4_1, q41.data(), y41.data(), n);
+    dequant_row(GGML_Q4_0, q40.data(), y40.data(), n);
+    double se41 = 0, se40 = 0;
+    for (int b = 0; b < n / 32; ++b) {
+        const uint8_t* blk = q41.data() + (size_t)b * 20;
+        const float d = rd_f16(blk), m = rd_f16(blk + 2);
+        float mn = x[(size_t)b * 32], mx = mn;
+        for (int j = 0; j < 32; ++j) { mn = std::min(mn, x[(size_t)b * 32 + j]); mx = std::max(mx, x[(size_t)b * 32 + j]); }
+        EXPECT_TRUE(d > 0.0f && std::fabs(m - mn) <= 1e-3f * (1.0f + std::fabs(mn)));
+        EXPECT_TRUE(std::fabs(d - (mx - mn) / 15.0f) <= 1e-3f * (mx - mn) / 15.0f);
+        for (int j = 0; j < 32; ++j) {
+            const size_t i = (size_t)b * 32 + j;
+            const int q = j < 16 ? (blk[4 + j] & 15) : (blk[4 + j - 16] >> 4);
+            EXPECT_TRUE(std::fabs(y41[i] - (q * d + m)) <= 1e-6f * (1.0f + std::fabs(y41[i])));
+            if (std::fabs(y41[i] - x[i]) > 0.5f * d + 1e-3f * (1.0f + std::fabs(x[i]))) {
+                fprintf(stderr, "  Q4_1 error %.5f > d/2 %.5f at %zu\n", std::fabs(y41[i] - x[i]), 0.5f * d, i);
+                EXPECT_TRUE(false);
+            }
+            se41 += (double)(y41[i] - x[i]) * (y41[i] - x[i]);
+            se40 += (double)(y40[i] - x[i]) * (y40[i] - x[i]);
+        }
+    }
+    printf("  [kv-int4] offset rows RMSE: Q4_1 %.4f vs Q4_0 %.4f\n", std::sqrt(se41 / n), std::sqrt(se40 / n));
+    EXPECT_TRUE(se41 < 0.5 * se40);
+
+    // 2) Model: INT4 KV stores positions < 16 in exact F16 (outlier 50.0 survives bit-for-bit), the rest in Q4_1.
+    e7::TinySpec s;
+    s.arch = "qwen2";
+    s.seed = 777;
+    const std::string path = e7::tmp_path("tiny_kv_sink.gguf");
+    const e7::RefModel R = e7::build_tiny_gguf(s, path);
+    const int hd = 64;
+    GenericTransformerModel m;
+    m.quiet = true;
+    m.kv_type = KvCacheType::Q4;
+    m.n_threads = 2;
+    m.kv_page_tokens = 32;
+    m.load(path, 4096, 64, 2);
+    EXPECT_EQ(m.kv_sink_tokens(), 16);
+    EXPECT_EQ(m.kv_bytes_per_token(), (size_t)(2 * 2 * (2 * 34 + 2 * 20)));
+    const size_t sink_bytes = (size_t)2 * 2 * 16 * 2 * hd * 2; // L * {K,V} * 16 * Hkv * hd * F16
+    std::vector<float> outlier = e7::randn(rng, hd, 1.0f), back((size_t)hd);
+    outlier[0] = 50.0f;
+    outlier[7] = -37.25f;
+    auto fp16_exact = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        for (int i = 0; i < hd; ++i) if (b[(size_t)i] != fp16_to_f32(f32_to_fp16(a[(size_t)i]))) return false;
+        return true;
+    };
+    for (int p : {0, 15}) {
+        m.write_kv_row(0, 1, 0, p, 1, outlier.data());
+        m.read_kv_row(0, 1, 0, p, 1, back.data());
+        EXPECT_TRUE(fp16_exact(outlier, back));
+    }
+    EXPECT_EQ(m.kv_bytes_allocated(), (size_t)32 * m.kv_bytes_per_token() + sink_bytes);
+    m.write_kv_row(0, 1, 0, 16, 1, outlier.data()); // first page position: Q4_1, not F16-exact but within d/2
+    m.read_kv_row(0, 1, 0, 16, 1, back.data());
+    EXPECT_TRUE(!fp16_exact(outlier, back));
+    double max_err16 = 0;
+    for (int i = 0; i < hd; ++i) max_err16 = std::max(max_err16, (double)std::fabs(back[(size_t)i] - outlier[(size_t)i]));
+    EXPECT_TRUE(max_err16 < 0.5 * (50.0 + 37.25) / 15.0 + 0.05);
+    m.read_kv_row(0, 1, 0, 15, 1, back.data()); // the sink row was not aliased by the page row
+    EXPECT_TRUE(fp16_exact(outlier, back));
+    m.reset_cache(0);
+    EXPECT_EQ(m.kv_bytes_allocated(), (size_t)0);
+
+    // 3) Forward through the sink boundary, snapshot the prefix, then reset / restore (same slot and another
+    //    slot): the next-token logits and the F16 sink rows come back bit-exact.
+    auto toks = e7::test_tokens(41, R.nV, 99);
+    std::vector<float> l_ref, l_same, l_other, l_after_reset;
+    m.forward_and_greedy(toks.data(), 40, 0, 0);
+    m.write_kv_row(0, 0, 0, 0, 0, outlier.data()); // pos-0 sink key with a 50.0 outlier
+    const auto snap = m.snapshot_prefix(0, 40);
+    EXPECT_EQ(snap.n_tokens, 40);
+    EXPECT_EQ(snap.sink.size(), sink_bytes);
+    EXPECT_EQ(snap.pages.size(), (size_t)2);
+    m.forward_logits(&toks[40], 1, 40, l_ref, 0);
+    m.reset_cache(0);
+    m.forward_logits(&toks[40], 1, 0, l_after_reset, 0); // a fresh sequence: the sink must not leak
+    EXPECT_TRUE(!std::equal(l_ref.begin(), l_ref.end(), l_after_reset.begin()));
+    m.restore_prefix(0, snap);
+    m.read_kv_row(0, 0, 0, 0, 0, back.data());
+    EXPECT_TRUE(fp16_exact(outlier, back));
+    m.forward_logits(&toks[40], 1, 40, l_same, 0);
+    EXPECT_TRUE(std::equal(l_ref.begin(), l_ref.end(), l_same.begin()));
+    m.restore_prefix(1, snap);
+    m.read_kv_row(1, 0, 0, 0, 0, back.data());
+    EXPECT_TRUE(fp16_exact(outlier, back));
+    m.forward_logits(&toks[40], 1, 40, l_other, 1);
+    EXPECT_TRUE(std::equal(l_ref.begin(), l_ref.end(), l_other.begin()));
+    bool threw = false;
+    try { (void)m.snapshot_prefix(0, 4000); } catch (const std::exception&) { threw = true; }
+    EXPECT_TRUE(threw);
+
+    // 4) F16 / Q8 KV keep no sink buffer and are unchanged.
+    for (KvCacheType kv : {KvCacheType::F16, KvCacheType::Q8}) {
+        GenericTransformerModel f;
+        f.quiet = true;
+        f.kv_type = kv;
+        f.kv_page_tokens = 32;
+        f.load(path, 4096, 64, 1);
+        EXPECT_EQ(f.kv_sink_tokens(), 0);
+        f.forward_and_greedy(toks.data(), 20, 0, 0);
+        EXPECT_EQ(f.kv_bytes_allocated(), (size_t)32 * f.kv_bytes_per_token());
+        const auto fs = f.snapshot_prefix(0, 20);
+        EXPECT_TRUE(fs.sink.empty());
+    }
     std::remove(path.c_str());
 }
 
@@ -5829,6 +5957,7 @@ int main() {
     run_test("test_model_family_detection", test_model_family_detection);
     run_test("test_gguf_loader_synthetic_v3_roundtrip", test_gguf_loader_synthetic_v3_roundtrip);
     run_test("test_generic_model_tiny_forward_and_kv_parity", test_generic_model_tiny_forward_and_kv_parity);
+    run_test("test_generic_kv_int4_sink_f16_and_q4_1", test_generic_kv_int4_sink_f16_and_q4_1);
     run_test("test_generic_tokenizer_templates_and_unsupported_archs", test_generic_tokenizer_templates_and_unsupported_archs);
     run_test("test_generic_kv_block_pool_serves_openai_requests", test_generic_kv_block_pool_serves_openai_requests);
     run_test("test_gguf_pretokenizers_contractions_digits_whitespace", test_gguf_pretokenizers_contractions_digits_whitespace);
