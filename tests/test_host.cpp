@@ -7478,7 +7478,7 @@ static void test_gguf_real_qwen35_header_if_present() {
            g.file_size() / 1e9, ids.size(), text.size(), ink::model_family_name(fam.family), fam.note.c_str());
 }
 
-// ---- Pau no CUDA M1: AVX-512 VNNI is dispatched only when the CPU + OS run it ----
+// ---- Portable Zero-CUDA M1: AVX-512 VNNI is dispatched only when the CPU + OS run it ----
 static bool proc_cpuinfo_has_flag(const char* flag) {
     std::ifstream f("/proc/cpuinfo");
     std::string line;
@@ -7570,7 +7570,7 @@ static void test_q8_isa_avx512_dispatch_fallback_safety() {
     }
 }
 
-// ---- Pau no CUDA M1: block-wise NEON sdot kernels == scalar reference, bit for bit ----
+// ---- Portable Zero-CUDA M1: block-wise NEON sdot kernels == scalar reference, bit for bit ----
 template <class I>
 static void check_q8_blockwise_policy(const char* name) {
     using namespace ink::gguf;
@@ -7861,6 +7861,27 @@ static void test_generic_ram_kv_budget_strict_cap() {
         m.load(path, 1024, 64, 4);
         EXPECT_EQ(m.num_kv_blocks, 3);
         EXPECT_EQ(m.max_seq_len, 192);
+    }
+    // Q4 KV: rotating every physical block as table[0] allocates a persistent sink on each block;
+    // strict cap must account for block_bytes() + sink_bytes() so kv_bytes_allocated() never exceeds budget.
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.kv_type = ink::KvCacheType::Q4;
+        // Tiny model Q4: 432 B/tok -> block_bytes = 27648 B; 16 F16 sink tokens -> sink_bytes = 16384 B; total = 44032 B/block.
+        const size_t tight_budget = 3 * 44032 + 1000; // fits at most 3 blocks incl. persistent sinks
+        m.kv_pool_max_bytes = tight_budget;
+        m.load(path, 1024, 64, 2);
+        EXPECT_EQ(m.num_kv_blocks, 3);
+        EXPECT_EQ(m.max_seq_len, 192);
+        int32_t tok = 1;
+        for (int b = 0; b < m.num_kv_blocks; ++b) {
+            int32_t tbl[1] = {b};
+            m.set_slot_block_table(0, tbl, 1);
+            (void)m.forward_and_greedy(&tok, 1, 0, 0);
+        }
+        EXPECT_TRUE(m.kv_bytes_allocated() <= tight_budget);
     }
     // Budget smaller than a single 64-token block must throw instead of exceeding the limit.
     {
