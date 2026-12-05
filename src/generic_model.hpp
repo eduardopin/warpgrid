@@ -1008,9 +1008,19 @@ private:
         return q8_activations && W.data && W.K % 32 == 0 && gguf::q8_dot_supported(W.type);
     }
 
-    // Quantize T activation rows once (Q8_0 blocks); reused by every matmul that reads the same input.
+    // Quantize T activation rows once (Q8_0 blocks); reused by every matmul that reads the same input
+    // (Q/K/V share x_norm, gate/up share x_norm). T >= kQ8PackMinT: each task quantizes one 8-token panel
+    // and packs it for the 4x8 GEMM.
     void quantize_act(const float* x, int T, int64_t K, gguf::Q8ActBuffer& buf) {
         buf.resize(T, K);
+        if (T >= gguf::kQ8PackMinT) {
+            pool_.run(buf.panels(), [&](int p, int) {
+                buf.quantize_rows(x, p * gguf::kQ8Panel, std::min(T, (p + 1) * gguf::kQ8Panel));
+                buf.pack_panel(p);
+            });
+            buf.mark_packed();
+            return;
+        }
         pool_.run(T, [&](int t, int) { buf.quantize_rows(x, t, t + 1); });
     }
 
@@ -1030,6 +1040,38 @@ private:
             if (!xq || xq->T() < T || xq->K() != K) {
                 quantize_act(x, T, K, actq_tmp_);
                 xq = &actq_tmp_;
+            }
+            const gguf::Q8GemmFn gemm = T >= gguf::kQ8PackMinT ? gguf::q8_gemm_4x8_fn(W.type) : nullptr;
+            if (gemm && xq->packed()) {
+                // Packed GEMM: 4 weight rows x 8 tokens per kernel call, every output bit-identical to
+                // q8_dot_scalar. Tasks own row chunks (multiple of 4, small enough for P/E-core balance);
+                // panels run outermost so a chunk's rows stay in L2 across all panels while one 8-token
+                // panel streams through L1. A ragged last tile repeats its last row (results not stored).
+                const gguf::Q8ActPacked& Pk = *xq->packed();
+                const int64_t want = (N + (int64_t)nthr * 8 - 1) / ((int64_t)nthr * 8);
+                const int64_t gchunk = std::clamp<int64_t>((want + 3) / 4 * 4, 16, 64);
+                const int g_tasks = (int)((N + gchunk - 1) / gchunk);
+                const int panels = (T + gguf::kQ8Panel - 1) / gguf::kQ8Panel;
+                pool_.run(g_tasks, [&](int task, int) {
+                    const int64_t n0 = (int64_t)task * gchunk, n1 = std::min(N, n0 + gchunk);
+                    alignas(32) float out[4 * gguf::kQ8Panel];
+                    const uint8_t* rows[4];
+                    for (int p = 0; p < panels; ++p) {
+                        const gguf::Q8Panel xp = Pk.panel(p);
+                        const int t0 = p * gguf::kQ8Panel, nt = std::min(gguf::kQ8Panel, T - t0);
+                        for (int64_t n = n0; n < n1; n += 4) {
+                            const int nr = (int)std::min<int64_t>(4, n1 - n);
+                            for (int i = 0; i < 4; ++i) rows[i] = W.row(n + std::min(i, nr - 1));
+                            gemm(rows, xp, K, out);
+                            for (int t = 0; t < nt; ++t) {
+                                float* yt = y + (size_t)(t0 + t) * N + n;
+                                for (int i = 0; i < nr; ++i)
+                                    yt[i] = out[i * gguf::kQ8Panel + t] + (has_bias ? (*bias)[(size_t)(n + i)] : 0.0f);
+                            }
+                        }
+                    }
+                });
+                return;
             }
             gguf::Q8DotFn fns[gguf::kQ8MaxTile + 1] = {nullptr};
             for (int nt = 1; nt <= gguf::kQ8MaxTile; ++nt) fns[nt] = gguf::q8_dot_fn(W.type, nt);

@@ -643,7 +643,9 @@ inline float vec_dot(uint32_t t, const void* row, const float* x, int64_t n) {
 //
 // Invariants (tested): AVX2 and AVX-VNNI kernels are bit-identical (exact integer lanes, same fp32 op
 // sequence); the NT-token tile result for each token is bit-identical to NT = 1, so prefill tiling and
-// batched decode never change a token's numbers. No int16 saturation: |w| <= 128, |y| <= 127 (Q8_0 pairs
+// batched decode below kQ8PackMinT tokens never change a token's numbers. Matmuls with T >= kQ8PackMinT
+// run the packed 4x8 GEMM (q8_gemm_4x8_fn), whose every output is bit-identical to q8_dot_scalar, so
+// within such a call a token's numbers never depend on its panel, its position or the ISA either. No int16 saturation: |w| <= 128, |y| <= 127 (Q8_0 pairs
 // reach 32512 < 32767), every other format is smaller.
 // ---------------------------------------------------------------------------
 struct Q8ActRow {
@@ -759,7 +761,86 @@ inline void quantize_act_row_q8(const float* x, int64_t K, int8_t* q, float* d, 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Packed activations for the 4-row x 8-token prefill GEMM (q8_gemm_4x8, T >= kQ8PackMinT).
+//
+// Tokens go in panels of 8 (the last panel zero-padded: q = 0, d = 0, s = 0; padded outputs are never
+// stored). Inside a panel, block b of all 8 tokens is ONE contiguous, 64-byte-aligned 256-byte tile,
+// transposed in 4-byte groups:
+//   q [p][b][k][t][4]  = token 8p+t, elements 4k..4k+3 of block b      (8 rows of 32 bytes)
+//   d [p][b][t], s[p][b][t]                                              (one __m256 each)
+//   ys[p][b][h][t]     = sum of q over elements 16h..16h+15 (int32)      (zero-point corrections)
+// One vpdpbusd of the 4 weight bytes w[4k..4k+3] (broadcast) against tile row k adds group k of the
+// block for all 8 tokens at once: int32 lane t is token t, so the GEMM never reduces horizontally and
+// the 4 KiB-strided row-major token rows (K = 4096 / 14336 bytes) never alias in L1.
+// ---------------------------------------------------------------------------
+constexpr int kQ8Panel = 8;    // tokens per packed panel
+constexpr int kQ8PackMinT = 8; // matmuls with T >= this run the packed GEMM
+
+struct Q8Panel {
+    const int8_t* q = nullptr;   // [K/32][8][8][4]
+    const float* d = nullptr;    // [K/32][8]
+    const float* s = nullptr;    // [K/32][8]
+    const int32_t* ys = nullptr; // [K/32][2][8]
+};
+
+class Q8ActPacked {
+public:
+    void resize(int T, int64_t K) {
+        panels_ = (T + kQ8Panel - 1) / kQ8Panel;
+        nb_ = K / 32;
+        const size_t tiles = (size_t)panels_ * (size_t)nb_;
+        // q (256 B) + ys (64 B) + d (32 B) + s (32 B) per (panel, block): every section 64-byte aligned.
+        raw_.resize(tiles * 384 + 64);
+        uint8_t* base = raw_.data() + ((64 - (reinterpret_cast<uintptr_t>(raw_.data()) & 63)) & 63);
+        q_ = reinterpret_cast<int8_t*>(base);
+        ys_ = reinterpret_cast<int32_t*>(base + tiles * 256);
+        d_ = reinterpret_cast<float*>(base + tiles * 320);
+        s_ = reinterpret_cast<float*>(base + tiles * 352);
+    }
+    // Transpose panel p from nt (1..8) quantized token rows; tokens nt..7 are zero-filled.
+    void pack_panel(int p, const Q8ActRow* rows, int nt) {
+        for (int64_t b = 0; b < nb_; ++b) {
+            const size_t tile = (size_t)p * (size_t)nb_ + (size_t)b;
+            int8_t* q = q_ + tile * 256;
+            int32_t* ys = ys_ + tile * 16;
+            float* d = d_ + tile * 8;
+            float* s = s_ + tile * 8;
+            for (int t = 0; t < kQ8Panel; ++t) {
+                if (t >= nt) {
+                    for (int k = 0; k < 8; ++k) std::memset(q + 32 * k + 4 * t, 0, 4);
+                    ys[t] = ys[8 + t] = 0;
+                    d[t] = s[t] = 0.0f;
+                    continue;
+                }
+                const int8_t* src = rows[t].q + b * 32;
+                for (int k = 0; k < 8; ++k) std::memcpy(q + 32 * k + 4 * t, src + 4 * k, 4);
+                int lo = 0, hi = 0;
+                for (int j = 0; j < 16; ++j) { lo += src[j]; hi += src[16 + j]; }
+                ys[t] = lo;
+                ys[8 + t] = hi;
+                d[t] = rows[t].d[b];
+                s[t] = rows[t].s[b];
+            }
+        }
+    }
+    Q8Panel panel(int p) const {
+        const size_t tile = (size_t)p * (size_t)nb_;
+        return {q_ + tile * 256, d_ + tile * 8, s_ + tile * 8, ys_ + tile * 16};
+    }
+    int panels() const { return panels_; }
+
+private:
+    std::vector<uint8_t> raw_;
+    int8_t* q_ = nullptr;
+    int32_t* ys_ = nullptr;
+    float *d_ = nullptr, *s_ = nullptr;
+    int panels_ = 0;
+    int64_t nb_ = 0;
+};
+
 // T rows of K activations, quantized once and shared by every matmul that reads the same input.
+// For T >= kQ8PackMinT the rows are also packed (Q8ActPacked) for the 4x8 GEMM.
 class Q8ActBuffer {
 public:
     void resize(int T, int64_t K) {
@@ -768,7 +849,20 @@ public:
         q_.resize((size_t)T * (size_t)K);
         d_.resize((size_t)T * (size_t)(K / 32));
         s_.resize(d_.size());
+        packed_ok_ = false;
+        if (T >= kQ8PackMinT) packed_.resize(T, K);
     }
+    int panels() const { return T_ >= kQ8PackMinT ? (T_ + kQ8Panel - 1) / kQ8Panel : 0; }
+    // Pack panel p (rows 8p .. 8p+7 already quantized); call mark_packed() once every panel is done.
+    void pack_panel(int p) {
+        Q8ActRow rows[kQ8Panel];
+        const int nt = std::min(kQ8Panel, T_ - p * kQ8Panel);
+        for (int t = 0; t < nt; ++t) rows[t] = row(p * kQ8Panel + t);
+        packed_.pack_panel(p, rows, nt);
+    }
+    void mark_packed() { packed_ok_ = T_ >= kQ8PackMinT; }
+    // Packed panels, or nullptr when T < kQ8PackMinT or the panels were not built for the current rows.
+    const Q8ActPacked* packed() const { return packed_ok_ ? &packed_ : nullptr; }
     // Quantize rows [t0, t1) of x ([T, K] row-major); resize() first.
     void quantize_rows(const float* x, int t0, int t1) {
         const size_t nb = (size_t)(K_ / 32);
@@ -780,6 +874,8 @@ public:
     void quantize(const float* x, int T, int64_t K) {
         resize(T, K);
         quantize_rows(x, 0, T);
+        for (int p = 0; p < panels(); ++p) pack_panel(p);
+        mark_packed();
     }
     Q8ActRow row(int t) const {
         const size_t nb = (size_t)(K_ / 32);
@@ -791,6 +887,8 @@ public:
 private:
     std::vector<int8_t> q_;
     std::vector<float> d_, s_;
+    Q8ActPacked packed_;
+    bool packed_ok_ = false;
     int T_ = 0;
     int64_t K_ = 0;
 };
@@ -950,6 +1048,13 @@ struct Q8DotAvx512 {
 };
 #endif
 
+inline int hsum256_epi32(__m256i v) {
+    const __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    const __m128i s1 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0x4E));
+    const __m128i s2 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0xB1));
+    return _mm_cvtsi128_si32(s2);
+}
+
 // Legacy 32-element blocks. kKind: 0 = Q4_0, 1 = Q4_1, 2 = Q5_0, 3 = Q5_1, 4 = Q8_0.
 template <class P, int kKind, int NT>
 inline void q8_dot_legacy(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
@@ -957,9 +1062,8 @@ inline void q8_dot_legacy(const uint8_t* row, const Q8ActRow* xs, int64_t K, flo
                             : kKind == 3 ? kQ5_1Bytes : kQ8_0Bytes;
     constexpr bool kSigned = kKind == 0 || kKind == 2 || kKind == 4;
     constexpr bool kMin = kKind == 1 || kKind == 3;
-    __m256 acc[NT];
-    float mins[NT];
-    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); mins[t] = 0.0f; }
+    float acc[NT], mins[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = 0.0f; mins[t] = 0.0f; }
     for (int64_t b = 0; b < K / 32; ++b) {
         const uint8_t* p = row + (size_t)b * kBytes;
         const float dw = f16_scale(p);
@@ -977,11 +1081,11 @@ inline void q8_dot_legacy(const uint8_t* row, const Q8ActRow* xs, int64_t K, flo
         for (int t = 0; t < NT; ++t) {
             __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xs[t].q + b * 32));
             if constexpr (kSigned) y = _mm256_sign_epi8(y, w);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * xs[t].d[b]), _mm256_cvtepi32_ps(P::dot(u, y)), acc[t]);
-            if constexpr (kMin) mins[t] = std::fma(mw, xs[t].s[b], mins[t]);
+            acc[t] = q8_fmac(dw * xs[t].d[b], (float)hsum256_epi32(P::dot(u, y)), acc[t]);
+            if constexpr (kMin) mins[t] = q8_fmac(mw, xs[t].s[b], mins[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) out[t] = hsum256(acc[t]) + mins[t];
+    for (int t = 0; t < NT; ++t) out[t] = acc[t] + mins[t];
 }
 
 // Q4_K / Q5_K: 8 sub-blocks of 32 (6-bit scale + min) per 256-element super-block.
@@ -989,9 +1093,8 @@ template <class P, bool kQ5, int NT>
 inline void q8_dot_qk45(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
     constexpr size_t kBytes = kQ5 ? kQ5_KBytes : kQ4_KBytes;
     const __m256i m4 = _mm256_set1_epi8(0x0F);
-    __m256 acc[NT];
-    float mins[NT];
-    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); mins[t] = 0.0f; }
+    float acc[NT], mins[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = 0.0f; mins[t] = 0.0f; }
     for (int64_t sb = 0; sb < K / QK_K; ++sb) {
         const uint8_t* p = row + (size_t)sb * kBytes;
         const float d = f16_scale(p), dmin = f16_scale(p + 2);
@@ -1025,22 +1128,22 @@ inline void q8_dot_qk45(const uint8_t* row, const Q8ActRow* xs, int64_t K, float
                     r0 = P::dot(w0, y0);
                     r1 = P::dot(w1, y1);
                 }
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[2 * j] * xs[t].d[b]), _mm256_cvtepi32_ps(r0), acc[t]);
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[2 * j + 1] * xs[t].d[b + 1]), _mm256_cvtepi32_ps(r1), acc[t]);
-                mins[t] = std::fma(dm[2 * j], xs[t].s[b], mins[t]);
-                mins[t] = std::fma(dm[2 * j + 1], xs[t].s[b + 1], mins[t]);
+                acc[t] = q8_fmac(ds[2 * j] * xs[t].d[b], (float)hsum256_epi32(r0), acc[t]);
+                acc[t] = q8_fmac(ds[2 * j + 1] * xs[t].d[b + 1], (float)hsum256_epi32(r1), acc[t]);
+                mins[t] = q8_fmac(dm[2 * j], xs[t].s[b], mins[t]);
+                mins[t] = q8_fmac(dm[2 * j + 1], xs[t].s[b + 1], mins[t]);
             }
         }
     }
-    for (int t = 0; t < NT; ++t) out[t] = hsum256(acc[t]) - mins[t];
+    for (int t = 0; t < NT; ++t) out[t] = acc[t] - mins[t];
 }
 
 // Q6_K: 16 sub-blocks of 16 (int8 scale) per 256-element super-block; q = 6 bits - 32.
 template <class P, int NT>
 inline void q8_dot_q6k(const uint8_t* row, const Q8ActRow* xs, int64_t K, float* out) {
     const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(3), k32 = _mm256_set1_epi8(32);
-    __m256 acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    float acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     for (int64_t sb = 0; sb < K / QK_K; ++sb) {
         const uint8_t* p = row + (size_t)sb * kQ6_KBytes;
         const uint8_t* ql = p;
@@ -1059,8 +1162,6 @@ inline void q8_dot_q6k(const uint8_t* row, const Q8ActRow* xs, int64_t K, float*
             w[3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
                                    _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m3), 4));
             if constexpr (P::kWide) {
-                // Groups (g, g + 1) read adjacent activation blocks: one 512-bit dot per pair, same per-token
-                // fp32 order (g, then g + 1) as the narrow loop below.
                 for (int g = 0; g < 4; g += 2) {
                     const __m256i wa = _mm256_sub_epi8(w[g], k32), wb = _mm256_sub_epi8(w[g + 1], k32);
                     const __m256i ua = _mm256_sign_epi8(wa, wa), ub = _mm256_sign_epi8(wb, wb);
@@ -1074,28 +1175,27 @@ inline void q8_dot_q6k(const uint8_t* row, const Q8ActRow* xs, int64_t K, float*
                         const __m256i yb = _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xs[t].q + b * 32 + 32)), wb);
                         __m256i ra, rb;
                         P::dot2(ua, ub, ya, yb, ra, rb);
-                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * xs[t].d[b]), _mm256_cvtepi32_ps(_mm256_mullo_epi32(ra, scva)), acc[t]);
-                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * xs[t].d[b + 1]), _mm256_cvtepi32_ps(_mm256_mullo_epi32(rb, scvb)), acc[t]);
+                        acc[t] = q8_fmac(d * xs[t].d[b], (float)hsum256_epi32(_mm256_mullo_epi32(ra, scva)), acc[t]);
+                        acc[t] = q8_fmac(d * xs[t].d[b + 1], (float)hsum256_epi32(_mm256_mullo_epi32(rb, scvb)), acc[t]);
                     }
                 }
             } else {
                 for (int g = 0; g < 4; ++g) {
                     const __m256i wg = _mm256_sub_epi8(w[g], k32);
                     const __m256i u = _mm256_sign_epi8(wg, wg);
-                    // int32 lane i = sum of elements 4i..4i+3: lanes 0..3 -> sub-block 2g, lanes 4..7 -> 2g+1
                     const int sa = sc[2 * g], sbb = sc[2 * g + 1];
                     const __m256i scv = _mm256_set_epi32(sbb, sbb, sbb, sbb, sa, sa, sa, sa);
                     const int64_t b = sb * 8 + half * 4 + g;
                     for (int t = 0; t < NT; ++t) {
                         const __m256i y = _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xs[t].q + b * 32)), wg);
                         const __m256i is = _mm256_mullo_epi32(P::dot(u, y), scv);
-                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * xs[t].d[b]), _mm256_cvtepi32_ps(is), acc[t]);
+                        acc[t] = q8_fmac(d * xs[t].d[b], (float)hsum256_epi32(is), acc[t]);
                     }
                 }
             }
         }
     }
-    for (int t = 0; t < NT; ++t) out[t] = hsum256(acc[t]);
+    for (int t = 0; t < NT; ++t) out[t] = acc[t];
 }
 
 template <class P, int kType, int NT>
@@ -1449,6 +1549,262 @@ inline Q8DotFn q8_dot_fn(uint32_t type, int nt, Q8Isa isa) {
     }
 }
 inline Q8DotFn q8_dot_fn(uint32_t type, int nt) { return q8_dot_fn(type, nt, q8_active_isa()); }
+
+// ---------------------------------------------------------------------------
+// Packed prefill GEMM: 4 weight rows x 8 tokens (one Q8ActPacked panel) per call, out[r * 8 + t].
+//
+// Each weight row is decoded ONCE per 8 tokens into unsigned bytes u (w = u - zero point, or |w| with the
+// sign trick for Q8_0 on AVX2). For every 32-element block the 8 tile rows of the panel are loaded once and
+// shared by the 4 weight rows; group k of row r is a 4-byte broadcast (a pure load) dotted against tile row
+// k with vpdpbusd (AVX-VNNI / AVX-512 VNNI) or vpmaddubsw + vpmaddwd (AVX2), accumulating the EXACT int32
+// block dot of all 8 tokens in one register. Zero points come off as (sum(y) << shift) from the packed
+// per-half sums; Q6_K keeps its two 16-element halves apart and applies sc[2j], sc[2j + 1] in int32. Then
+// ONE fma per (row, block) updates 8 tokens: acc[r] += (scale_r * d_t) * float(isum_t), and min / offset
+// terms likewise: mins[r] += m_r * s_t. 8 accumulators total (4 acc + 4 mins).
+//
+// This is the exact op sequence of q8_dot_scalar (same int32 block sums, same fp32 products, one rounding
+// per fma, blocks in order), so every output is BIT-IDENTICAL to q8_dot_scalar on every ISA, for every
+// token of the panel and every row of the tile (tested). Non-finite activation blocks (q = 0, s = 0,
+// d = NaN) give scale * NaN = NaN (even for scale 0), which every following fma keeps: NaN propagates.
+// No saturation: u <= 63 (Q6_K) or |w| <= 128 (Q8_0 sign trick) against |y| <= 127 keeps vpmaddubsw pairs
+// <= 32512; the Q8_0 xor-0x80 form (u <= 255) runs only on vpdpbusd, which never saturates.
+// ---------------------------------------------------------------------------
+using Q8GemmFn = void (*)(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out);
+
+#if WG_GGUF_AVX2
+struct Q8GemmAvx2 {
+    static constexpr bool kSat16 = true; // vpmaddubsw saturates int16 pairs
+    static inline __m256i dota(__m256i acc, __m256i u, __m256i s) {
+        return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1)));
+    }
+};
+#if WG_GGUF_VNNI
+struct Q8GemmVnni {
+    static constexpr bool kSat16 = false;
+    __attribute__((target("avx2,fma,avxvnni"))) static inline __m256i dota(__m256i acc, __m256i u, __m256i s) {
+        return _mm256_dpbusd_avx_epi32(acc, u, s);
+    }
+};
+#endif
+#if WG_GGUF_AVX512
+// EVEX ymm vpdpbusd: same exact lanes as Q8GemmVnni, with 32 vector registers (no spills).
+struct Q8GemmAvx512 {
+    static constexpr bool kSat16 = false;
+    __attribute__((target(WG_AVX512_TARGET))) static inline __m256i dota(__m256i acc, __m256i u, __m256i s) {
+        return _mm256_dpbusd_epi32(acc, u, s);
+    }
+};
+#endif
+
+template <int kType>
+inline constexpr size_t q8_gemm_group_bytes() {
+    return kType == GGML_Q4_K ? kQ4_KBytes : kType == GGML_Q5_K ? kQ5_KBytes : kType == GGML_Q6_K ? kQ6_KBytes
+         : kType == GGML_Q4_0 ? kQ4_0Bytes : kType == GGML_Q4_1 ? kQ4_1Bytes : kType == GGML_Q5_0 ? kQ5_0Bytes
+         : kType == GGML_Q5_1 ? kQ5_1Bytes : kQ8_0Bytes;
+}
+
+// Decode one group of one weight row (a 256-element super-block for K-quants, one 32-element block for the
+// legacy formats) into unsigned bytes wb[32 * j + e] and per-block fp32 factors, with q8_dot_scalar's
+// exact fp32 expressions: scl[j] = d * sc_j (K-quants) / d (Q6_K, legacy), mnc[j] = dmin * m_j / m.
+template <int kType, bool kSignTrick>
+inline void q8_gemm_decode(const uint8_t* p, uint8_t* wb, float* scl, float* mnc, int32_t* sc6) {
+    if constexpr (kType == GGML_Q4_K || kType == GGML_Q5_K) {
+        const __m256i m4 = _mm256_set1_epi8(0x0F);
+        constexpr bool kQ5 = kType == GGML_Q5_K;
+        const float d = f16_scale(p), dmin = f16_scale(p + 2);
+        for (int j = 0; j < 8; ++j) {
+            uint8_t sc, m;
+            get_scale_min_k4(j, p + 4, sc, m);
+            scl[j] = d * (float)sc;
+            mnc[j] = dmin * (float)m;
+        }
+        const uint8_t* q = kQ5 ? p + 48 : p + 16;
+        __m256i hb = _mm256_setzero_si256();
+        if constexpr (kQ5) hb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16));
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + 32 * j));
+            __m256i w0 = _mm256_and_si256(q32, m4), w1 = _mm256_and_si256(_mm256_srli_epi16(q32, 4), m4);
+            if constexpr (kQ5) {
+                const __m256i b0 = _mm256_set1_epi8((char)(1u << (2 * j))), b1 = _mm256_set1_epi8((char)(2u << (2 * j)));
+                const __m256i x10 = _mm256_set1_epi8(0x10);
+                w0 = _mm256_or_si256(w0, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hb, b0), b0), x10));
+                w1 = _mm256_or_si256(w1, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hb, b1), b1), x10));
+            }
+            _mm256_store_si256(reinterpret_cast<__m256i*>(wb + 64 * j), w0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(wb + 64 * j + 32), w1);
+        }
+    } else if constexpr (kType == GGML_Q6_K) {
+        const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(3);
+        const float d = f16_scale(p + 208);
+        for (int j = 0; j < 8; ++j) scl[j] = d;
+        for (int i = 0; i < 16; ++i) sc6[i] = (int8_t)p[192 + i];
+        const uint8_t* ql = p;
+        const uint8_t* qh = p + 128;
+        for (int half = 0; half < 2; ++half, ql += 64, qh += 32) { // unsigned 6-bit u = w + 32
+            const __m256i l0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql));
+            const __m256i l1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
+            const __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+            __m256i* dst = reinterpret_cast<__m256i*>(wb + 128 * half);
+            _mm256_store_si256(dst + 0, _mm256_or_si256(_mm256_and_si256(l0, m4), _mm256_slli_epi16(_mm256_and_si256(h, m3), 4)));
+            _mm256_store_si256(dst + 1, _mm256_or_si256(_mm256_and_si256(l1, m4),
+                                                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 2), m3), 4)));
+            _mm256_store_si256(dst + 2, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
+                                                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 4), m3), 4)));
+            _mm256_store_si256(dst + 3, _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), m4),
+                                                        _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(h, 6), m3), 4)));
+        }
+    } else {
+        scl[0] = f16_scale(p);
+        if constexpr (kType == GGML_Q4_1 || kType == GGML_Q5_1) mnc[0] = f16_scale(p + 2);
+        __m256i u;
+        if constexpr (kType == GGML_Q4_0) u = unpack_nibbles32(p + 2);
+        else if constexpr (kType == GGML_Q4_1) u = unpack_nibbles32(p + 4);
+        else if constexpr (kType == GGML_Q5_0) u = _mm256_or_si256(unpack_nibbles32(p + 6), qh_bits_to_0x10(p + 2));
+        else if constexpr (kType == GGML_Q5_1) u = _mm256_or_si256(unpack_nibbles32(p + 8), qh_bits_to_0x10(p + 4));
+        else {
+            u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2)); // signed w
+            if constexpr (!kSignTrick) u = _mm256_xor_si256(u, _mm256_set1_epi8((char)0x80)); // u = w + 128
+        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(wb), u);
+    }
+    (void)scl;
+    (void)mnc;
+    (void)sc6;
+}
+
+template <class P, int kType>
+inline void q8_gemm_4x8_kernel(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    constexpr bool kQK = kType == GGML_Q4_K || kType == GGML_Q5_K;
+    constexpr bool kQ6 = kType == GGML_Q6_K;
+    constexpr int G = (kQK || kQ6) ? 8 : 1; // 32-element blocks per decoded group
+    constexpr size_t kGB = q8_gemm_group_bytes<kType>();
+    constexpr bool kMin = kQK || kType == GGML_Q4_1 || kType == GGML_Q5_1;
+    constexpr bool kSignTrick = kType == GGML_Q8_0 && P::kSat16;
+    // w = u - 2^kZ: isum = dot(u, y) - (sum(y) << kZ)
+    constexpr int kZ = kType == GGML_Q4_0 ? 3 : kType == GGML_Q5_0 ? 4 : (kType == GGML_Q8_0 && !kSignTrick) ? 7 : 0;
+    alignas(32) uint8_t wb[4][G * 32];
+    float scl[4][G], mnc[4][G];
+    int32_t sc6[4][16];
+    __m256 acc[4], mins[4];
+    for (int r = 0; r < 4; ++r) { acc[r] = _mm256_setzero_ps(); mins[r] = _mm256_setzero_ps(); }
+    const int64_t ngroups = K / (32 * G);
+    for (int64_t g = 0; g < ngroups; ++g) {
+        for (int r = 0; r < 4; ++r) {
+            const uint8_t* p = rows[r] + (size_t)g * kGB;
+            if constexpr (G > 1) {
+                if (g + 1 < ngroups) {
+                    for (size_t o = 0; o < kGB; o += 64) _mm_prefetch(reinterpret_cast<const char*>(p + kGB + o), _MM_HINT_T0);
+                }
+            }
+            q8_gemm_decode<kType, kSignTrick>(p, wb[r], scl[r], mnc[r], sc6[r]);
+        }
+        for (int j = 0; j < G; ++j) {
+            const int64_t b = g * G + j;
+            const int8_t* aq = x.q + b * 256;
+            __m256i lo[4], hi[4]; // hi: Q6_K elements 16..31 only
+            for (int r = 0; r < 4; ++r) { lo[r] = _mm256_setzero_si256(); hi[r] = _mm256_setzero_si256(); }
+#pragma GCC unroll 8
+            for (int k = 0; k < 8; ++k) {
+                const __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(aq + 32 * k));
+#pragma GCC unroll 4
+                for (int r = 0; r < 4; ++r) {
+                    int32_t w4;
+                    std::memcpy(&w4, &wb[r][32 * j + 4 * k], 4);
+                    const __m256i w = _mm256_set1_epi32(w4);
+                    __m256i& dst = (kQ6 && k >= 4) ? hi[r] : lo[r];
+                    if constexpr (kSignTrick) dst = P::dota(dst, _mm256_sign_epi8(w, w), _mm256_sign_epi8(a, w));
+                    else dst = P::dota(dst, w, a);
+                }
+            }
+            const __m256 dv = _mm256_load_ps(x.d + b * 8);
+            __m256i zlo = _mm256_setzero_si256(), zhi = _mm256_setzero_si256();
+            if constexpr (kQ6 || kZ > 0) {
+                const __m256i ylo = _mm256_load_si256(reinterpret_cast<const __m256i*>(x.ys + b * 16));
+                const __m256i yhi = _mm256_load_si256(reinterpret_cast<const __m256i*>(x.ys + b * 16 + 8));
+                if constexpr (kQ6) {
+                    zlo = _mm256_slli_epi32(ylo, 5);
+                    zhi = _mm256_slli_epi32(yhi, 5);
+                } else {
+                    zlo = _mm256_slli_epi32(_mm256_add_epi32(ylo, yhi), kZ);
+                }
+            }
+#pragma GCC unroll 4
+            for (int r = 0; r < 4; ++r) {
+                __m256i is = lo[r];
+                if constexpr (kQ6) {
+                    is = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(lo[r], zlo), _mm256_set1_epi32(sc6[r][2 * j])),
+                                          _mm256_mullo_epi32(_mm256_sub_epi32(hi[r], zhi), _mm256_set1_epi32(sc6[r][2 * j + 1])));
+                } else if constexpr (kZ > 0) {
+                    is = _mm256_sub_epi32(lo[r], zlo);
+                }
+                acc[r] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(scl[r][j]), dv), _mm256_cvtepi32_ps(is), acc[r]);
+                if constexpr (kMin) mins[r] = _mm256_fmadd_ps(_mm256_set1_ps(mnc[r][j]), _mm256_load_ps(x.s + b * 8), mins[r]);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) {
+        // Same final op as q8_dot_scalar: K-quants acc - mins, Q6_K acc, legacy acc + mins (mins = +0 if none).
+        const __m256 res = kQK ? _mm256_sub_ps(acc[r], mins[r]) : kQ6 ? acc[r] : _mm256_add_ps(acc[r], mins[r]);
+        _mm256_storeu_ps(out + 8 * r, res);
+    }
+}
+
+template <int kType>
+__attribute__((flatten)) void q8_gemm_avx2_entry(const uint8_t* const* rows, const Q8Panel& x, int64_t K, float* out) {
+    q8_gemm_4x8_kernel<Q8GemmAvx2, kType>(rows, x, K, out);
+}
+#if WG_GGUF_VNNI
+template <int kType>
+__attribute__((target("avx2,fma,avxvnni"), flatten)) void q8_gemm_vnni_entry(const uint8_t* const* rows, const Q8Panel& x,
+                                                                             int64_t K, float* out) {
+    q8_gemm_4x8_kernel<Q8GemmVnni, kType>(rows, x, K, out);
+}
+#endif
+#if WG_GGUF_AVX512
+// Only ever reached through q8_gemm_4x8_fn() after q8_resolve_isa() confirmed avx512f/bw/vl/vnni (CPU + OS).
+template <int kType>
+__attribute__((target(WG_AVX512_TARGET), flatten)) void q8_gemm_avx512_entry(const uint8_t* const* rows, const Q8Panel& x,
+                                                                             int64_t K, float* out) {
+    q8_gemm_4x8_kernel<Q8GemmAvx512, kType>(rows, x, K, out);
+}
+#endif
+
+template <int kType>
+inline Q8GemmFn q8_gemm_pick(Q8Isa isa) {
+#if WG_GGUF_AVX512
+    if (isa == Q8Isa::Avx512Vnni) return &q8_gemm_avx512_entry<kType>;
+#endif
+#if WG_GGUF_VNNI
+    if (isa == Q8Isa::Vnni) return &q8_gemm_vnni_entry<kType>;
+#endif
+    if (isa == Q8Isa::Avx2) return &q8_gemm_avx2_entry<kType>;
+    return nullptr;
+}
+#endif // WG_GGUF_AVX2
+
+// Packed 4x8 GEMM for weight type `type`, or nullptr (no packed kernel for this type / ISA: Scalar and NEON
+// sdot keep the per-token q8_dot_fn path, which is already bit-identical to q8_dot_scalar there).
+inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type, Q8Isa isa) {
+    isa = q8_resolve_isa((int)isa, q8_isa_caps()); // never hand out a kernel this CPU cannot execute
+#if WG_GGUF_AVX2
+    switch (type) {
+        case GGML_Q4_0: return q8_gemm_pick<GGML_Q4_0>(isa);
+        case GGML_Q4_1: return q8_gemm_pick<GGML_Q4_1>(isa);
+        case GGML_Q5_0: return q8_gemm_pick<GGML_Q5_0>(isa);
+        case GGML_Q5_1: return q8_gemm_pick<GGML_Q5_1>(isa);
+        case GGML_Q8_0: return q8_gemm_pick<GGML_Q8_0>(isa);
+        case GGML_Q4_K: return q8_gemm_pick<GGML_Q4_K>(isa);
+        case GGML_Q5_K: return q8_gemm_pick<GGML_Q5_K>(isa);
+        case GGML_Q6_K: return q8_gemm_pick<GGML_Q6_K>(isa);
+        default: return nullptr;
+    }
+#else
+    (void)type;
+    (void)isa;
+    return nullptr;
+#endif
+}
+inline Q8GemmFn q8_gemm_4x8_fn(uint32_t type) { return q8_gemm_4x8_fn(type, q8_active_isa()); }
 
 // ---------------------------------------------------------------------------
 // Reference quantizers (round-to-nearest; not imatrix-optimal, but exact block formats)

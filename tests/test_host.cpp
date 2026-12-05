@@ -7066,8 +7066,12 @@ static void test_gguf_q8_activation_gemm_vnni_parity() {
     }
     EXPECT_TRUE(!q8_dot_supported(GGML_F16) && q8_dot_fn(GGML_F16, 1) == nullptr);
 
-    // Engine: 4-token tiled prefill rows == 1-token decode rows, bit-exact, on Q4_0/Q4_K/Q5_K/Q6_K/Q8_0
-    // weights (default tiny model) and Q4_1/Q5_0/Q5_1 (legacy FFN); AVX2 and AVX-VNNI give the same logits.
+    // Engine: on Q4_0/Q4_K/Q5_K/Q6_K/Q8_0 weights (default tiny model) and Q4_1/Q5_0/Q5_1 (legacy FFN):
+    //  - a 7-token prefill (4 + 3 token tiles) == 1-token decode rows, bit-exact, on the active ISA;
+    //  - an 11-token prefill (packed 4x8 GEMM, one full + one zero-padded panel) == the Scalar-ISA prefill
+    //    and == Scalar-ISA 1-token decode, bit-exact (the packed GEMM is q8_dot_scalar's op sequence), and
+    //    stays within fp32 rounding of active-ISA decode;
+    //  - AVX2 and AVX-VNNI give the same logits.
     for (bool legacy : {false, true}) {
         e7::TinySpec s;
         s.arch = "qwen2";
@@ -7081,11 +7085,34 @@ static void test_gguf_q8_activation_gemm_vnni_parity() {
         m.load(path, 1024, 64, 2);
         auto toks = e7::test_tokens(11, R.nV, 63);
         std::vector<float> prefill, step;
-        m.forward_all_logits(toks.data(), 11, 0, prefill, 0);
+        m.forward_all_logits(toks.data(), 7, 0, prefill, 0);
         m.reset_cache(1);
-        for (int t = 0; t < 11; ++t) {
+        for (int t = 0; t < 7; ++t) {
             m.forward_logits(&toks[(size_t)t], 1, t, step, 1);
             EXPECT_TRUE(std::equal(step.begin(), step.end(), prefill.begin() + (long)t * R.V));
+        }
+        m.forward_all_logits(toks.data(), 11, 0, prefill, 0);
+        {
+            std::vector<float> scalar_prefill;
+            q8_isa_override() = (int)Q8Isa::Scalar;
+            m.forward_all_logits(toks.data(), 11, 0, scalar_prefill, 0);
+            EXPECT_TRUE(std::equal(scalar_prefill.begin(), scalar_prefill.end(), prefill.begin()));
+            m.reset_cache(1);
+            for (int t = 0; t < 11; ++t) {
+                m.forward_logits(&toks[(size_t)t], 1, t, step, 1);
+                EXPECT_TRUE(std::equal(step.begin(), step.end(), prefill.begin() + (long)t * R.V));
+            }
+            q8_isa_override() = -1;
+            m.reset_cache(1);
+            double worst = 0, scale = 0;
+            for (int t = 0; t < 11; ++t) {
+                m.forward_logits(&toks[(size_t)t], 1, t, step, 1);
+                for (int v = 0; v < R.nV; ++v) {
+                    worst = std::max(worst, (double)std::fabs(step[(size_t)v] - prefill[(size_t)t * R.V + v]));
+                    scale = std::max(scale, (double)std::fabs(prefill[(size_t)t * R.V + v]));
+                }
+            }
+            EXPECT_TRUE(worst <= 1e-4 * scale + 1e-5);
         }
 #if WG_GGUF_AVX2
         if (vnni) {
@@ -7191,6 +7218,168 @@ static void test_gguf_q8_activation_nonfinite() {
             }
         }
 #endif
+    }
+}
+
+// ---- Milestone 2A: packed 4-row x 8-token prefill GEMM (Q8ActPacked + q8_gemm_4x8) ----
+static void test_gguf_q8_gemm_4x8_packed() {
+    using namespace ink::gguf;
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    // Dispatch: never a kernel the CPU cannot run, none for Scalar / non-integer types.
+    EXPECT_TRUE(q8_gemm_4x8_fn(GGML_F16, Q8Isa::Avx2) == nullptr && q8_gemm_4x8_fn(GGML_Q4_K, Q8Isa::Scalar) == nullptr);
+    std::vector<Q8Isa> isas;
+#if WG_GGUF_AVX2
+    isas.push_back(Q8Isa::Avx2);
+    if (q8_isa_caps().vnni) isas.push_back(Q8Isa::Vnni);
+    if (q8_isa_caps().avx512) isas.push_back(Q8Isa::Avx512Vnni);
+    if (!q8_isa_caps().avx512) // an AVX-512 request on a non-AVX-512 CPU resolves to the AVX-VNNI / AVX2 kernel
+        EXPECT_TRUE(q8_gemm_4x8_fn(GGML_Q4_K, Q8Isa::Avx512Vnni) == q8_gemm_4x8_fn(GGML_Q4_K, q8_resolve_isa((int)Q8Isa::Avx512Vnni, q8_isa_caps())));
+#endif
+    printf("  [gemm-4x8] packed kernels:");
+    for (Q8Isa i : isas) printf(" %s", q8_isa_name(i));
+    printf("%s\n", isas.empty() ? " none (per-token q8_dot path)" : "");
+    if (isas.empty()) return;
+
+    // N = 10 rows (two full 4-row tiles + a ragged 2-row tile), T = 19 tokens (panels 8 + 8 + 3, zero-padded),
+    // K = 512 (two K-quant super-blocks). Activation outliers, a NaN block (token 3), +Inf (token 10) and -Inf
+    // (token 17, inside the padded panel); row 9 is all zeros (scale 0: 0 * NaN must still be NaN).
+    const int64_t K = 512;
+    const int N = 10, T = 19;
+    std::mt19937 rng(4242);
+    std::vector<float> X = e7::randn(rng, (size_t)T * K, 1.0f);
+    X[5] = 30.0f;
+    X[(size_t)6 * K + 77] = -45.0f;
+    X[(size_t)3 * K + 40] = nan;
+    X[(size_t)10 * K + 300] = inf;
+    X[(size_t)17 * K + 511] = -inf;
+    auto bad_token = [](int t) { return t == 3 || t == 10 || t == 17; };
+    Q8ActBuffer A;
+    A.quantize(X.data(), T, K);
+    EXPECT_TRUE(A.packed() != nullptr && A.panels() == 3);
+    Q8ActBuffer small;
+    small.quantize(X.data(), 7, K);
+    EXPECT_TRUE(small.packed() == nullptr); // T < kQ8PackMinT keeps the per-token path
+    // Packed layout: tile row k, lane t = token 8p+t elements 4k..4k+3; padded lanes are zero.
+    {
+        const Q8Panel p2 = A.packed()->panel(2);
+        bool ok = true;
+        for (int64_t b = 0; b < K / 32; ++b)
+            for (int t = 0; t < 8; ++t)
+                for (int e = 0; e < 32; ++e) {
+                    const int8_t got = p2.q[b * 256 + (e / 4) * 32 + t * 4 + (e % 4)];
+                    ok = ok && got == (16 + t < T ? A.row(16 + t).q[b * 32 + e] : 0);
+                }
+        EXPECT_TRUE(ok && p2.d[3 * 8 + 2] == A.row(18).d[3] && p2.d[3 * 8 + 3] == 0.0f && p2.s[3 * 8 + 3] == 0.0f);
+    }
+
+    const uint32_t types[] = {GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K};
+    for (uint32_t type : types) {
+        const size_t rb = row_bytes(type, K);
+        std::vector<float> W = e7::randn(rng, (size_t)N * K, 0.5f);
+        for (auto& w : W) w += 0.1f;
+        for (int64_t k = 0; k < K; ++k) W[(size_t)9 * K + k] = 0.0f;
+        std::vector<uint8_t> Wq((size_t)N * rb);
+        std::vector<float> Wd((size_t)N * K);
+        for (int n = 0; n < N; ++n) {
+            quantize_row(type, W.data() + (size_t)n * K, Wq.data() + (size_t)n * rb, K);
+            dequant_row(type, Wq.data() + (size_t)n * rb, Wd.data() + (size_t)n * K, K);
+        }
+        std::vector<float> ref((size_t)N * T);
+        for (int n = 0; n < N; ++n)
+            for (int t = 0; t < T; ++t) ref[(size_t)n * T + t] = q8_dot_scalar(type, Wq.data() + (size_t)n * rb, A.row(t), K);
+        for (Q8Isa isa : isas) {
+            const Q8GemmFn gemm = q8_gemm_4x8_fn(type, isa);
+            EXPECT_TRUE(gemm != nullptr);
+            if (!gemm) continue;
+            std::vector<float> got((size_t)N * T, -1.0f);
+            bool pad_ok = true;
+            for (int p = 0; p < A.panels(); ++p) {
+                for (int n = 0; n < N; n += 4) {
+                    const int nr = std::min(4, N - n);
+                    const uint8_t* rows[4];
+                    for (int i = 0; i < 4; ++i) rows[i] = Wq.data() + (size_t)(n + std::min(i, nr - 1)) * rb;
+                    alignas(32) float out[32];
+                    gemm(rows, A.packed()->panel(p), K, out);
+                    for (int i = 0; i < nr; ++i)
+                        for (int t = 0; t < 8 && p * 8 + t < T; ++t) got[(size_t)(n + i) * T + p * 8 + t] = out[i * 8 + t];
+                    for (int i = nr; i < 4; ++i) // a repeated row reproduces its twin bit for bit
+                        pad_ok = pad_ok && std::memcmp(out + i * 8, out + (nr - 1) * 8, 8 * sizeof(float)) == 0;
+                }
+            }
+            EXPECT_TRUE(pad_ok);
+            double worst_rel = 0, worst_fp64 = 0;
+            for (int n = 0; n < N; ++n) {
+                for (int t = 0; t < T; ++t) {
+                    const float g = got[(size_t)n * T + t], r = ref[(size_t)n * T + t];
+                    if (bad_token(t)) { // NaN / Inf activation block: NaN on every row, including the zero row
+                        if (!std::isnan(g) || !std::isnan(r)) {
+                            fprintf(stderr, "  %s/%s n=%d t=%d: want NaN, got %f (scalar %f)\n", type_traits(type).name,
+                                    q8_isa_name(isa), n, t, g, r);
+                            EXPECT_TRUE(false);
+                        }
+                        continue;
+                    }
+                    double sum_abs = 0, ref64 = 0;
+                    const Q8ActRow xr = A.row(t);
+                    for (int64_t k = 0; k < K; ++k) {
+                        const double xv = (double)xr.q[k] * xr.d[k / 32];
+                        ref64 += Wd[(size_t)n * K + k] * xv;
+                        sum_abs += std::fabs(Wd[(size_t)n * K + k] * xv);
+                    }
+                    worst_rel = std::max(worst_rel, std::fabs((double)g - r) / (sum_abs + 1e-30));
+                    worst_fp64 = std::max(worst_fp64, std::fabs((double)g - ref64) / (sum_abs + 1e-30));
+                    if (!std::isfinite(g) || std::memcmp(&g, &r, sizeof(float)) != 0) {
+                        fprintf(stderr, "  %s/%s n=%d t=%d: packed %.9g != scalar %.9g\n", type_traits(type).name,
+                                q8_isa_name(isa), n, t, g, r);
+                        EXPECT_TRUE(false);
+                    }
+                }
+            }
+            EXPECT_TRUE(worst_rel < 1e-6 && worst_fp64 < 2e-5);
+            printf("  [gemm-4x8] %-5s %-12s max|packed - scalar| / sum|w*x| = %.1e (bit-exact), vs FP64 %.1e\n",
+                   type_traits(type).name, q8_isa_name(isa), worst_rel, worst_fp64);
+        }
+    }
+
+    // Engine: a 19-token prefill (packed GEMM: 8 + 8 + 3 padded) vs the independent FP64 reference, == the
+    // Scalar-ISA prefill bit for bit, and the last row == a prefix-cached 16 + 3 continuation within fp32
+    // rounding (the 3-token tail runs the per-token tiles).
+    for (bool legacy : {false, true}) {
+        e7::TinySpec s;
+        s.arch = "llama";
+        s.bias = false;
+        s.seed = legacy ? 71 : 72;
+        s.legacy_quants = legacy;
+        const std::string path = e7::tmp_path(legacy ? "gemm4x8_legacy.gguf" : "gemm4x8_k.gguf");
+        const e7::RefModel R = e7::build_tiny_gguf(s, path);
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 3;
+        m.load(path, 1024, 64, 2);
+        auto toks = e7::test_tokens(19, R.nV, 73);
+        const auto ref = e7::ref_forward(R, toks);
+        const double scale = e7::max_abs(ref.data(), ref.size());
+        std::vector<float> got, scalar_got, tail;
+        m.forward_all_logits(toks.data(), 19, 0, got, 0);
+        double maxdiff = 0, min_cos = 1.0;
+        for (int t = 0; t < 19; ++t) {
+            std::vector<float> rf(ref.begin() + (long)t * R.V, ref.begin() + (long)t * R.V + R.nV);
+            for (int v = 0; v < R.nV; ++v) maxdiff = std::max(maxdiff, std::fabs(got[(size_t)t * R.V + v] - ref[(size_t)t * R.V + v]));
+            min_cos = std::min(min_cos, e7::cosine(got.data() + (size_t)t * R.V, rf.data(), R.nV));
+        }
+        printf("  [gemm-4x8] tiny %s prefill T=19 vs FP64: max|diff| %.2e (max|logit| %.2f), min cos %.6f\n",
+               legacy ? "legacy" : "k-quant", maxdiff, scale, min_cos);
+        EXPECT_TRUE(maxdiff <= 5e-2 * scale && min_cos > 0.999);
+        q8_isa_override() = (int)Q8Isa::Scalar;
+        m.forward_all_logits(toks.data(), 19, 0, scalar_got, 0);
+        q8_isa_override() = -1;
+        EXPECT_TRUE(std::equal(scalar_got.begin(), scalar_got.end(), got.begin()));
+        m.forward_all_logits(toks.data(), 16, 0, tail, 1);
+        m.forward_all_logits(toks.data() + 16, 3, 16, tail, 1);
+        double d = 0;
+        for (int v = 0; v < R.nV; ++v) d = std::max(d, (double)std::fabs(tail[(size_t)2 * R.V + v] - got[(size_t)18 * R.V + v]));
+        EXPECT_TRUE(d <= 1e-4 * scale + 1e-5);
+        std::remove(path.c_str());
     }
 }
 
@@ -7746,6 +7935,7 @@ int main() {
     run_test("test_generic_shared_block_pool_prefix_cache", test_generic_shared_block_pool_prefix_cache);
     run_test("test_gguf_q8_activation_gemm_vnni_parity", test_gguf_q8_activation_gemm_vnni_parity);
     run_test("test_gguf_q8_activation_nonfinite", test_gguf_q8_activation_nonfinite);
+    run_test("test_gguf_q8_gemm_4x8_packed", test_gguf_q8_gemm_4x8_packed);
     run_test("test_generic_block_table_validation", test_generic_block_table_validation);
     run_test("test_gguf_real_qwen35_header_if_present", test_gguf_real_qwen35_header_if_present);
     run_test("test_q8_isa_avx512_dispatch_fallback_safety", test_q8_isa_avx512_dispatch_fallback_safety);
