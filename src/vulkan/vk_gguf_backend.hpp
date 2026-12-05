@@ -99,8 +99,9 @@ inline uint32_t pick_device(const std::vector<DeviceInfo>& devs, const std::stri
     return best->index;
 }
 
-// Weight budget in bytes (see the header comment). host_ram_bytes == 0: no RAM cap information.
-inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint64_t host_ram_bytes) {
+// Weight budget in bytes coordinated with the host RAM envelope.
+// host_envelope_bytes: remaining host RAM envelope (from --ram-budget or 70% of MemAvailable); 0 = uncoordinated.
+inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint64_t host_envelope_bytes) {
     uint64_t b;
     if (budget_gb > 0.0) {
         b = static_cast<uint64_t>(budget_gb * 1e9);
@@ -110,7 +111,10 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
     }
     const bool shares_ram = d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                             d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
-    if (shares_ram && host_ram_bytes > 0) b = std::min<uint64_t>(b, host_ram_bytes / 2);
+    if (shares_ram && host_envelope_bytes > 0) {
+        // Leave headroom inside the unified host envelope for KV cache, mmap pages, and runtime scratch.
+        b = std::min<uint64_t>(b, host_envelope_bytes / 2);
+    }
     if (d.device_local_bytes > 0) b = std::min<uint64_t>(b, d.device_local_bytes);
     return b;
 }
@@ -118,6 +122,24 @@ inline uint64_t weight_budget_bytes(const DeviceInfo& d, double budget_gb, uint6
 inline uint64_t host_ram_bytes() {
     const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
     return pages > 0 && psz > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) : 0;
+}
+
+inline uint64_t host_available_ram_bytes() {
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        uint64_t avail = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            unsigned long long kb = 0;
+            char unit[16] = {};
+            if (std::sscanf(line, "MemAvailable: %llu %15s", &kb, unit) == 2 && std::strcmp(unit, "kB") == 0) {
+                avail = static_cast<uint64_t>(kb) * 1024ull;
+                break;
+            }
+        }
+        std::fclose(f);
+        if (avail > 0) return avail;
+    }
+    return host_ram_bytes() / 2;
 }
 
 // Vulkan kernel for a GGUF tensor type, or false when the type / shape is not offloadable.
@@ -144,7 +166,7 @@ public:
     VkGgufBackend(const VkGgufBackend&) = delete;
     VkGgufBackend& operator=(const VkGgufBackend&) = delete;
 
-    void init(const std::string& device_spec, double budget_gb) {
+    void init(const std::string& device_spec, double budget_gb, uint64_t host_envelope_bytes = 0) {
         namespace wv = warpgrid::vulkan;
         std::lock_guard<std::mutex> lk(mu_);
         inst_ = std::make_unique<wv::Instance>("warpgrid-generic");
@@ -153,7 +175,8 @@ public:
         ctx_ = std::make_unique<wv::VkContext>(*inst_, di);
         k_ = std::make_unique<wv::VkKernels>(*ctx_);
         batch_ = std::make_unique<wv::VkBatch>(*ctx_, 16);
-        budget_ = vkb::weight_budget_bytes(di, budget_gb, vkb::host_ram_bytes());
+        const uint64_t env = host_envelope_bytes > 0 ? host_envelope_bytes : (vkb::host_available_ram_bytes() * 7 / 10);
+        budget_ = vkb::weight_budget_bytes(di, budget_gb, env);
         // Scratch for activations comes out of the same pool; keep a small reserve for it.
         reserve_ = std::min<uint64_t>(budget_ / 16, 256ull << 20);
         used_ = 0;
@@ -161,6 +184,12 @@ public:
     }
 
     bool ready() const { return ctx_ != nullptr; }
+    bool shares_host_ram() const {
+        if (!ctx_) return false;
+        const auto& d = ctx_->info();
+        return d.unified_memory || d.type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
+               d.type == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    }
     const std::string& device_name() const { return ctx_->info().name; }
     const warpgrid::vulkan::DeviceInfo& device_info() const { return ctx_->info(); }
     uint64_t budget_bytes() const { return budget_; }

@@ -443,6 +443,8 @@ public:
     bool use_vulkan = false;
     std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
+    double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
+    double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
 
     // Weights
     GgufMatrix tok_embd, output;
@@ -477,7 +479,9 @@ public:
         read_config();
         load_weights();
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
-        init_vulkan();
+        // Coordinated single host RAM envelope: unified-memory Vulkan weights and KV pool share it.
+        const uint64_t host_env = compute_host_ram_envelope();
+        init_vulkan(host_env);
 
         if (max_seq <= 0) max_seq = 4096;
         if (max_seq > kGenericMaxContext) {
@@ -504,13 +508,24 @@ public:
         slots_.clear();
         slots_.resize((size_t)max_slots);
 
-        // Shared block pool: every slot at max_seq_len, capped by the memory budget (>= one full slot).
+        // Shared block pool: every slot at max_seq_len, capped by the coordinated host memory budget
+        // (subtracting unified-memory Vulkan weights + scratch reserve so iGPUs cannot OOM Linux).
         const int blocks_per_slot = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
         const int64_t full_blocks = (int64_t)max_slots * blocks_per_slot;
         size_t budget = kv_pool_max_bytes;
         if (budget == 0) {
-            const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
-            budget = (pages > 0 && psz > 0) ? (size_t)pages * (size_t)psz / 2 : std::numeric_limits<size_t>::max();
+            uint64_t vk_host_used = 0;
+#ifdef WARPGRID_VULKAN
+            if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
+                vk_host_used = vk_->resident_bytes() + (256ull << 20);
+            }
+#endif
+            uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
+            if (kv_budget_gb > 0.0) {
+                const uint64_t kv_cap = static_cast<uint64_t>(kv_budget_gb * 1e9);
+                rem = rem > 0 ? std::min(rem, kv_cap) : kv_cap;
+            }
+            budget = rem > 0 ? static_cast<size_t>(rem) : static_cast<size_t>(blocks_per_slot) * block_bytes();
         }
         const int64_t cap_blocks = (int64_t)std::min<size_t>(budget / std::max<size_t>(1, block_bytes()), (size_t)INT32_MAX);
         num_kv_blocks = (int)std::max<int64_t>(blocks_per_slot, std::min(full_blocks, cap_blocks));
@@ -1142,15 +1157,40 @@ private:
         });
     }
 
+    static uint64_t read_host_avail_bytes() {
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            uint64_t avail = 0;
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                char unit[16] = {};
+                if (std::sscanf(line, "MemAvailable: %llu %15s", &kb, unit) == 2 && std::strcmp(unit, "kB") == 0) {
+                    avail = static_cast<uint64_t>(kb) * 1024ull;
+                    break;
+                }
+            }
+            std::fclose(f);
+            if (avail > 0) return avail;
+        }
+        const long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGE_SIZE);
+        return (pages > 0 && psz > 0) ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz) / 2 : 0;
+    }
+
+    uint64_t compute_host_ram_envelope() const {
+        if (ram_budget_gb > 0.0) return static_cast<uint64_t>(ram_budget_gb * 1e9);
+        const uint64_t avail = read_host_avail_bytes();
+        return avail > 0 ? (avail * 7 / 10) : (std::numeric_limits<uint64_t>::max() / 2);
+    }
+
     // ---- Vulkan offload ----
-    void init_vulkan() {
+    void init_vulkan(uint64_t host_env) {
         vk_ids_.assign(layers.size(), VkLayerIds{});
         vk_out_ = -1;
 #ifdef WARPGRID_VULKAN
         vk_.reset();
         if (!use_vulkan) return;
         auto vk = std::make_unique<VkGgufBackend>();
-        vk->init(vulkan_device, vulkan_budget_gb);
+        vk->init(vulkan_device, vulkan_budget_gb, host_env);
         auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
         // Layers first (every layer gains), the LM head only if it still fits.
         for (size_t l = 0; l < layers.size(); ++l) {

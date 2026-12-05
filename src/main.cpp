@@ -58,6 +58,8 @@ struct GenericRunOptions {
     bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
     std::string vulkan_device;        // --vulkan-device <index|name substring>
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
+    double ram_budget_gb = 0.0;       // --ram-budget <GB>
+    double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -68,6 +70,8 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.use_vulkan = o.use_vulkan;
     model.vulkan_device = o.vulkan_device;
     model.vulkan_budget_gb = o.vulkan_budget_gb;
+    model.ram_budget_gb = o.ram_budget_gb;
+    model.kv_budget_gb = o.kv_budget_gb;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -595,6 +599,8 @@ int main(int argc, char** argv) {
                 o.use_vulkan = use_vulkan;
                 o.vulkan_device = vulkan_device;
                 o.vulkan_budget_gb = vram_budget_gb;
+                o.ram_budget_gb = ram_budget_gb;
+                o.kv_budget_gb = kv_budget_gb;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)

@@ -609,14 +609,24 @@ public:
 
     void upload(const void* src, VkDeviceSize bytes, VkDeviceSize offset = 0) {
         if (offset + bytes > size_) throw std::out_of_range("VkBuf::upload out of range");
+        // Vulkan requires VkBufferCopy::size (and dstOffset) to be a multiple of 4 when copying
+        // to storage buffers (e.g. GGUF Q8_0 / Q6_K tensors with raw byte length == 2 mod 4).
+        // Buffers allocated with pad4(raw) always have room for the 0..3 zero-padded tail bytes.
+        const VkDeviceSize copy_bytes = (bytes + 3) & ~VkDeviceSize(3);
+        const VkDeviceSize pad = copy_bytes - bytes;
+        if (pad > 0 && (offset + copy_bytes > size_ || (offset & 3) != 0)) {
+            throw std::invalid_argument("VkBuf::upload: unaligned size requires 4-byte aligned offset and padded buffer");
+        }
         if (mapped_) {
             std::memcpy(static_cast<char*>(mapped_) + offset, src, bytes);
+            if (pad > 0) std::memset(static_cast<char*>(mapped_) + offset + bytes, 0, pad);
             return;
         }
-        VkBuf staging(*ctx_, bytes, /*force_host_visible=*/true);
+        VkBuf staging(*ctx_, copy_bytes, /*force_host_visible=*/true);
         std::memcpy(staging.mapped(), src, bytes);
+        if (pad > 0) std::memset(static_cast<char*>(staging.mapped()) + bytes, 0, pad);
         ctx_->run_once([&](VkCommandBuffer cb) {
-            VkBufferCopy c{0, offset, bytes};
+            VkBufferCopy c{0, offset, copy_bytes};
             vkCmdCopyBuffer(cb, staging.handle(), buf_, 1, &c);
             cmd_memory_barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

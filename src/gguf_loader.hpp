@@ -786,11 +786,15 @@ struct Q8Panel {
 
 class Q8ActPacked {
 public:
+    Q8ActPacked() = default;
+    Q8ActPacked(const Q8ActPacked&) = delete;
+    Q8ActPacked& operator=(const Q8ActPacked&) = delete;
     void resize(int T, int64_t K) {
         panels_ = (T + kQ8Panel - 1) / kQ8Panel;
         nb_ = K / 32;
         const size_t tiles = (size_t)panels_ * (size_t)nb_;
-        // q (256 B) + ys (64 B) + d (32 B) + s (32 B) per (panel, block): every section 64-byte aligned.
+        // q (256 B) + ys (64 B) + d (32 B) + s (32 B) per (panel, block): every section is 32-byte aligned
+        // (sufficient for 256-bit AVX2/AVX-VNNI aligned loads; base is 64-byte aligned).
         raw_.resize(tiles * 384 + 64);
         uint8_t* base = raw_.data() + ((64 - (reinterpret_cast<uintptr_t>(raw_.data()) & 63)) & 63);
         q_ = reinterpret_cast<int8_t*>(base);
@@ -843,6 +847,9 @@ private:
 // For T >= kQ8PackMinT the rows are also packed (Q8ActPacked) for the 4x8 GEMM.
 class Q8ActBuffer {
 public:
+    Q8ActBuffer() = default;
+    Q8ActBuffer(const Q8ActBuffer&) = delete;
+    Q8ActBuffer& operator=(const Q8ActBuffer&) = delete;
     void resize(int T, int64_t K) {
         T_ = T;
         K_ = K;
