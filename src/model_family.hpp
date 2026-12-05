@@ -4,8 +4,7 @@
 // Detects the model family from either a HF-style checkpoint directory (config.json [+ tokenizer files])
 // or a single-file GGUF model, without loading any weights. main.cpp uses this to route:
 //   Inkling2 -> Inkling2Model, Qwen4 -> Qwen4Model (both unchanged),
-//   QwenDense / DeepSeekDistill / LlamaGeneric -> GenericTransformerModel (portable CPU engine),
-//   DeepSeekV2MLA -> metadata only (MLA + MoE runtime not implemented yet; clear error).
+//   QwenDense / DeepSeekDistill / LlamaGeneric / DeepSeekV2MLA -> GenericTransformerModel (portable CPU engine).
 #include "gguf_loader.hpp"
 #include "json.hpp"
 #include <filesystem>
@@ -124,8 +123,8 @@ inline void finalize_runnable(ModelFamilyInfo& info) {
             }
             break;
         case ModelFamily::DeepSeekV2MLA:
-            info.runnable_generic = false;
-            info.note = "DeepSeek-V2/V3 MLA + MoE metadata parsed; MLA attention runtime not implemented yet";
+            info.runnable_generic = true;
+            info.note = "DeepSeek-V2/V3 MLA + MoE";
             break;
         default:
             break;
