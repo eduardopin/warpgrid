@@ -190,10 +190,10 @@ inline void dequantize_gguf_q4(GgufQ4 f, const uint8_t* q, size_t M, size_t K, f
 }
 
 // Every native GGUF weight format the Vulkan GEMV/GEMM kernels read verbatim (byte-exact with ggml).
-enum class GgufFmt { Q4_0, Q4_1, Q8_0, Q4_K, Q6_K };
+enum class GgufFmt { Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K };
 
 constexpr uint32_t gguf_fmt_block_elems(GgufFmt f) {
-    return f == GgufFmt::Q4_K || f == GgufFmt::Q6_K ? spirv::kGgufQK_K : kQ4Block;
+    return (f == GgufFmt::Q4_K || f == GgufFmt::Q5_K || f == GgufFmt::Q6_K) ? spirv::kGgufQK_K : kQ4Block;
 }
 constexpr uint32_t gguf_fmt_block_bytes(GgufFmt f) {
     switch (f) {
@@ -201,6 +201,7 @@ constexpr uint32_t gguf_fmt_block_bytes(GgufFmt f) {
         case GgufFmt::Q4_1: return spirv::kGgufQ4_1BlockBytes;
         case GgufFmt::Q8_0: return spirv::kGgufQ8_0BlockBytes;
         case GgufFmt::Q4_K: return spirv::kGgufQ4_KBlockBytes;
+        case GgufFmt::Q5_K: return spirv::kGgufQ5_KBlockBytes;
         default: return spirv::kGgufQ6_KBlockBytes;
     }
 }
@@ -210,6 +211,7 @@ constexpr const char* gguf_fmt_name(GgufFmt f) {
         case GgufFmt::Q4_1: return "Q4_1";
         case GgufFmt::Q8_0: return "Q8_0";
         case GgufFmt::Q4_K: return "Q4_K";
+        case GgufFmt::Q5_K: return "Q5_K";
         default: return "Q6_K";
     }
 }
@@ -231,9 +233,13 @@ inline VkBuf make_gguf_weight_buffer(VkContext& ctx, const void* raw, size_t byt
 struct PcRmsNorm { uint32_t n; float eps; };
 struct PcN { uint32_t n; };
 struct PcRope { uint32_t pos, head_dim, num_heads; };
+struct PcRopeBatch { uint32_t pos0, head_dim, num_heads, rope_dim, mode; float mscale; };
+struct PcKvWrite { uint32_t start_pos, kv_dim, T; };
 struct PcGemv { uint32_t M, K, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
-static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcGemv) == 12 && sizeof(PcAttn) == 20);
+struct PcAttnCausal { uint32_t start_pos, n_heads, n_kv_heads, head_dim, window; float scale; };
+static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcRopeBatch) == 24 &&
+              sizeof(PcKvWrite) == 12 && sizeof(PcGemv) == 12 && sizeof(PcAttn) == 20 && sizeof(PcAttnCausal) == 24);
 
 // Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
 inline uint64_t bound_bytes(const BufView& v) {
@@ -244,14 +250,17 @@ inline uint64_t bound_bytes(const BufView& v) {
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 12);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 17);
         const auto& shaders = spirv::shaders();  // built once per process, < 1 ms
-        const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},  {Kernel::silu_mul_f32, sizeof(PcN)},
-                                 {Kernel::rope_f32, sizeof(PcRope)},        {Kernel::gemv_f32, sizeof(PcGemv)},
-                                 {Kernel::gemv_q4_0, sizeof(PcGemv)},       {Kernel::softmax_f32, sizeof(PcN)},
-                                 {Kernel::attn_decode_f32, sizeof(PcAttn)}, {Kernel::gemv_q4_0_gguf, sizeof(PcGemv)},
-                                 {Kernel::gemv_q4_1_gguf, sizeof(PcGemv)}, {Kernel::gemv_q8_0_gguf, sizeof(PcGemv)},
-                                 {Kernel::gemv_q4_k_gguf, sizeof(PcGemv)}, {Kernel::gemv_q6_k_gguf, sizeof(PcGemv)}};
+        const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},   {Kernel::silu_mul_f32, sizeof(PcN)},
+                                 {Kernel::rope_f32, sizeof(PcRope)},         {Kernel::gemv_f32, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_0, sizeof(PcGemv)},        {Kernel::softmax_f32, sizeof(PcN)},
+                                 {Kernel::attn_decode_f32, sizeof(PcAttn)},  {Kernel::gemv_q4_0_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_1_gguf, sizeof(PcGemv)},   {Kernel::gemv_q8_0_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_k_gguf, sizeof(PcGemv)},   {Kernel::gemv_q6_k_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemv_q5_k_gguf, sizeof(PcGemv)},   {Kernel::rope_batch_f32, sizeof(PcRopeBatch)},
+                                 {Kernel::add_bias_f32, sizeof(PcN)},        {Kernel::kv_write_f32, sizeof(PcKvWrite)},
+                                 {Kernel::attn_causal_f32, sizeof(PcAttnCausal)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -348,6 +357,10 @@ public:
                         uint32_t T = 1) const {
         gemv_gguf(b, GgufFmt::Q4_K, W, x, y, M, K, acc, T);
     }
+    void gemv_q5_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q5_K, W, x, y, M, K, acc, T);
+    }
     void gemv_q6_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
                         uint32_t T = 1) const {
         gemv_gguf(b, GgufFmt::Q6_K, W, x, y, M, K, acc, T);
@@ -358,8 +371,41 @@ public:
             case GgufFmt::Q4_1: return Kernel::gemv_q4_1_gguf;
             case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf;
             case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf;
+            case GgufFmt::Q5_K: return Kernel::gemv_q5_k_gguf;
             default: return Kernel::gemv_q6_k_gguf;
         }
+    }
+    // Batched RoPE (T consecutive tokens starting at pos0), mode=0 NeoX, mode=1 Llama interleaved.
+    void rope_batch(VkBatch& b, BufView x, BufView freqs_buf, uint32_t pos0, uint32_t head_dim, uint32_t num_heads,
+                    uint32_t rope_dim, bool neox, float mscale, uint32_t T = 1) const {
+        if (rope_dim == 0 || rope_dim % 2 || rope_dim > head_dim)
+            throw std::invalid_argument("rope_batch: bad rope_dim");
+        if (pos0 + T > spirv::kRopeMaxPos) throw std::invalid_argument("rope_batch: pos >= kRopeMaxPos");
+        PcRopeBatch pc{pos0, head_dim, num_heads, rope_dim, neox ? 0u : 1u, mscale};
+        const uint64_t pairs = static_cast<uint64_t>(num_heads) * (rope_dim / 2);
+        auto g = grid_2d((pairs + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::rope_batch_f32), {x, freqs_buf}, &pc, g.first, g.second, T);
+    }
+    void add_bias(VkBatch& b, BufView y, BufView bias, uint32_t n, uint32_t T = 1) const {
+        PcN pc{n};
+        auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::add_bias_f32), {y, bias}, &pc, g.first, g.second, T);
+    }
+    void kv_write(VkBatch& b, BufView k_in, BufView v_in, BufView k_dst, BufView v_dst,
+                  uint32_t start_pos, uint32_t kv_dim, uint32_t T = 1) const {
+        PcKvWrite pc{start_pos, kv_dim, T};
+        const uint64_t total = static_cast<uint64_t>(T) * kv_dim;
+        auto g = grid_2d((total + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
+        b.dispatch(pipeline(Kernel::kv_write_f32), {k_in, v_in, k_dst, v_dst}, &pc, g.first, g.second);
+    }
+    void attn_causal(VkBatch& b, BufView q, BufView K, BufView V, BufView O, uint32_t start_pos,
+                     uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window,
+                     float scale, uint32_t T = 1) const {
+        if (head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
+            throw std::invalid_argument("attn_causal: head_dim must be a multiple of 4 and <= 256");
+        if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_causal: bad GQA ratio");
+        PcAttnCausal pc{start_pos, n_heads, n_kv_heads, head_dim, window, scale};
+        b.dispatch(pipeline(Kernel::attn_causal_f32), {q, K, V, O}, &pc, n_heads, T);
     }
     // y[r, :] = softmax(x[r, :])
     void softmax(VkBatch& b, BufView x, BufView y, uint32_t rows, uint32_t ncols) const {
