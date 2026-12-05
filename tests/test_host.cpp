@@ -39,6 +39,72 @@ inline int32x4_t vmmlaq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
     return acc;
 }
 inline int32_t vaddvq_s32(int32x4_t a) { return a.v[0] + a.v[1] + a.v[2] + a.v[3]; }
+// Emulated ARM64 FP16 / BF16 / FP32 NEON intrinsics for host x86 unit tests.
+struct uint16x8_t { uint16_t v[8]; };
+struct float16x4_t { uint16_t v[4]; };
+struct float16x8_t { uint16_t v[8]; };
+struct bfloat16x4_t { uint16_t v[4]; };
+struct bfloat16x8_t { uint16_t v[8]; };
+struct float32x4_t { float v[4]; };
+inline float wg_emu_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu, bits = 0;
+    if (exp == 0) {
+        if (mant == 0) bits = sign;
+        else { exp = 113; while ((mant & 0x400u) == 0) { mant <<= 1; --exp; } bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13); }
+    } else if (exp == 31) bits = sign | 0x7F800000u | (mant << 13);
+    else bits = sign | ((exp + 112) << 23) | (mant << 13);
+    float f; std::memcpy(&f, &bits, 4); return f;
+}
+inline uint16_t wg_emu_f32_to_f16(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u, mant = x & 0x7FFFFFu;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 112;
+    if (((x >> 23) & 0xFFu) == 0xFFu) return (uint16_t)(sign | 0x7C00u | (mant ? 0x200u : 0u));
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u; uint32_t sh = (uint32_t)(14 - exp), half = mant >> sh, rem = mant & ((1u << sh) - 1u), mid = 1u << (sh - 1);
+        if (rem > mid || (rem == mid && (half & 1u))) ++half;
+        return (uint16_t)(sign | half);
+    }
+    uint32_t half = sign | ((uint32_t)exp << 10) | (mant >> 13), rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+    return (uint16_t)half;
+}
+inline float wg_emu_bf16_to_f32(uint16_t h) { uint32_t b = (uint32_t)h << 16; float f; std::memcpy(&f, &b, 4); return f; }
+inline uint16_t wg_emu_f32_to_bf16(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    if ((x & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((x >> 16) | 0x40u);
+    return (uint16_t)((x + 0x7FFFu + ((x >> 16) & 1u)) >> 16);
+}
+inline uint16x8_t vld1q_u16(const uint16_t* p) { uint16x8_t r; for (int i = 0; i < 8; ++i) r.v[i] = p[i]; return r; }
+inline float32x4_t vld1q_f32(const float* p) { float32x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = p[i]; return r; }
+inline float32x4_t vdupq_n_f32(float x) { float32x4_t r; for (auto& e : r.v) e = x; return r; }
+inline float32x4_t vaddq_f32(float32x4_t a, float32x4_t b) { for (int i = 0; i < 4; ++i) a.v[i] += b.v[i]; return a; }
+inline float32x4_t vsubq_f32(float32x4_t a, float32x4_t b) { for (int i = 0; i < 4; ++i) a.v[i] -= b.v[i]; return a; }
+inline float32x4_t vfmaq_f32(float32x4_t acc, float32x4_t a, float32x4_t b) { for (int i = 0; i < 4; ++i) acc.v[i] += a.v[i] * b.v[i]; return acc; }
+inline float vaddvq_f32(float32x4_t a) { return (a.v[0] + a.v[1]) + (a.v[2] + a.v[3]); }
+inline float16x8_t vreinterpretq_f16_u16(uint16x8_t a) { float16x8_t r; for (int i = 0; i < 8; ++i) r.v[i] = a.v[i]; return r; }
+inline float16x4_t vget_low_f16(float16x8_t a) { float16x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = a.v[i]; return r; }
+inline float16x4_t vget_high_f16(float16x8_t a) { float16x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = a.v[i + 4]; return r; }
+inline float32x4_t vcvt_f32_f16(float16x4_t a) { float32x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = wg_emu_f16_to_f32(a.v[i]); return r; }
+inline float16x8_t vdupq_n_f16(float x) { float16x8_t r; uint16_t h = wg_emu_f32_to_f16(x); for (auto& e : r.v) e = h; return r; }
+inline float16x8_t vfmaq_f16(float16x8_t acc, float16x8_t a, float16x8_t b) {
+    for (int i = 0; i < 8; ++i) acc.v[i] = wg_emu_f32_to_f16(wg_emu_f16_to_f32(acc.v[i]) + wg_emu_f16_to_f32(a.v[i]) * wg_emu_f16_to_f32(b.v[i]));
+    return acc;
+}
+inline bfloat16x8_t vreinterpretq_bf16_u16(uint16x8_t a) { bfloat16x8_t r; for (int i = 0; i < 8; ++i) r.v[i] = a.v[i]; return r; }
+inline bfloat16x4_t vcvt_bf16_f32(float32x4_t a) { bfloat16x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = wg_emu_f32_to_bf16(a.v[i]); return r; }
+inline float32x4_t vcvt_f32_bf16(bfloat16x4_t a) { float32x4_t r; for (int i = 0; i < 4; ++i) r.v[i] = wg_emu_bf16_to_f32(a.v[i]); return r; }
+inline bfloat16x8_t vcombine_bf16(bfloat16x4_t lo, bfloat16x4_t hi) {
+    bfloat16x8_t r; for (int i = 0; i < 4; ++i) { r.v[i] = lo.v[i]; r.v[i + 4] = hi.v[i]; } return r;
+}
+inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) {
+    for (int i = 0; i < 4; ++i)
+        acc.v[i] += wg_emu_bf16_to_f32(a.v[2 * i]) * wg_emu_bf16_to_f32(b.v[2 * i]) +
+                    wg_emu_bf16_to_f32(a.v[2 * i + 1]) * wg_emu_bf16_to_f32(b.v[2 * i + 1]);
+    return acc;
+}
 #endif
 #include "../src/auth.hpp"
 #include "../src/bf16x.hpp"
@@ -5480,7 +5546,7 @@ static void test_model_family_detection() {
     EXPECT_EQ(v3.mla.first_k_dense_replace, 3);
     EXPECT_EQ(v3.mla.topk_method, std::string("noaux_tc"));
     EXPECT_TRUE(std::fabs(v3.mla.routed_scaling_factor - 2.5) < 1e-9);
-    EXPECT_TRUE(v3.is_moe && !v3.runnable_generic && ink::routes_to_generic(v3));
+    EXPECT_TRUE(v3.is_moe && v3.runnable_generic && ink::routes_to_generic(v3));
     auto v2lite = cfg(R"({"model_type":"deepseek_v2","q_lora_rank":null,"kv_lora_rank":512})");
     EXPECT_TRUE(v2lite.family == ModelFamily::DeepSeekV2MLA);
     EXPECT_EQ(v2lite.mla.q_lora_rank, 0);
@@ -5514,6 +5580,7 @@ static void test_model_family_detection() {
     {
         e7::GgufBuilder gb;
         gb.string("general.architecture", "deepseek2");
+        gb.string("tokenizer.ggml.model", "gpt2");
         gb.u32("deepseek2.block_count", 27);
         gb.u32("deepseek2.context_length", 163840);
         gb.u32("deepseek2.attention.kv_lora_rank", 512);
@@ -5534,7 +5601,7 @@ static void test_model_family_detection() {
         EXPECT_EQ(f.mla.qk_rope_head_dim, 64);
         EXPECT_EQ(f.mla.n_shared_experts, 2);
         EXPECT_EQ(f.context_length, (int64_t)163840);
-        EXPECT_TRUE(f.note.find("MLA") != std::string::npos && !f.runnable_generic);
+        EXPECT_TRUE(f.note.find("MLA") != std::string::npos && f.runnable_generic);
         std::remove(p.c_str());
     }
     {
@@ -6129,7 +6196,6 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
     struct Bad { std::string arch, key, needle; };
     const Bad bads[] = {
         {"qwen35", "qwen35.ssm.inner_size", "DeltaNet"},
-        {"deepseek2", "deepseek2.attention.kv_lora_rank", "MLA"},
         {"gpt2", "", "unsupported"},
     };
     for (const auto& b : bads) {
@@ -7992,10 +8058,35 @@ static void test_generic_ssd_prefix_cache_roundtrip() {
             ink::PrefixMatch match;
             EXPECT_TRUE(!m_other.import_prefix_from_ssd(pkeys, pc3, match));
         }
+        // Mid-file weight mutation safety (full 256-bit SHA-256): flipping 1 byte deep inside the checkpoint
+        // (>16 B past tensor start) must deterministically invalidate the cached SSD entry.
+        if (kvt == ink::KvCacheType::F16) {
+            const std::string mutated = e7::tmp_path("tiny_ssd_mutated.gguf");
+            std::ifstream in(path, std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            EXPECT_TRUE(raw.size() > 4096);
+            raw[raw.size() - 1024] ^= 0x01u;
+            std::ofstream out(mutated, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+            out.close();
+
+            ink::GenericTransformerModel m_mut;
+            m_mut.quiet = true;
+            m_mut.n_threads = 2;
+            m_mut.kv_type = kvt;
+            m_mut.ssd_cache_dir = sub;
+            m_mut.load(mutated, 512, 64, 2);
+            ink::RadixPrefixCache pc_mut;
+            pc_mut.init(m_mut.num_kv_blocks, m_mut.num_snapshots);
+            ink::PrefixMatch match_mut;
+            EXPECT_TRUE(!m_mut.import_prefix_from_ssd(pkeys, pc_mut, match_mut));
+            std::remove(mutated.c_str());
+        }
     }
     std::filesystem::remove_all(ssd_dir, ec);
     std::remove(path.c_str());
-    printf("  [generic-ssd] F16 + Q4+sinks NVMe roundtrip bit-exact, cross-KV fingerprint rejected\n");
+    printf("  [generic-ssd] F16 + Q4+sinks NVMe roundtrip bit-exact, cross-KV & mid-file 1-bit mutation rejected\n");
 }
 
 // ---- Frente A (Marco A3): Lossless Speculative Decoding (N-gram PLD + Draft GGUF Model) ----
@@ -8429,12 +8520,652 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         vk.forward_logits(toks.data(), 5, 0, lv, 0);
         check_parity(lc, lv, "post-reset");
 
-        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset PASS, 1 submit/token\n",
+        // 4) OpenAIServer external block-table mode: must STILL use 1-submit/token resident execution!
+        if (variant == 0) {
+            ink::GenericTransformerModel vk_srv, cpu_srv;
+            vk_srv.quiet = cpu_srv.quiet = true;
+            vk_srv.n_threads = cpu_srv.n_threads = 2;
+            cpu_srv.q8_activations = false;
+            vk_srv.use_vulkan = true;
+            vk_srv.vulkan_device = "auto";
+            cpu_srv.load(path, 128, 64, 2);
+            vk_srv.load(path, 128, 64, 2);
+            const int32_t bt[2] = {0, 1};
+            cpu_srv.set_slot_block_table(0, bt, 2);
+            vk_srv.set_slot_block_table(0, bt, 2);
+            auto long_toks = e7::test_tokens(70, R.nV, 9530);
+            // Prefill 64 tokens (completes block 0 -> mirrors to pool_blocks_[0]), then 4 decode steps.
+            cpu_srv.forward_logits(long_toks.data(), 64, 0, lc, 0);
+            vk_srv.forward_logits(long_toks.data(), 64, 0, lv, 0);
+            EXPECT_EQ(vk_srv.vulkan_resident_submits(), (uint64_t)1);
+            check_parity(lc, lv, "ext-prefill-64");
+            for (int step = 0; step < 4; ++step) {
+                const uint64_t sb = vk_srv.vulkan_resident_submits();
+                const int p = 64 + step;
+                cpu_srv.forward_logits(&long_toks[(size_t)p], 1, p, lc, 0);
+                vk_srv.forward_logits(&long_toks[(size_t)p], 1, p, lv, 0);
+                EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb + 1);
+                check_parity(lc, lv, "ext-decode");
+            }
+            // Simulate RadixPrefixCache hit on a fresh slot-0 sequence starting at pos=64 using block 0!
+            const int32_t bt_hit[2] = {0, 2};
+            cpu_srv.set_slot_block_table(0, bt_hit, 2);
+            vk_srv.set_slot_block_table(0, bt_hit, 2);
+            const uint64_t sb_hit = vk_srv.vulkan_resident_submits();
+            cpu_srv.forward_logits(&long_toks[64], 2, 64, lc, 0);
+            vk_srv.forward_logits(&long_toks[64], 2, 64, lv, 0);
+            EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb_hit + 1);
+            check_parity(lc, lv, "ext-cache-hit-rehydrate");
+        }
+
+        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
                s.arch.c_str(), vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
         std::remove(path.c_str());
     }
 }
 #endif
+
+// ---- Trio High #2: DeepSeek-V3 group-limited / noaux_tc MoE routing vs independent FP64 reference ----
+static void test_generic_deepseek_v3_group_limited_routing() {
+    using namespace ink::gguf;
+    const std::string path = e7::tmp_path("tiny_dsv3_group_moe.gguf");
+    const int D = 64, L = 1, Hq = 4, Hkv = 2, hd = 16;
+    const int E = 8, G = 4, Gused = 2, Ktop = 2, Ie = 64; // 4 groups of 2 experts, pick top-2 groups then top-2
+    const int V = 32;
+    const float eps = 1e-6f;
+    std::mt19937 rng(9601);
+    e7::GgufBuilder gb;
+    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.name", "tiny-dsv3-group-moe");
+    gb.u32("qwen3moe.block_count", (uint32_t)L);
+    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.u32("qwen3moe.attention.key_length", (uint32_t)hd);
+    gb.u32("qwen3moe.attention.value_length", (uint32_t)hd);
+    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
+    gb.f32("qwen3moe.rope.freq_base", 10000.0f);
+    gb.u32("qwen3moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3moe.expert_group_count", (uint32_t)G);
+    gb.u32("qwen3moe.expert_group_used_count", (uint32_t)Gused);
+    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
+    gb.boolean("qwen3moe.expert_weights_norm", true);
+    gb.f32("qwen3moe.expert_weights_scale", 2.5f);
+    std::vector<std::string> toks;
+    std::vector<int32_t> ttypes;
+    for (int i = 0; i < V; ++i) { toks.push_back("t" + std::to_string(i)); ttypes.push_back(1); }
+    gb.string("tokenizer.ggml.model", "gpt2");
+    gb.string("tokenizer.ggml.pre", "qwen2");
+    gb.arr_str("tokenizer.ggml.tokens", toks);
+    gb.arr_i32("tokenizer.ggml.token_type", ttypes);
+    gb.arr_str("tokenizer.ggml.merges", {});
+
+    auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.05f); for (auto& x : v) x += 1.0f; return v; };
+    auto emb = gb.tensor("token_embd.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.5f));
+    auto onorm = gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto out_w = gb.tensor("output.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.1f));
+
+    auto an = gb.tensor("blk.0.attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto fn = gb.tensor("blk.0.ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto wq = gb.tensor("blk.0.attn_q.weight", {D, Hq * hd}, GGML_F32, e7::randn(rng, (size_t)Hq * hd * D, 0.05f));
+    auto wk = gb.tensor("blk.0.attn_k.weight", {D, Hkv * hd}, GGML_F32, e7::randn(rng, (size_t)Hkv * hd * D, 0.05f));
+    auto wv = gb.tensor("blk.0.attn_v.weight", {D, Hkv * hd}, GGML_F32, e7::randn(rng, (size_t)Hkv * hd * D, 0.05f));
+    auto wo = gb.tensor("blk.0.attn_output.weight", {Hq * hd, D}, GGML_F32, e7::randn(rng, (size_t)D * Hq * hd, 0.05f));
+    // Craft router weights near-zero + explicit exp_probs_b so:
+    // Group 0: [0.95, 0.01] -> sum=0.96 (global #1 is e0!)
+    // Group 1: [0.60, 0.59] -> sum=1.19 (rank 1 group!)
+    // Group 2: [0.58, 0.57] -> sum=1.15 (rank 2 group!)
+    // Group 3: [0.10, 0.10] -> sum=0.20
+    // Global top-2 would pick (e0, e2), whereas group-limited top-2 groups (Group 1 + Group 2) MUST pick (e2, e3)!
+    std::vector<float> router_w((size_t)E * D, 0.0f);
+    for (int e = 0; e < E; ++e) router_w[(size_t)e * D] = 0.01f * (float)(e + 1);
+    auto rw = gb.tensor("blk.0.ffn_gate_inp.weight", {D, E}, GGML_F32, router_w);
+    std::vector<float> exp_b = {0.95f, -0.45f, 0.60f, 0.59f, 0.58f, 0.57f, -0.30f, -0.30f};
+    auto eb = gb.tensor("blk.0.exp_probs_b.bias", {E}, GGML_F32, exp_b);
+    auto eg = gb.tensor("blk.0.ffn_gate_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.1f));
+    auto eu = gb.tensor("blk.0.ffn_up_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.1f));
+    auto ed = gb.tensor("blk.0.ffn_down_exps.weight", {Ie, D, E}, GGML_F32, e7::randn(rng, (size_t)E * D * Ie, 0.1f));
+    e7::write_bytes(path, gb.build());
+
+    // Independent FP64 reference with group-limited routing.
+    std::vector<int32_t> seq = {1, 5, 9, 13};
+    const int T = (int)seq.size();
+    std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+    for (int t = 0; t < T; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = emb[(size_t)seq[(size_t)t] * D + d];
+    std::vector<std::vector<double>> Kv((size_t)T), Vv((size_t)T);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> xn;
+        e7::ref_rms(x[(size_t)t], an, xn, eps);
+        auto q = e7::ref_matvec(wq, xn, Hq * hd);
+        auto k = e7::ref_matvec(wk, xn, Hkv * hd);
+        auto v = e7::ref_matvec(wv, xn, Hkv * hd);
+        for (int h = 0; h < Hq; ++h) e7::ref_rope(q.data() + h * hd, t, hd, 10000.0f, true);
+        for (int h = 0; h < Hkv; ++h) e7::ref_rope(k.data() + h * hd, t, hd, 10000.0f, true);
+        Kv[(size_t)t] = k; Vv[(size_t)t] = v;
+        std::vector<double> att((size_t)Hq * hd, 0.0);
+        for (int h = 0; h < Hq; ++h) {
+            int kvh = h / (Hq / Hkv);
+            std::vector<double> sc((size_t)(t + 1));
+            double mx = -1e300;
+            for (int j = 0; j <= t; ++j) {
+                double s = 0;
+                for (int d = 0; d < hd; ++d) s += q[(size_t)h * hd + d] * Kv[(size_t)j][(size_t)kvh * hd + d];
+                sc[(size_t)j] = s / std::sqrt((double)hd);
+                mx = std::max(mx, sc[(size_t)j]);
+            }
+            double sm = 0;
+            for (int j = 0; j <= t; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); sm += sc[(size_t)j]; }
+            for (int j = 0; j <= t; ++j)
+                for (int d = 0; d < hd; ++d) att[(size_t)h * hd + d] += (sc[(size_t)j] / sm) * Vv[(size_t)j][(size_t)kvh * hd + d];
+        }
+        auto o = e7::ref_matvec(wo, att, D);
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += o[(size_t)d];
+        e7::ref_rms(x[(size_t)t], fn, xn, eps);
+        auto rl = e7::ref_matvec(rw, xn, E);
+        std::vector<double> pr((size_t)E), sc((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            pr[(size_t)e] = 1.0 / (1.0 + std::exp(-rl[(size_t)e]));
+            sc[(size_t)e] = pr[(size_t)e] + eb[(size_t)e];
+        }
+        // Group-limited: top-2 groups by sum of top-2 scores, then top-K inside those groups.
+        std::vector<std::pair<double, int>> gs((size_t)G);
+        for (int g = 0; g < G; ++g) gs[(size_t)g] = {sc[(size_t)(g * 2)] + sc[(size_t)(g * 2 + 1)], g};
+        std::sort(gs.begin(), gs.end(), [](auto a, auto b) { return a.first > b.first; });
+        // Verify global top-1 (expert 0 in group 0) is EXCLUDED by group-limited routing!
+        EXPECT_TRUE(gs[0].second != 0 && gs[1].second != 0);
+        std::vector<int> cand = {gs[0].second * 2, gs[0].second * 2 + 1, gs[1].second * 2, gs[1].second * 2 + 1};
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) { return sc[(size_t)a] > sc[(size_t)b]; });
+        double ws = pr[(size_t)cand[0]] + pr[(size_t)cand[1]];
+        for (int k = 0; k < Ktop; ++k) {
+            int e = cand[(size_t)k];
+            double w = (pr[(size_t)e] / ws) * 2.5;
+            std::vector<float> gmat(eg.begin() + (long)e * Ie * D, eg.begin() + (long)(e + 1) * Ie * D);
+            std::vector<float> umat(eu.begin() + (long)e * Ie * D, eu.begin() + (long)(e + 1) * Ie * D);
+            std::vector<float> dmat(ed.begin() + (long)e * D * Ie, ed.begin() + (long)(e + 1) * D * Ie);
+            auto gv = e7::ref_matvec(gmat, xn, Ie), uv = e7::ref_matvec(umat, xn, Ie);
+            for (int i = 0; i < Ie; ++i) gv[(size_t)i] = gv[(size_t)i] / (1.0 + std::exp(-gv[(size_t)i])) * uv[(size_t)i];
+            auto dv = e7::ref_matvec(dmat, gv, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += w * dv[(size_t)d];
+        }
+    }
+    std::vector<double> ref_logits((size_t)T * V);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> hn;
+        e7::ref_rms(x[(size_t)t], onorm, hn, eps);
+        auto lgt = e7::ref_matvec(out_w, hn, V);
+        std::copy(lgt.begin(), lgt.end(), ref_logits.begin() + (long)t * V);
+    }
+
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.q8_activations = false;
+    m.load(path, 256, 64, 2);
+    EXPECT_EQ(m.cfg.expert_group_count, G);
+    EXPECT_EQ(m.cfg.expert_group_used_count, Gused);
+    std::vector<float> got;
+    m.forward_all_logits(seq.data(), T, 0, got, 0);
+    double maxd = 0.0;
+    const double scale = e7::max_abs(ref_logits.data(), ref_logits.size());
+    for (size_t i = 0; i < ref_logits.size(); ++i) maxd = std::max(maxd, std::fabs((double)got[i] - ref_logits[i]));
+    printf("  [dsv3-group-moe] 8E (4 groups x 2, top-2 groups, sigmoid+bias): max|diff|=%.2e (scale=%.2f) vs FP64\n", maxd, scale);
+    EXPECT_TRUE(maxd < 2e-3 * scale + 1e-4);
+    std::remove(path.c_str());
+}
+
+// ---- Frente A (Marco A4b): DeepSeek-V2/V3 MLA (compressed c_KV||k_pe + weight absorption + MoE + SSD cache) vs FP64 ----
+static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
+    using namespace ink::gguf;
+    const std::string path = e7::tmp_path("tiny_deepseek2_mla.gguf");
+    const std::string ssd_dir = e7::tmp_path("mla_ssd_cache");
+    std::error_code ec;
+    std::filesystem::remove_all(ssd_dir, ec);
+
+    const int D = 128, L = 2, Hq = 4;
+    const int d_q = 64, d_c = 64, d_nope = 16, d_rope = 16, d_k = d_nope + d_rope, d_v = 24;
+    const int d_lat = d_c + d_rope;
+    const int qd = Hq * d_k, vd = Hq * d_v, kvbd = Hq * (d_nope + d_v);
+    const int E = 4, Ktop = 2, Ie = 128, Ish = 64;
+    const float theta = 10000.0f, eps = 1e-6f;
+    std::mt19937 rng(9501);
+    auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
+
+    e7::GgufBuilder gb;
+    gb.string("general.architecture", "deepseek2");
+    gb.string("general.name", "tiny-deepseek2-mla");
+    gb.u32("deepseek2.block_count", (uint32_t)L);
+    gb.u32("deepseek2.context_length", 4096);
+    gb.u32("deepseek2.embedding_length", (uint32_t)D);
+    gb.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek2.attention.head_count", (uint32_t)Hq);
+    gb.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
+    gb.u32("deepseek2.attention.key_length", (uint32_t)d_k);
+    gb.u32("deepseek2.attention.value_length", (uint32_t)d_v);
+    gb.u32("deepseek2.attention.q_lora_rank", (uint32_t)d_q);
+    gb.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
+    gb.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
+    gb.f32("deepseek2.rope.freq_base", theta);
+    gb.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("deepseek2.expert_count", (uint32_t)E);
+    gb.u32("deepseek2.expert_used_count", (uint32_t)Ktop);
+    gb.u32("deepseek2.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("deepseek2.expert_shared_feed_forward_length", (uint32_t)Ish);
+    gb.u32("deepseek2.expert_gating_func", 2); // DeepSeek-V3 sigmoid routing
+    gb.boolean("deepseek2.expert_weights_norm", true);
+    gb.f32("deepseek2.expert_weights_scale", 1.5f);
+
+    auto toks = e7::gpt2_byte_tokens();
+    std::vector<int32_t> types(256, 1);
+    toks.push_back("<|im_start|>"); types.push_back(3);
+    toks.push_back("<|im_end|>");   types.push_back(3);
+    toks.push_back("<|endoftext|>"); types.push_back(3);
+    const int V = (int)toks.size();
+    gb.string("tokenizer.ggml.model", "gpt2");
+    gb.string("tokenizer.ggml.pre", "deepseek-llm");
+    gb.arr_str("tokenizer.ggml.tokens", toks);
+    gb.arr_i32("tokenizer.ggml.token_type", types);
+    gb.arr_str("tokenizer.ggml.merges", {});
+
+    auto emb = gb.tensor("token_embd.weight", {D, V}, GGML_Q8_0, e7::randn(rng, (size_t)V * D, 1.0f));
+    auto onorm = gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto out_w = gb.tensor("output.weight", {D, V}, GGML_F16, e7::randn(rng, (size_t)V * D, 0.08f));
+
+    struct MlaRefLayer {
+        std::vector<float> an, fn, wq_a, q_a_norm, wq_b, wkv_a, kv_a_norm, wkv_b, wo;
+        std::vector<float> router, exp_b, exp_g, exp_u, exp_d, sh_g, sh_u, sh_d;
+    };
+    std::vector<MlaRefLayer> ref_layers((size_t)L);
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto& R = ref_layers[(size_t)l];
+        R.an = gb.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        R.fn = gb.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        R.wq_a = gb.tensor(p + "attn_q_a.weight", {D, d_q}, GGML_Q8_0, e7::randn(rng, (size_t)d_q * D, 0.08f));
+        R.q_a_norm = gb.tensor(p + "attn_q_a_norm.weight", {d_q}, GGML_F32, ones_ish((size_t)d_q));
+        R.wq_b = gb.tensor(p + "attn_q_b.weight", {d_q, qd}, GGML_Q8_0, e7::randn(rng, (size_t)qd * d_q, 0.08f));
+        R.wkv_a = gb.tensor(p + "attn_kv_a_mqa.weight", {D, d_lat}, GGML_Q8_0, e7::randn(rng, (size_t)d_lat * D, 0.08f));
+        R.kv_a_norm = gb.tensor(p + "attn_kv_a_norm.weight", {d_c}, GGML_F32, ones_ish((size_t)d_c));
+        R.wkv_b = gb.tensor(p + "attn_kv_b.weight", {d_c, kvbd}, GGML_Q8_0, e7::randn(rng, (size_t)kvbd * d_c, 0.08f));
+        R.wo = gb.tensor(p + "attn_output.weight", {vd, D}, GGML_Q8_0, e7::randn(rng, (size_t)D * vd, 0.08f));
+        R.router = gb.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, e7::randn(rng, (size_t)E * D, 0.2f));
+        R.exp_b = gb.tensor(p + "exp_probs_b.bias", {E}, GGML_F32, e7::randn(rng, (size_t)E, 0.05f));
+        R.exp_g = gb.tensor(p + "ffn_gate_exps.weight", {D, Ie, E}, GGML_Q4_0, e7::randn(rng, (size_t)E * Ie * D, 0.08f));
+        R.exp_u = gb.tensor(p + "ffn_up_exps.weight", {D, Ie, E}, GGML_Q8_0, e7::randn(rng, (size_t)E * Ie * D, 0.08f));
+        R.exp_d = gb.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_Q4_0, e7::randn(rng, (size_t)E * D * Ie, 0.06f));
+        R.sh_g = gb.tensor(p + "ffn_gate_shexp.weight", {D, Ish}, GGML_Q8_0, e7::randn(rng, (size_t)Ish * D, 0.08f));
+        R.sh_u = gb.tensor(p + "ffn_up_shexp.weight", {D, Ish}, GGML_Q8_0, e7::randn(rng, (size_t)Ish * D, 0.08f));
+        R.sh_d = gb.tensor(p + "ffn_down_shexp.weight", {Ish, D}, GGML_Q8_0, e7::randn(rng, (size_t)D * Ish, 0.06f));
+    }
+    e7::write_bytes(path, gb.build());
+
+    // Independent FP64 expanded MLA + MoE reference on T_total = 12 tokens (8 prefill + 4 decode).
+    const int T_pre = 8, T_dec = 4, T_tot = T_pre + T_dec;
+    auto seq = e7::test_tokens(T_tot, V, 9502);
+    std::vector<std::vector<double>> x((size_t)T_tot, std::vector<double>((size_t)D));
+    for (int t = 0; t < T_tot; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = emb[(size_t)seq[(size_t)t] * D + d];
+
+    for (int l = 0; l < L; ++l) {
+        const auto& R = ref_layers[(size_t)l];
+        std::vector<std::vector<double>> Qq((size_t)T_tot), K_nope((size_t)T_tot), K_pe((size_t)T_tot), Vv((size_t)T_tot);
+        for (int t = 0; t < T_tot; ++t) {
+            std::vector<double> xn;
+            e7::ref_rms(x[(size_t)t], R.an, xn, eps);
+            auto qa_raw = e7::ref_matvec(R.wq_a, xn, d_q);
+            std::vector<double> qa;
+            e7::ref_rms(qa_raw, R.q_a_norm, qa, eps);
+            Qq[(size_t)t] = e7::ref_matvec(R.wq_b, qa, qd);
+            for (int h = 0; h < Hq; ++h)
+                e7::ref_rope(Qq[(size_t)t].data() + h * d_k + d_nope, t, d_rope, theta, false);
+
+            auto kva = e7::ref_matvec(R.wkv_a, xn, d_lat);
+            std::vector<double> c_raw(kva.begin(), kva.begin() + d_c);
+            std::vector<double> c_kv;
+            e7::ref_rms(c_raw, R.kv_a_norm, c_kv, eps);
+            K_pe[(size_t)t].assign(kva.begin() + d_c, kva.end());
+            e7::ref_rope(K_pe[(size_t)t].data(), t, d_rope, theta, false);
+
+            auto kvb = e7::ref_matvec(R.wkv_b, c_kv, kvbd);
+            K_nope[(size_t)t].resize((size_t)Hq * d_nope);
+            Vv[(size_t)t].resize((size_t)Hq * d_v);
+            for (int h = 0; h < Hq; ++h) {
+                for (int d = 0; d < d_nope; ++d)
+                    K_nope[(size_t)t][(size_t)h * d_nope + d] = kvb[(size_t)h * (d_nope + d_v) + d];
+                for (int d = 0; d < d_v; ++d)
+                    Vv[(size_t)t][(size_t)h * d_v + d] = kvb[(size_t)h * (d_nope + d_v) + d_nope + d];
+            }
+        }
+        const double attn_scale = 1.0 / std::sqrt((double)d_k);
+        for (int t = 0; t < T_tot; ++t) {
+            std::vector<double> att((size_t)vd, 0.0);
+            for (int h = 0; h < Hq; ++h) {
+                std::vector<double> sc((size_t)t + 1);
+                double mx = -1e300;
+                for (int j = 0; j <= t; ++j) {
+                    double dot = 0.0;
+                    for (int d = 0; d < d_nope; ++d)
+                        dot += Qq[(size_t)t][(size_t)h * d_k + d] * K_nope[(size_t)j][(size_t)h * d_nope + d];
+                    for (int d = 0; d < d_rope; ++d)
+                        dot += Qq[(size_t)t][(size_t)h * d_k + d_nope + d] * K_pe[(size_t)j][(size_t)d];
+                    sc[(size_t)j] = dot * attn_scale;
+                    mx = std::max(mx, sc[(size_t)j]);
+                }
+                double sm = 0.0;
+                for (int j = 0; j <= t; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); sm += sc[(size_t)j]; }
+                for (int j = 0; j <= t; ++j)
+                    for (int d = 0; d < d_v; ++d)
+                        att[(size_t)h * d_v + d] += (sc[(size_t)j] / sm) * Vv[(size_t)j][(size_t)h * d_v + d];
+            }
+            auto o = e7::ref_matvec(R.wo, att, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += o[(size_t)d];
+
+            std::vector<double> xn;
+            e7::ref_rms(x[(size_t)t], R.fn, xn, eps);
+            auto rl = e7::ref_matvec(R.router, xn, E);
+            std::vector<double> pr((size_t)E);
+            for (int e = 0; e < E; ++e) pr[(size_t)e] = 1.0 / (1.0 + std::exp(-rl[(size_t)e]));
+            std::vector<int> idx = {0, 1, 2, 3};
+            std::partial_sort(idx.begin(), idx.begin() + Ktop, idx.end(), [&](int a, int b) {
+                return (pr[(size_t)a] + R.exp_b[(size_t)a]) > (pr[(size_t)b] + R.exp_b[(size_t)b]);
+            });
+            double ws = pr[(size_t)idx[0]] + pr[(size_t)idx[1]];
+            for (int k = 0; k < Ktop; ++k) {
+                int e = idx[(size_t)k];
+                double w = (pr[(size_t)e] / ws) * 1.5;
+                std::vector<float> eg(R.exp_g.begin() + (long)e * Ie * D, R.exp_g.begin() + (long)(e + 1) * Ie * D);
+                std::vector<float> eu(R.exp_u.begin() + (long)e * Ie * D, R.exp_u.begin() + (long)(e + 1) * Ie * D);
+                std::vector<float> ed(R.exp_d.begin() + (long)e * D * Ie, R.exp_d.begin() + (long)(e + 1) * D * Ie);
+                auto gv = e7::ref_matvec(eg, xn, Ie), uv = e7::ref_matvec(eu, xn, Ie);
+                for (int i = 0; i < Ie; ++i) gv[(size_t)i] = gv[(size_t)i] / (1.0 + std::exp(-gv[(size_t)i])) * uv[(size_t)i];
+                auto dv = e7::ref_matvec(ed, gv, D);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += w * dv[(size_t)d];
+            }
+            auto sg = e7::ref_matvec(R.sh_g, xn, Ish), su = e7::ref_matvec(R.sh_u, xn, Ish);
+            for (int i = 0; i < Ish; ++i) sg[(size_t)i] = sg[(size_t)i] / (1.0 + std::exp(-sg[(size_t)i])) * su[(size_t)i];
+            auto sd = e7::ref_matvec(R.sh_d, sg, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += sd[(size_t)d];
+        }
+    }
+    std::vector<double> ref_logits((size_t)T_tot * V);
+    for (int t = 0; t < T_tot; ++t) {
+        std::vector<double> hn;
+        e7::ref_rms(x[(size_t)t], onorm, hn, eps);
+        auto lgt = e7::ref_matvec(out_w, hn, V);
+        std::copy(lgt.begin(), lgt.end(), ref_logits.begin() + (long)t * V);
+    }
+
+    // 1) Load MLA model and verify compressed latent KV analytical formula.
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.q8_activations = false;
+    m.load(path, 512, 64, 2);
+    EXPECT_TRUE(m.cfg.is_mla);
+    EXPECT_EQ(m.cfg.kv_lora_rank, d_c);
+    EXPECT_EQ(m.cfg.q_lora_rank, d_q);
+    EXPECT_EQ(m.cfg.qk_nope_head_dim, d_nope);
+    EXPECT_EQ(m.cfg.qk_rope_head_dim, d_rope);
+    EXPECT_EQ(m.cfg.v_head_dim, d_v);
+    const size_t expected_kv_bpt = (size_t)L * (size_t)(d_c + d_rope) * 2;
+    EXPECT_EQ(m.kv_bytes_per_token(), expected_kv_bpt);
+
+    // 2) Prefill (T=8, expanded MLA) + Autoregressive decode (T=1 x 4, Weight Absorption!) vs FP64.
+    std::vector<float> pre_logits;
+    m.forward_all_logits(seq.data(), T_pre, 0, pre_logits, 0);
+    std::vector<float> full_got((size_t)T_tot * V);
+    std::copy(pre_logits.begin(), pre_logits.end(), full_got.begin());
+    for (int step = 0; step < T_dec; ++step) {
+        std::vector<float> step_l;
+        m.forward_logits(&seq[(size_t)(T_pre + step)], 1, T_pre + step, step_l, 0);
+        std::copy(step_l.begin(), step_l.end(), full_got.begin() + (long)(T_pre + step) * V);
+    }
+
+    // Also run pure T=1 step-by-step (Weight Absorption) over the first T_pre tokens to verify direct
+    // equivalence between Weight Absorption (T=1) and Expanded Prefill (T=8) (< 1e-4)!
+    m.reset_cache(1);
+    double max_abs_vs_exp = 0.0;
+    for (int t = 0; t < T_pre; ++t) {
+        std::vector<float> tl;
+        m.forward_logits(&seq[(size_t)t], 1, t, tl, 1);
+        for (int v = 0; v < V; ++v) {
+            max_abs_vs_exp = std::max(max_abs_vs_exp, (double)std::fabs(tl[(size_t)v] - pre_logits[(size_t)t * V + v]));
+        }
+    }
+    EXPECT_TRUE(max_abs_vs_exp < 1e-4);
+
+    double max_d_fp64 = 0.0;
+    int agree = 0;
+    for (int t = 0; t < T_tot; ++t) {
+        int a_ref = 0, a_got = 0;
+        for (int v = 0; v < V; ++v) {
+            max_d_fp64 = std::max(max_d_fp64, std::fabs((double)full_got[(size_t)t * V + v] - ref_logits[(size_t)t * V + v]));
+            if (ref_logits[(size_t)t * V + v] > ref_logits[(size_t)t * V + a_ref]) a_ref = v;
+            if (full_got[(size_t)t * V + v] > full_got[(size_t)t * V + a_got]) a_got = v;
+        }
+        if (a_ref == a_got) ++agree;
+    }
+    EXPECT_TRUE(max_d_fp64 < 2e-3);
+    EXPECT_EQ(agree, T_tot);
+
+    // 3) --ssd-cache roundtrip (export 128-token prefix + cold import) on the MLA model!
+    {
+        auto prompt = e7::test_tokens(140, V, 9503);
+        std::vector<int64_t> pkeys(prompt.begin(), prompt.end());
+        std::vector<float> ssd_ref_logits;
+        {
+            ink::GenericTransformerModel m1;
+            m1.quiet = true;
+            m1.n_threads = 2;
+            m1.ssd_cache_dir = ssd_dir;
+            m1.ssd_cache_gb = 1.0;
+            m1.load(path, 512, 64, 2);
+            ink::RadixPrefixCache pc;
+            pc.init(m1.num_kv_blocks, m1.num_snapshots);
+            std::vector<int32_t> blocks{pc.alloc_block(), pc.alloc_block(), pc.alloc_block()};
+            m1.set_slot_block_table(0, blocks.data(), (int)blocks.size());
+            m1.forward_and_greedy(prompt.data(), 128, 0, 0);
+            int32_t sid = pc.alloc_snapshot();
+            int32_t attached = pc.publish_prefix(pkeys, 2, blocks, sid);
+            EXPECT_TRUE(attached >= 0);
+            EXPECT_TRUE(m1.export_prefix_to_ssd(0, pkeys, 2, blocks, attached));
+            m1.forward_logits(prompt.data() + 128, 12, 128, ssd_ref_logits, 0);
+            pc.release_slot_blocks(blocks);
+        }
+        {
+            ink::GenericTransformerModel m2;
+            m2.quiet = true;
+            m2.n_threads = 2;
+            m2.ssd_cache_dir = ssd_dir;
+            m2.ssd_cache_gb = 1.0;
+            m2.load(path, 512, 64, 2);
+            ink::RadixPrefixCache pc2;
+            pc2.init(m2.num_kv_blocks, m2.num_snapshots);
+            ink::PrefixMatch match;
+            EXPECT_TRUE(m2.import_prefix_from_ssd(pkeys, pc2, match));
+            EXPECT_EQ(match.hit_tokens, 128);
+            std::vector<int32_t> blocks = match.phys_blocks;
+            blocks.push_back(pc2.alloc_block());
+            m2.set_slot_block_table(0, blocks.data(), (int)blocks.size());
+            std::vector<float> got_ssd;
+            m2.forward_logits(prompt.data() + 128, 12, 128, got_ssd, 0);
+            double max_ssd_d = 0.0;
+            for (int v = 0; v < V; ++v)
+                max_ssd_d = std::max(max_ssd_d, (double)std::fabs(got_ssd[(size_t)v] - ssd_ref_logits[(size_t)v]));
+            EXPECT_TRUE(max_ssd_d < 1e-5);
+            pc2.release_slot_blocks(blocks);
+        }
+    }
+
+    // 4) DeepSeek-V2-Lite layout: q_lora_rank == 0 + separate 3D attn_k_b [d_c, d_nope, Hq] + transposed 3D attn_v_b [d_v, d_c, Hq].
+    {
+        const std::string lite_path = e7::tmp_path("tiny_deepseek2_lite.gguf");
+        e7::GgufBuilder gl;
+        gl.string("general.architecture", "deepseek2");
+        gl.string("general.name", "tiny-deepseek2-lite");
+        gl.u32("deepseek2.block_count", 1);
+        gl.u32("deepseek2.context_length", 1024);
+        gl.u32("deepseek2.embedding_length", (uint32_t)D);
+        gl.u32("deepseek2.feed_forward_length", (uint32_t)Ie);
+        gl.u32("deepseek2.attention.head_count", (uint32_t)Hq);
+        gl.u32("deepseek2.attention.head_count_kv", (uint32_t)Hq);
+        gl.u32("deepseek2.attention.key_length", (uint32_t)d_k);
+        gl.u32("deepseek2.attention.value_length", (uint32_t)d_v);
+        gl.u32("deepseek2.attention.q_lora_rank", 0);
+        gl.u32("deepseek2.attention.kv_lora_rank", (uint32_t)d_c);
+        gl.u32("deepseek2.rope.dimension_count", (uint32_t)d_rope);
+        gl.f32("deepseek2.rope.freq_base", theta);
+        gl.f32("deepseek2.attention.layer_norm_rms_epsilon", eps);
+        gl.string("tokenizer.ggml.model", "gpt2");
+        gl.string("tokenizer.ggml.pre", "deepseek-llm");
+        gl.arr_str("tokenizer.ggml.tokens", toks);
+        gl.arr_i32("tokenizer.ggml.token_type", types);
+        gl.arr_str("tokenizer.ggml.merges", {});
+        gl.tensor("token_embd.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 1.0f));
+        gl.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        gl.tensor("output.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.08f));
+        gl.tensor("blk.0.attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        gl.tensor("blk.0.ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        gl.tensor("blk.0.attn_q.weight", {D, qd}, GGML_F32, e7::randn(rng, (size_t)qd * D, 0.08f));
+        gl.tensor("blk.0.attn_kv_a_mqa.weight", {D, d_lat}, GGML_F32, e7::randn(rng, (size_t)d_lat * D, 0.08f));
+        gl.tensor("blk.0.attn_kv_a_norm.weight", {d_c}, GGML_F32, ones_ish((size_t)d_c));
+        gl.tensor("blk.0.attn_k_b.weight", {d_c, d_nope, Hq}, GGML_F32, e7::randn(rng, (size_t)Hq * d_nope * d_c, 0.08f));
+        gl.tensor("blk.0.attn_v_b.weight", {d_v, d_c, Hq}, GGML_F32, e7::randn(rng, (size_t)Hq * d_c * d_v, 0.08f));
+        gl.tensor("blk.0.attn_output.weight", {vd, D}, GGML_F32, e7::randn(rng, (size_t)D * vd, 0.08f));
+        gl.tensor("blk.0.ffn_gate.weight", {D, Ie}, GGML_F32, e7::randn(rng, (size_t)Ie * D, 0.08f));
+        gl.tensor("blk.0.ffn_up.weight", {D, Ie}, GGML_F32, e7::randn(rng, (size_t)Ie * D, 0.08f));
+        gl.tensor("blk.0.ffn_down.weight", {Ie, D}, GGML_F32, e7::randn(rng, (size_t)D * Ie, 0.06f));
+        e7::write_bytes(lite_path, gl.build());
+
+        ink::GenericTransformerModel ml;
+        ml.quiet = true;
+        ml.n_threads = 2;
+        ml.q8_activations = false;
+        ml.load(lite_path, 256, 32, 2);
+        EXPECT_TRUE(ml.cfg.is_mla && ml.cfg.q_lora_rank == 0 && ml.layers[0].wv_b_transposed);
+        std::vector<float> pre_l;
+        ml.forward_all_logits(seq.data(), 6, 0, pre_l, 0);
+        double lite_max_diff = 0.0;
+        for (int t = 0; t < 6; ++t) {
+            std::vector<float> dec_l;
+            ml.forward_logits(&seq[(size_t)t], 1, t, dec_l, 1);
+            for (int v = 0; v < V; ++v)
+                lite_max_diff = std::max(lite_max_diff, (double)std::fabs(dec_l[(size_t)v] - pre_l[(size_t)t * V + v]));
+        }
+        EXPECT_TRUE(lite_max_diff < 1e-4);
+        std::remove(lite_path.c_str());
+    }
+
+    std::filesystem::remove_all(ssd_dir, ec);
+    std::remove(path.c_str());
+    printf("  [generic-mla] deepseek2 MLA+MoE: prefill+absorbed vs fp64 max|diff|=%.2e, abs-vs-exp=%.2e, argmax=%d/%d, kv=%zu B/tok, ssd-cache=exact\n",
+           max_d_fp64, max_abs_vs_exp, agree, T_tot, expected_kv_bpt);
+}
+
+// ---- Frente A (Marco A5b): ARM64 FP16/BF16 native dot kernels + SVE2/SME2 runtime dispatch + parse_cpu_isa ----
+static void test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels() {
+    using namespace ink::gguf;
+
+    // 1) Synthetic ARM64 ISA hierarchy: SME2 > SVE2 > I8MM > SDOT > Scalar + graceful fallbacks.
+    Q8IsaCaps none{}, dot{}, i8mm{}, sve2{}, sme2{}, x86_only{};
+    dot.neon_dot = true;
+    i8mm.neon_dot = i8mm.neon_i8mm = true;
+    sve2.neon_dot = sve2.neon_i8mm = sve2.neon_sve2 = true;
+    sme2.neon_dot = sme2.neon_i8mm = sme2.neon_sve2 = sme2.neon_sme2 = true;
+    x86_only.avx2 = x86_only.vnni = true;
+
+    EXPECT_EQ(q8_resolve_isa(-1, none), Q8Isa::Scalar);
+    EXPECT_EQ(q8_resolve_isa(-1, dot), Q8Isa::NeonDot);
+    EXPECT_EQ(q8_resolve_isa(-1, i8mm), Q8Isa::NeonI8mm);
+    EXPECT_EQ(q8_resolve_isa(-1, sve2), Q8Isa::NeonSve2);
+    EXPECT_EQ(q8_resolve_isa(-1, sme2), Q8Isa::NeonSme2);
+
+    // Explicit downgrade chain: SME2 -> SVE2 -> I8MM -> SDOT -> Scalar
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, sme2), Q8Isa::NeonSme2);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, sve2), Q8Isa::NeonSve2);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, i8mm), Q8Isa::NeonI8mm);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, dot), Q8Isa::NeonDot);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, none), Q8Isa::Scalar);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSme2, x86_only), Q8Isa::Scalar); // never crosses into x86
+
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSve2, sme2), Q8Isa::NeonSve2);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSve2, i8mm), Q8Isa::NeonI8mm);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSve2, dot), Q8Isa::NeonDot);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSve2, none), Q8Isa::Scalar);
+
+    // Explicit Apple-M4-like caps: SME2 + I8MM + SDOT (no SVE2)
+    Q8IsaCaps apple_m4{};
+    apple_m4.neon_dot = apple_m4.neon_i8mm = apple_m4.neon_sme2 = true;
+    apple_m4.neon_fp16 = apple_m4.neon_bf16 = true;
+    EXPECT_EQ(q8_resolve_isa(-1, apple_m4), Q8Isa::NeonSme2);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonSve2, apple_m4), Q8Isa::NeonI8mm);
+
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::NeonSve2)), std::string("ARM-SVE2"));
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::NeonSme2)), std::string("ARM-SME2"));
+
+    // 2) parse_cpu_isa coverage + invalid_argument check.
+    EXPECT_EQ(parse_cpu_isa("auto"), -1);
+    EXPECT_EQ(parse_cpu_isa("AUTO"), -1);
+    EXPECT_EQ(parse_cpu_isa("scalar"), (int)Q8Isa::Scalar);
+    EXPECT_EQ(parse_cpu_isa("avx2"), (int)Q8Isa::Avx2);
+    EXPECT_EQ(parse_cpu_isa("vnni"), (int)Q8Isa::Vnni);
+    EXPECT_EQ(parse_cpu_isa("avx512"), (int)Q8Isa::Avx512Vnni);
+    EXPECT_EQ(parse_cpu_isa("sdot"), (int)Q8Isa::NeonDot);
+    EXPECT_EQ(parse_cpu_isa("i8mm"), (int)Q8Isa::NeonI8mm);
+    EXPECT_EQ(parse_cpu_isa("sve2"), (int)Q8Isa::NeonSve2);
+    EXPECT_EQ(parse_cpu_isa("SME2"), (int)Q8Isa::NeonSme2);
+    bool threw_bad = false;
+    try { (void)parse_cpu_isa("mips32"); } catch (const std::invalid_argument&) { threw_bad = true; }
+    EXPECT_TRUE(threw_bad);
+
+    // 3) ARM64 FP16 / BF16 native dot kernels parity against FP64 (via WG_GGUF_NEON_EMULATE on x86, native on aarch64).
+#if WG_GGUF_NEON_FP16 || defined(WG_GGUF_NEON_EMULATE)
+    {
+        std::mt19937 rng(9601);
+        std::normal_distribution<float> nd(0.0f, 0.5f);
+        double max_err_f16 = 0.0, max_err_f16_f16 = 0.0;
+        for (int64_t n : {16, 64, 256, 259}) {
+            std::vector<float> a(n), b(n);
+            std::vector<uint8_t> a16((size_t)n * 2), b16((size_t)n * 2);
+            for (int64_t i = 0; i < n; ++i) { a[i] = nd(rng); b[i] = nd(rng); }
+            quantize_row(GGML_F16, a.data(), a16.data(), n);
+            quantize_row(GGML_F16, b.data(), b16.data(), n);
+            double ref_f32 = 0.0, ref_f16 = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double af = rd_f16(a16.data() + 2 * i);
+                const double bf = rd_f16(b16.data() + 2 * i);
+                ref_f32 += af * (double)b[i];
+                ref_f16 += af * bf;
+            }
+            const float got_f32 = vec_dot_f16_neon_fp16(a16.data(), b.data(), n);
+            const float got_f16 = vec_dot_f16_f16_neon_fp16(a16.data(), b16.data(), n);
+            max_err_f16 = std::max(max_err_f16, std::fabs((double)got_f32 - ref_f32));
+            max_err_f16_f16 = std::max(max_err_f16_f16, std::fabs((double)got_f16 - ref_f16));
+        }
+        EXPECT_TRUE(max_err_f16 < 1e-4);
+        EXPECT_TRUE(max_err_f16_f16 < 1e-2); // FP16 inner tile accumulation tolerance
+#if WG_GGUF_NEON_BF16 || defined(WG_GGUF_NEON_EMULATE)
+        double max_err_bf16 = 0.0;
+        for (int64_t n : {16, 64, 256, 259}) {
+            std::vector<float> a(n), b(n);
+            std::vector<uint8_t> abf((size_t)n * 2);
+            for (int64_t i = 0; i < n; ++i) { a[i] = nd(rng); b[i] = nd(rng); }
+            quantize_row(GGML_BF16, a.data(), abf.data(), n);
+            double ref = 0.0;
+            for (int64_t i = 0; i < n; ++i) ref += (double)bf16_to_f32(rd_u16(abf.data() + 2 * i)) * (double)b[i];
+            const float got = vec_dot_bf16_neon_bf16(abf.data(), b.data(), n);
+            max_err_bf16 = std::max(max_err_bf16, std::fabs((double)got - ref));
+        }
+        EXPECT_TRUE(max_err_bf16 < 1e-4);
+        printf("  [arm64-a5b] SME2>SVE2>I8MM>SDOT>Scalar + parse_cpu_isa OK; f16 max_err=%.2e, bf16(vbfdot) max_err=%.2e\n",
+               max_err_f16, max_err_bf16);
+#endif
+    }
+#endif
+}
 
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
@@ -8557,6 +9288,9 @@ int main() {
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
 #endif
+    run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
+    run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
+    run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
