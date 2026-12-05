@@ -26,11 +26,20 @@
 // The public surface mirrors what OpenAIServer<ModelT> (src/server.hpp) and main.cpp expect from
 // Qwen4Model; speculative decoding / vision hooks are inert stubs. Every public entry point takes the
 // instance mutex, so concurrent callers serialize instead of racing on the scratch buffers and KV.
+//
+// Vulkan offload (build with -DWARPGRID_VULKAN, i.e. make NO_CUDA=1 VULKAN=1; set use_vulkan before load()):
+// the Q/K/V, O, gate/up, down projections and the LM head whose GGUF type the Vulkan kernels read
+// natively (F32/Q4_0/Q4_1/Q8_0/Q4_K/Q6_K) are uploaded verbatim while they fit the device budget
+// (src/vulkan/vk_gguf_backend.hpp); Q/K/V and gate/up run as one fused batched-GEMM submit each. Every
+// other matrix, attention, norms, RoPE and the KV cache stay on this CPU engine.
 #include "gguf_loader.hpp"
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
 #include "tokenizer.hpp"
+#ifdef WARPGRID_VULKAN
+#include "vulkan/vk_gguf_backend.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -430,6 +439,10 @@ public:
     bool q8_activations = true;   // INT8 activation GEMM for integer-quantized weights (false: fp32 vec_dot)
     size_t kv_pool_max_bytes = 0; // shared KV block pool cap; 0 = half of physical RAM
     bool quiet = false;
+    // Vulkan projection offload (needs a -DWARPGRID_VULKAN build; load() throws otherwise).
+    bool use_vulkan = false;
+    std::string vulkan_device;    // --vulkan-device: index or case-insensitive name/vendor substring; "" = auto
+    double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
 
     // Weights
     GgufMatrix tok_embd, output;
@@ -464,6 +477,7 @@ public:
         read_config();
         load_weights();
         rope.build(cfg, rope_freq_factors_.empty() ? nullptr : &rope_freq_factors_);
+        init_vulkan();
 
         if (max_seq <= 0) max_seq = 4096;
         if (max_seq > kGenericMaxContext) {
@@ -710,7 +724,18 @@ public:
     }
 
     // ---- OpenAIServer compatibility hooks (no speculative decoding / vision / SSD prefix cache) ----
-    const char* backend_name() const { return "cpu"; }
+    const char* backend_name() const {
+#ifdef WARPGRID_VULKAN
+        if (vk_) return "vulkan";
+#endif
+        return "cpu";
+    }
+    // Matrices resident on the Vulkan device (0 without --vulkan).
+    int vulkan_offloaded_matrices() const {
+        int n = 0;
+        for (const auto& v : vk_ids_) n += (v.q >= 0) + (v.k >= 0) + (v.v >= 0) + (v.o >= 0) + (v.gate >= 0) + (v.up >= 0) + (v.down >= 0);
+        return n + (vk_out_ >= 0);
+    }
     bool has_vision() const { return false; }
     bool ssd_cache_enabled() const { return false; }
     bool supports_ragged_prefill() const { return false; }
@@ -762,6 +787,13 @@ private:
 
     mutable std::mutex mu_; // serializes every public entry point (scratch buffers, KV, thread pool)
     CpuThreadPool pool_{1};
+    // Vulkan ids of each layer's projections (-1 = CPU); empty / -1 everywhere without --vulkan.
+    struct VkLayerIds { int q = -1, k = -1, v = -1, o = -1, gate = -1, up = -1, down = -1; };
+    std::vector<VkLayerIds> vk_ids_;
+    int vk_out_ = -1;
+#ifdef WARPGRID_VULKAN
+    std::unique_ptr<VkGgufBackend> vk_;
+#endif
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
@@ -1110,6 +1142,67 @@ private:
         });
     }
 
+    // ---- Vulkan offload ----
+    void init_vulkan() {
+        vk_ids_.assign(layers.size(), VkLayerIds{});
+        vk_out_ = -1;
+#ifdef WARPGRID_VULKAN
+        vk_.reset();
+        if (!use_vulkan) return;
+        auto vk = std::make_unique<VkGgufBackend>();
+        vk->init(vulkan_device, vulkan_budget_gb);
+        auto up = [&](const GgufMatrix& m) { return m.data ? vk->upload(m.type, m.data, m.K, m.N) : -1; };
+        // Layers first (every layer gains), the LM head only if it still fits.
+        for (size_t l = 0; l < layers.size(); ++l) {
+            const GenericLayer& L = layers[l];
+            VkLayerIds& id = vk_ids_[l];
+            id.q = up(L.wq); id.k = up(L.wk); id.v = up(L.wv); id.o = up(L.wo);
+            id.gate = up(L.w_gate); id.up = up(L.w_up); id.down = up(L.w_down);
+        }
+        vk_out_ = up(output);
+        vk_ = std::move(vk);
+        if (!quiet) {
+            fprintf(stderr, "[generic-vulkan] device=%s offloaded=%d/%d matrices (%.2f GB)\n", vk_->device_name().c_str(),
+                    vulkan_offloaded_matrices(), (int)layers.size() * 7 + 1, (double)vk_->resident_bytes() / 1e9);
+        }
+#else
+        if (use_vulkan) {
+            throw std::runtime_error("this build has no Vulkan backend: rebuild with `make NO_CUDA=1 VULKAN=1` to use --vulkan");
+        }
+#endif
+    }
+
+    // y = W x for T tokens: on the Vulkan device when W is resident there (vk_id >= 0), else the CPU matmul.
+    void project(const GgufMatrix& W, int vk_id, const float* x, int T, float* y, const std::vector<float>* bias = nullptr,
+                 const gguf::Q8ActBuffer* xq = nullptr) {
+#ifdef WARPGRID_VULKAN
+        if (vk_ && vk_id >= 0) {
+            vk_->matmul(vk_id, x, T, y, bias);
+            return;
+        }
+#endif
+        (void)vk_id;
+        matmul(W, x, T, y, bias, xq);
+    }
+
+    // n projections (Q/K/V or gate/up) of the same x: one fused Vulkan submit when all are resident, else
+    // per-matrix (CPU ones share one quantized activation buffer).
+    void project_group(int n, const GgufMatrix* const* W, const int* vk_id, const float* x, int T, int64_t K,
+                       float* const* y, const std::vector<float>* const* bias) {
+#ifdef WARPGRID_VULKAN
+        bool all = vk_ != nullptr;
+        for (int i = 0; i < n; ++i) all = all && vk_id[i] >= 0;
+        if (all) {
+            vk_->matmul_group(vk_id, n, x, T, y, bias);
+            return;
+        }
+#endif
+        bool q8 = false;
+        for (int i = 0; i < n; ++i) q8 = q8 || (vk_id[i] < 0 && uses_q8(*W[i]));
+        if (q8) quantize_act(x, T, K, actq_);
+        for (int i = 0; i < n; ++i) project(*W[i], vk_id[i], x, T, y[i], bias[i], q8 ? &actq_ : nullptr);
+    }
+
     void store_kv_row(const float* src, uint8_t* dst, int kv, int pos) const {
         gguf::quantize_row(kv_row_type_at(kv, pos), src, dst, cfg.head_dim);
     }
@@ -1281,14 +1374,17 @@ private:
         auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         for (int l = 0; l < cfg.num_layers; ++l) {
             const GenericLayer& L = layers[(size_t)l];
+            const VkLayerIds& vid = vk_ids_[(size_t)l];
             auto t0 = clk::now();
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.attn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
-            const bool qkv_q8 = uses_q8(L.wq) || uses_q8(L.wk) || uses_q8(L.wv);
-            if (qkv_q8) quantize_act(xn_.data(), T, D, actq_);
-            matmul(L.wq, xn_.data(), T, q_.data(), &L.bq, qkv_q8 ? &actq_ : nullptr);
-            matmul(L.wk, xn_.data(), T, k_.data(), &L.bk, qkv_q8 ? &actq_ : nullptr);
-            matmul(L.wv, xn_.data(), T, v_.data(), &L.bv, qkv_q8 ? &actq_ : nullptr);
+            {
+                const GgufMatrix* W[3] = {&L.wq, &L.wk, &L.wv};
+                const int ids[3] = {vid.q, vid.k, vid.v};
+                float* ys[3] = {q_.data(), k_.data(), v_.data()};
+                const std::vector<float>* bs[3] = {&L.bq, &L.bk, &L.bv};
+                project_group(3, W, ids, xn_.data(), T, D, ys, bs);
+            }
             const bool use_rope = layer_uses_rope(l, cfg.no_rope_layer_step);
             for (int t = 0; t < T; ++t) {
                 const float* cs = cs_.data() + (size_t)t * cfg.rope_dim;
@@ -1308,20 +1404,23 @@ private:
             auto t1 = clk::now();
             attention(l, slots, pos, T);
             auto t2 = clk::now();
-            matmul(L.wo, att_.data(), T, tmp_d_.data());
+            project(L.wo, vid.o, att_.data(), T, tmp_d_.data());
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
             auto t3 = clk::now();
-            const bool ffn_q8 = uses_q8(L.w_gate) || uses_q8(L.w_up);
-            if (ffn_q8) quantize_act(xn_.data(), T, D, actq_);
-            matmul(L.w_gate, xn_.data(), T, gate_.data(), nullptr, ffn_q8 ? &actq_ : nullptr);
-            matmul(L.w_up, xn_.data(), T, up_.data(), nullptr, ffn_q8 ? &actq_ : nullptr);
+            {
+                const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
+                const int ids[2] = {vid.gate, vid.up};
+                float* ys[2] = {gate_.data(), up_.data()};
+                const std::vector<float>* bs[2] = {nullptr, nullptr};
+                project_group(2, W, ids, xn_.data(), T, D, ys, bs);
+            }
             for (size_t i = 0; i < (size_t)T * I; ++i) {
                 float gv = gate_[i];
                 gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
             }
-            matmul(L.w_down, gate_.data(), T, tmp_d_.data());
+            project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data());
             for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             auto t4 = clk::now();
             if (profile_stages) {
@@ -1336,7 +1435,7 @@ private:
         for (int i = 0; i < n_logits; ++i)
             rms_norm_row(x_.data() + (size_t)logit_rows[i] * D, output_norm.data(), hn.data() + (size_t)i * D, D, cfg.rms_eps);
         logits_.resize((size_t)n_logits * cfg.vocab_size);
-        matmul(output, hn.data(), n_logits, logits_.data());
+        project(output, vk_out_, hn.data(), n_logits, logits_.data());
         for (int i = 0; i < n_logits; ++i) {
             float* lr = logits_.data() + (size_t)i * cfg.vocab_size;
             for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi) lr[vi] = -std::numeric_limits<float>::infinity();

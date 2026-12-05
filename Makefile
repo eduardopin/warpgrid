@@ -158,11 +158,12 @@ endif
 # SPIR-V is built at runtime in pure C++20 (src/vulkan/spv_builder.hpp); no codegen step.
 # make VULKAN=1 tests/test_vulkan_kernels && ./tests/test_vulkan_kernels --device all
 ifeq ($(VULKAN),1)
-VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp
-VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function
+VULKAN_HDRS := src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+# -DWARPGRID_VULKAN: the test also runs GenericTransformerModel --vulkan vs CPU end to end.
+VULKAN_CXXFLAGS := -O3 -std=c++20 -pthread -Wall -Wno-unused-function -DWARPGRID_VULKAN
 VULKAN_LDFLAGS := -lvulkan -lpthread -ldl
 
-tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS)
+tests/test_vulkan_kernels: tests/test_vulkan_kernels.cpp $(VULKAN_HDRS) src/gguf_loader.hpp src/generic_model.hpp src/model_family.hpp
 	g++ $(VULKAN_CXXFLAGS) tests/test_vulkan_kernels.cpp -o tests/test_vulkan_kernels $(VULKAN_LDFLAGS)
 
 test-vulkan: tests/test_vulkan_kernels
@@ -190,13 +191,21 @@ NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma 
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
 NOCUDA_HDRS := src/auth.hpp src/dashboard_html.hpp src/json.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp
+NOCUDA_LDLIBS :=
+# make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
+# the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
+ifeq ($(VULKAN),1)
+NOCUDA_CXXFLAGS += -DWARPGRID_VULKAN
+NOCUDA_LDLIBS += -lvulkan -ldl
+NOCUDA_HDRS += src/vulkan/spv_builder.hpp src/vulkan/vulkan_runtime.hpp src/vulkan/vulkan_kernels.hpp src/vulkan/vk_gguf_backend.hpp
+endif
 .DEFAULT_GOAL := $(NOCUDA_TARGET)
 
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
-	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP)
+	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
-	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host
+test-nocuda: tests/test_host.cpp $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp
+	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
 clean-nocuda:

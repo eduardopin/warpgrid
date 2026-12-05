@@ -9,7 +9,12 @@
 //
 // Exit code: 0 if every host test and every kernel/block check on every selected device passed.
 // With no Vulkan device at all, host tests still run; pass --require-device to make that a failure.
+// Built with -DWARPGRID_VULKAN: each device also runs GenericTransformerModel --vulkan vs the CPU engine
+// end to end on a tiny synthetic GGUF (Q4_0/Q4_1/Q8_0/Q4_K/Q6_K/F32 projections).
 #include "../src/vulkan/vulkan_kernels.hpp"
+#include "../src/gguf_loader.hpp"
+#include "../src/generic_model.hpp"
+#include "../src/vulkan/vk_gguf_backend.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,8 +26,10 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <fstream>
 #include <thread>
 #include <tuple>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -89,7 +96,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 9 && shaders.size() == 9;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 12 && shaders.size() == 12;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -98,15 +105,15 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "9 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
-    // The 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
-    // (FNV-1a 64 of the words of the former generated header).
+    report(ok && why.empty(), "12 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
+    // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
+    // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
     {
         struct Golden { Kernel k; size_t words; uint64_t h; };
         const Golden gold[] = {{Kernel::rmsnorm_f32, 967, 0xb9c72dd324048540ull},
                                {Kernel::silu_mul_f32, 332, 0x6b126627006c237full},
                                {Kernel::rope_f32, 828, 0xf817fe289e30530eull},
-                               {Kernel::gemv_f32, 999, 0xad743f6d5a3229e6ull},
                                {Kernel::gemv_q4_0, 3243, 0x96fa3f863fdebe2bull},
                                {Kernel::softmax_f32, 1462, 0x16d11f0095d0bd46ull},
                                {Kernel::attn_decode_f32, 2070, 0x37aad6d370238814ull}};
@@ -115,7 +122,7 @@ void host_tests() {
             const auto& s = shaders[static_cast<uint32_t>(g.k)];
             same = same && s.code.size() == g.words && fnv1a(s.code) == g.h;
         }
-        report(same, "7 existing kernels bit-identical to the pre-builder SPIR-V (FNV-1a 64)");
+        report(same, "6 unbatched Loop-3A kernels bit-identical to the pre-builder SPIR-V (FNV-1a 64)");
     }
 
     // Q4_0 round trip: |w - dq(q(w))| <= |d|/2 except the clamped side (nibble 15 instead of 16,
@@ -254,6 +261,41 @@ void host_tests() {
                    classify_vendor(0x10005, VK_PHYSICAL_DEVICE_TYPE_CPU) == Vendor::Software,
                "vendor classification (Intel/AMD/NVIDIA/Apple/Software)");
     }
+
+    // VkGgufBackend --vulkan-device resolution and weight budget (synthetic devices)
+    {
+        std::vector<DeviceInfo> devs(3);
+        devs[0].index = 0; devs[0].vendor = Vendor::Intel; devs[0].type = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        devs[0].name = "Intel(R) UHD Graphics (ADL-S GT1)"; devs[0].device_local_bytes = 16ull << 30; devs[0].unified_memory = true;
+        devs[1].index = 1; devs[1].vendor = Vendor::NVIDIA; devs[1].type = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        devs[1].name = "NVIDIA GeForce RTX 4050 Laptop GPU"; devs[1].device_local_bytes = 6ull << 30;
+        devs[2].index = 2; devs[2].vendor = Vendor::Software; devs[2].type = VK_PHYSICAL_DEVICE_TYPE_CPU;
+        devs[2].name = "llvmpipe (LLVM 20.1.2, 256 bits)"; devs[2].device_local_bytes = 32ull << 30;
+        auto throws = [&](const std::vector<DeviceInfo>& d, const char* spec) {
+            try { ink::vkb::pick_device(d, spec); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        const std::vector<DeviceInfo> sw_only{devs[2]}, igpu_sw{devs[0], devs[2]};
+        bool p = ink::vkb::pick_device(devs, "") == 1 && ink::vkb::pick_device(devs, "auto") == 1 &&
+                 ink::vkb::pick_device(devs, "intel") == 0 && ink::vkb::pick_device(devs, "UHD") == 0 &&
+                 ink::vkb::pick_device(devs, "rtx") == 1 && ink::vkb::pick_device(devs, "NVIDIA") == 1 &&
+                 ink::vkb::pick_device(devs, "llvmpipe") == 2 && ink::vkb::pick_device(devs, "lavapipe") == 2 &&
+                 ink::vkb::pick_device(devs, "2") == 2 && ink::vkb::pick_device(igpu_sw, "") == 0 &&
+                 throws(devs, "amd") && throws(devs, "7") && throws(sw_only, "") &&
+                 ink::vkb::pick_device(sw_only, "llvmpipe") == 2;
+        report(p, "--vulkan-device: auto = discrete > integrated (never llvmpipe), index, name/vendor substring");
+        const uint64_t G = 1000000000ull;
+        DeviceInfo nv = devs[1];
+        bool b = ink::vkb::weight_budget_bytes(nv, 0.0, 64 * G) == (6ull << 30) / 10 * 7 &&
+                 ink::vkb::weight_budget_bytes(nv, 3.0, 64 * G) == 3 * G;
+        nv.device_local_budget = 2ull << 30;  // VK_EXT_memory_budget says only 2 GiB are free
+        b = b && ink::vkb::weight_budget_bytes(nv, 0.0, 64 * G) == (2ull << 30) / 10 * 9;
+        // iGPU: 70% of a 16 GiB heap, but never more than half of host RAM (16 GB box -> 8 GB)
+        b = b && ink::vkb::weight_budget_bytes(devs[0], 0.0, 64 * G) == (16ull << 30) / 10 * 7 &&
+            ink::vkb::weight_budget_bytes(devs[0], 0.0, 16 * G) == 8 * G &&
+            ink::vkb::weight_budget_bytes(devs[0], 12.0, 16 * G) == 8 * G;
+        report(b, "Vulkan weight budget: --vram-budget, 70% heap, 90% EXT budget, iGPU <= 50% host RAM");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +313,115 @@ void run_one(VkContext& ctx, const std::function<void(VkBatch&)>& rec) {
     rec(b);
     b.end();
     b.submit_wait();
+}
+
+uint32_t ggml_type_of(GgufFmt f) {
+    switch (f) {
+        case GgufFmt::Q4_0: return ink::gguf::GGML_Q4_0;
+        case GgufFmt::Q4_1: return ink::gguf::GGML_Q4_1;
+        case GgufFmt::Q8_0: return ink::gguf::GGML_Q8_0;
+        case GgufFmt::Q4_K: return ink::gguf::GGML_Q4_K;
+        default: return ink::gguf::GGML_Q6_K;
+    }
+}
+
+// Native GGUF Q8_0 (34 B) / Q4_K (144 B) / Q6_K (210 B) GEMV (T = 1) and batched GEMM (T = 4) straight
+// from raw ggml bytes (src/gguf_loader.hpp quantize_row), against a double golden over the CPU engine's
+// own dequant_row floats; batched T = 4 for gemv_f32 / Q4_0 / Q4_1 too. Odd block counts give Q8_0 /
+// Q6_K rows of 2 mod 4 bytes (half-word aligned blocks and a padded tail); M % 8 != 0 hits tail rows.
+void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
+    using Shape = std::pair<uint32_t, uint32_t>;
+    const std::vector<Shape> s32 = {{513, 2048}, {77, 4128}, {1, 32}, {3, 96}, {9, 352}};
+    const std::vector<Shape> s256 = {{513, 2048}, {77, 768}, {1, 256}, {9, 1280}, {130, 4352}};
+    for (GgufFmt f : {GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q6_K, GgufFmt::Q4_0, GgufFmt::Q4_1}) {
+        const bool fresh = f == GgufFmt::Q8_0 || f == GgufFmt::Q4_K || f == GgufFmt::Q6_K;
+        const auto& shapes = gguf_fmt_block_elems(f) == 32 ? s32 : s256;
+        const uint32_t type = ggml_type_of(f);
+        char fname[48];
+        std::snprintf(fname, sizeof(fname), "gemv_%s_gguf(%uB)", gguf_fmt_name(f), gguf_fmt_block_bytes(f));
+        for (auto [M, K] : shapes) {
+            if (!fresh && M != 77) continue;  // Q4_0 / Q4_1 single-token paths are covered above; batch one shape
+            const size_t rb = ink::gguf::row_bytes(type, K), raw = size_t(M) * rb;
+            if (raw != gguf_fmt_bytes(f, M, K)) {
+                report(false, std::string(fname) + " row size disagrees with gguf_loader");
+                continue;
+            }
+            auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f);
+            std::vector<uint8_t> q(pad4(raw), 0);
+            std::vector<float> deq(size_t(M) * K);
+            for (uint32_t r = 0; r < M; ++r) {
+                ink::gguf::quantize_row(type, W.data() + size_t(r) * K, q.data() + size_t(r) * rb, K);
+                ink::gguf::dequant_row(type, q.data() + size_t(r) * rb, deq.data() + size_t(r) * K, K);
+            }
+            VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), raw);
+            for (uint32_t T : {1u, 4u}) {
+                if (!fresh && T == 1) continue;
+                auto x = rand_vec(rng, size_t(T) * K, -1.0f, 1.0f), y0 = rand_vec(rng, size_t(T) * M, -1.0f, 1.0f);
+                VkBuf bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+                bx.upload(x);
+                for (bool acc : {false, true}) {
+                    std::vector<float> want = y0;
+                    for (uint32_t t = 0; t < T; ++t)
+                        ref::gemv(deq.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K, acc);
+                    by.upload(y0);
+                    run_one(ctx, [&](VkBatch& b) { k.gemv_gguf(b, f, bW, bx, by, M, K, acc, T); });
+                    char nm[128];
+                    std::snprintf(nm, sizeof(nm), "%s M=%u K=%u T=%u%s%s", fname, M, K, T, acc ? " +=" : "",
+                                  rb % 4 ? " (row 2 mod 4 B)" : "");
+                    parity(nm, by.download_vec<float>(y0.size()), want);
+                }
+            }
+        }
+    }
+    // gemv_f32 batched
+    for (auto [M, K] : {std::pair<uint32_t, uint32_t>{130, 1024}, {3, 4}}) {
+        const uint32_t T = 4;
+        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(T) * K, -1.0f, 1.0f);
+        auto y0 = rand_vec(rng, size_t(T) * M, -1.0f, 1.0f);
+        VkBuf bW(ctx, W.size() * 4), bx(ctx, x.size() * 4), by(ctx, y0.size() * 4);
+        bW.upload(W);
+        bx.upload(x);
+        for (bool acc : {false, true}) {
+            std::vector<float> want = y0;
+            for (uint32_t t = 0; t < T; ++t) ref::gemv(W.data(), x.data() + size_t(t) * K, want.data() + size_t(t) * M, M, K, acc);
+            by.upload(y0);
+            run_one(ctx, [&](VkBatch& b) { k.gemv_f32(b, bW, bx, by, M, K, acc, T); });
+            parity("gemv_f32 M=" + std::to_string(M) + " K=" + std::to_string(K) + " T=4" + (acc ? " +=" : ""),
+                   by.download_vec<float>(y0.size()), want);
+        }
+    }
+    // T = 1 and T = 4 must agree bit for bit on token 0 (z only offsets x / y)
+    {
+        const uint32_t M = 37, K = 512;
+        auto W = rand_vec(rng, size_t(M) * K, -1.0f, 1.0f), x = rand_vec(rng, size_t(4) * K, -1.0f, 1.0f);
+        std::vector<uint8_t> q(pad4(gguf_fmt_bytes(GgufFmt::Q6_K, M, K)), 0);
+        const size_t rb = ink::gguf::row_bytes(ink::gguf::GGML_Q6_K, K);
+        for (uint32_t r = 0; r < M; ++r) ink::gguf::quantize_row(ink::gguf::GGML_Q6_K, W.data() + size_t(r) * K, q.data() + r * rb, K);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), size_t(M) * rb), bx(ctx, x.size() * 4), b1(ctx, M * 4), b4(ctx, 4 * M * 4);
+        bx.upload(x);
+        run_one(ctx, [&](VkBatch& b) {
+            k.gemv_q6_k_gguf(b, bW, bx, b1, M, K, false, 1);
+            k.gemv_q6_k_gguf(b, bW, bx, b4, M, K, false, 4);
+        });
+        const auto y1 = b1.download_vec<float>(M), y4 = b4.download_vec<float>(4 * M);
+        report(std::memcmp(y1.data(), y4.data(), M * 4) == 0, "gemv_q6_k_gguf T=1 == token 0 of T=4 (bit-exact)");
+    }
+    // argument checks
+    {
+        const uint32_t M = 8, K = 256;
+        std::vector<uint8_t> q(pad4(gguf_fmt_bytes(GgufFmt::Q4_K, M, K)), 0);
+        VkBuf bW = make_gguf_weight_buffer(ctx, q.data(), q.size()), bx(ctx, K * 4), by(ctx, 4 * M * 4);
+        auto throws = [&](auto&& fn) {
+            try { run_one(ctx, fn); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        const uint32_t zmax = ctx.info().max_wg_count[2];
+        report(throws([&](VkBatch& b) { k.gemv_q4_k_gguf(b, bW, bx, by, M, K, false, 2); }) &&    // x holds 1 token
+                   throws([&](VkBatch& b) { k.gemv_q4_k_gguf(b, bW, bx, by, M, 160, false, 1); }) &&  // K % 256
+                   throws([&](VkBatch& b) { k.gemv_q4_k_gguf(b, bW, bx, by, M, K, false, 0); }) &&
+                   (zmax == UINT32_MAX || throws([&](VkBatch& b) { k.gemv_q4_k_gguf(b, bW, bx, by, M, K, false, zmax + 1); })),
+               "batched GGUF GEMM rejects short x/y bindings, K % block != 0, T = 0, T > maxWorkGroupCount.z");
+    }
 }
 
 void kernel_parity(VkContext& ctx, const VkKernels& k) {
@@ -446,6 +597,8 @@ void kernel_parity(VkContext& ctx, const VkKernels& k) {
                       fname, worst, scales[wi].first, double(got[wi]), double(want[wi]));
         report(ok, buf);
     }
+
+    gguf_kquant_parity(ctx, k, rng);
 
     for (auto [rows, n, amp] : {std::tuple<uint32_t, uint32_t, float>{4, 1000, 20.0f}, {1, 151936, 30.0f}, {2, 1, 5.0f}}) {
         auto x = rand_vec(rng, size_t(rows) * n, -amp, amp);
@@ -766,7 +919,8 @@ int main(int argc, char** argv) {
         }
         std::printf("\n");
     }
-    std::printf("SPIR-V codegen: %.3f ms cold, %.3f ms warm (9 kernels, pure C++20)\n", g_spirv_cold_ms, g_spirv_warm_ms);
+    std::printf("SPIR-V codegen: %.3f ms cold, %.3f ms warm (%zu kernels, pure C++20)\n", g_spirv_cold_ms, g_spirv_warm_ms,
+                warpgrid::vulkan::spirv::shaders().size());
     std::printf("TOTAL: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

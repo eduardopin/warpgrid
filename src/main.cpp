@@ -55,6 +55,9 @@ struct GenericRunOptions {
     int default_thinking_budget = 0;
     bool verbose = false, loop_stop = true, dashboard = false;
     std::string dashboard_cors_origin;
+    bool use_vulkan = false;          // --vulkan: offload GGUF projections to a Vulkan device
+    std::string vulkan_device;        // --vulkan-device <index|name substring>
+    double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -62,6 +65,9 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     ink::GenericTransformerModel model;
     model.kv_type = o.kv_int4 ? ink::KvCacheType::Q4 : (o.kv_q8 ? ink::KvCacheType::Q8 : ink::KvCacheType::F16);
     model.n_threads = o.cpu_threads;
+    model.use_vulkan = o.use_vulkan;
+    model.vulkan_device = o.vulkan_device;
+    model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -179,6 +185,8 @@ int main(int argc, char** argv) {
     bool no_hybrid_moe = false;
     double vram_budget_gb = 0.0;
     double ram_budget_gb = 0.0;
+    bool use_vulkan = false;
+    std::string vulkan_device;
     int cpu_threads = 0;
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
@@ -270,6 +278,8 @@ int main(int argc, char** argv) {
         else if (a == "--hybrid") hybrid_moe = true;
         else if (a == "--no-hybrid") no_hybrid_moe = true;
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
+        else if (a == "--vulkan") use_vulkan = true;
+        else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
@@ -292,7 +302,10 @@ int main(int argc, char** argv) {
                     "  --tp-size <N> --tp-rank <R> --tp-master <host:port>  Tensor parallelism\n"
                     "  --prefill-mode <M>     Prefill quality/speed preset: exact (default, 100%% lossless), fast (top-4 MoE prefill, exact tail+decode),\n"
                     "                         or turbo (fast + Prefill Scout: lossy chunk pruning; best for long prose/RAG, not dense code)\n"
-                    "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n",
+                    "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
+                    "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
+                    "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
+                    "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n",
                     argv[0]);
             return 0;
         }
@@ -304,6 +317,14 @@ int main(int argc, char** argv) {
             local_kv_fp8 = true;
         }
     }
+
+#if !defined(WARPGRID_VULKAN)
+    if (use_vulkan) {
+        fprintf(stderr, "Error: --vulkan / --vulkan-device need the Vulkan backend, which this binary was built without.\n"
+                        "       Rebuild with: make NO_CUDA=1 VULKAN=1\n");
+        return 1;
+    }
+#endif
 
     if (api_key.empty()) {
         if (const char* env_key = std::getenv("WARPGRID_API_KEY"); env_key && env_key[0] != '\0') {
@@ -571,6 +592,9 @@ int main(int argc, char** argv) {
                 o.loop_stop = loop_stop;
                 o.dashboard = dashboard;
                 o.dashboard_cors_origin = dashboard_cors_origin;
+                o.use_vulkan = use_vulkan;
+                o.vulkan_device = vulkan_device;
+                o.vulkan_budget_gb = vram_budget_gb;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)

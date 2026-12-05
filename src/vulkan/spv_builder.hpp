@@ -20,8 +20,13 @@
 //   attn_decode_f32  single-token GQA decode attention with online (flash-decoding) softmax
 //   gemv_q4_0_gguf   native GGUF/ggml Q4_0: 18-byte block = fp16 d + 16 nibble bytes (mmap'd tensor)
 //   gemv_q4_1_gguf   native GGUF/ggml Q4_1: 20-byte block = fp16 d + fp16 m + 16 nibble bytes
-// The three Q4 GEMVs share the row-tiled layout: kQ4_0RowsPerGroup rows per workgroup, 2 lanes per
+//   gemv_q8_0_gguf   native GGUF/ggml Q8_0: 34-byte block = fp16 d + 32 int8 qs
+//   gemv_q4_k_gguf   native GGUF/ggml Q4_K: 144-byte super-block of 256 = fp16 d, fp16 dmin, scales[12], qs[128]
+//   gemv_q6_k_gguf   native GGUF/ggml Q6_K: 210-byte super-block of 256 = ql[128], qh[64], int8 scales[16], fp16 d
+// The quantized GEMVs share the row-tiled layout: kQ4_0RowsPerGroup rows per workgroup, a few lanes per
 // block, x loaded once per block and reused from registers for every row, 2-stage shared reduction.
+// Every GEMV except the repacked gemv_q4_0 is also a batched GEMM: WorkgroupId.z is the token t, x row t
+// is read at x[t*K] and y row t written at y[t*M] (dispatch z = T; z = 1 is the plain GEMV).
 #pragma once
 
 #include <array>
@@ -44,6 +49,10 @@ inline constexpr uint32_t kQ4_0RowsPerGroup = 8;      // Q4 GEMV output rows per
 inline constexpr uint32_t kQ4LanesPerBlock = 2;       // Q4 GEMV lanes per block (1, 2 or 4)
 inline constexpr uint32_t kGgufQ4_0BlockBytes = 18;   // ggml block_q4_0: fp16 d, qs[16]
 inline constexpr uint32_t kGgufQ4_1BlockBytes = 20;   // ggml block_q4_1: fp16 d, fp16 m, qs[16]
+inline constexpr uint32_t kGgufQ8_0BlockBytes = 34;   // ggml block_q8_0: fp16 d, int8 qs[32]
+inline constexpr uint32_t kGgufQK_K = 256;            // K-quant super-block elements
+inline constexpr uint32_t kGgufQ4_KBlockBytes = 144;  // ggml block_q4_K: fp16 d, fp16 dmin, scales[12], qs[128]
+inline constexpr uint32_t kGgufQ6_KBlockBytes = 210;  // ggml block_q6_K: ql[128], qh[64], int8 scales[16], fp16 d
 
 // ---------------------------------------------------------------------------
 // SPIR-V enums (only what we use). Values from the SPIR-V 1.0 unified spec.
@@ -840,7 +849,8 @@ inline std::vector<uint32_t> k_rope_f32(uint32_t* nb = nullptr, uint32_t* pb = n
     return m.finish();
 }
 
-// y[M] (+)= W[M,K] x[K]; K % 4 == 0. One workgroup per row, vec4 loads, shared tree reduction.
+// y[t,M] (+)= W[M,K] x[t,K]; K % 4 == 0, t = WorkgroupId.z. One workgroup per (row, token), vec4 loads,
+// shared tree reduction.
 inline std::vector<uint32_t> k_gemv_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
     Module m("gemv_f32");
     const Buffer W = m.buffer(0, Ty::V4F, "W", true);
@@ -852,15 +862,18 @@ inline std::vector<uint32_t> k_gemv_f32(uint32_t* nb = nullptr, uint32_t* pb = n
     const Val wg = m.builtin(builtin::WorkgroupId);
     const Val nwg = m.builtin(builtin::NumWorkgroups);
     const Val row = linear_workgroup(m, wg, nwg);
+    const Val tok = wg[2];
     const Val valid = row < pc[0];
     const Val rowc = m.select(valid, row, 0.0);  // keep the whole workgroup in uniform control flow
     const Val k4 = pc[1] >> 2;
     const Val base = rowc * k4;
+    const Val xoff = tok * k4;
+    const Val yrow = (tok * pc[0]) + row;
     const Var acc = m.var(Ty::F32, 0.0);
     m.for_range(lid, k4, kLocalSize, [&](Val j) {
         const Val a = acc.get();
         const Val wv = m.load(W[base + j]);
-        const Val xv = m.load(x[j]);
+        const Val xv = m.load(x[xoff + j]);
         const Val d = m.dot(wv, xv);
         acc.set(a + d);
     });
@@ -868,9 +881,9 @@ inline std::vector<uint32_t> k_gemv_f32(uint32_t* nb = nullptr, uint32_t* pb = n
     const Val first = m.eq(lid, 0);
     m.if_(first & valid, [&] {
         const Val c = m.ne(pc[2], 0);
-        const Val yv = m.load(y[row]);
+        const Val yv = m.load(y[yrow]);
         const Val prev = m.select(c, yv, 0.0);
-        const Ptr dst = y[row];
+        const Ptr dst = y[yrow];
         m.store(dst, total + prev);
     });
     if (nb) *nb = m.num_bindings(), *pb = m.push_bytes();
@@ -933,6 +946,14 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
     const Val nwg = m.builtin(builtin::NumWorkgroups);
     const Val row0 = linear_workgroup(m, wg, nwg) * R;
     const Val nb = pc[1] >> 5;
+    // GGUF formats are batched (token = WorkgroupId.z); the repacked gemv_q4_0 keeps its single-token SPIR-V.
+    const bool batched = fmt != Q4Fmt::F32Scale;
+    Val xoff{}, yoff{};
+    if (batched) {
+        const Val tok = wg[2];
+        xoff = tok * (pc[1] >> 2);
+        yoff = tok * pc[0];
+    }
     // Lane `sub` of a block owns qs words w0..w0+WPL-1, i.e. elements 4w..4w+3 (low nibbles, x vec4
     // 8b+w) and 16+4w..16+4w+3 (high nibbles, x vec4 8b+4+w). kLocalSize/LPB blocks per pass.
     const Val sub = lid & (LPB - 1);
@@ -955,7 +976,8 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
                    m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0), m.var(Ty::F32, 0.0)};
     static_assert(R == 8, "accs initialiser assumes 8 rows per workgroup");
     m.for_range(blk, nb, kLocalSize / LPB, [&](Val b) {
-        const Val xb = (b << 3) + w0;
+        Val xb = (b << 3) + w0;
+        if (batched) xb = xb + xoff;
         Val xs[WPL][2];
         for (uint32_t j = 0; j < WPL; ++j) {
             xs[j][0] = m.load(x[xb + j]);
@@ -1053,13 +1075,317 @@ inline std::vector<uint32_t> k_gemv_q4(Q4Fmt fmt, uint32_t* nb_out = nullptr, ui
         Val tot = m.load(sh2[b2]);
         for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
         const Val c = m.ne(pc[2], 0);
-        const Val yv = m.load(y[row]);
+        const Val yrow = batched ? row + yoff : row;
+        const Val yv = m.load(y[yrow]);
         const Val prev = m.select(c, yv, 0.0);
-        const Ptr dst = y[row];
+        const Ptr dst = y[yrow];
         m.store(dst, tot + prev);
     });
     if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
     return m.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Row-tiled batched GEMM scaffold for the Q8_0 / Q4_K / Q6_K GGUF kernels (same tiling as k_gemv_q4):
+//   y[t, M] (+)= dequant(W)[M, K] x[t, K],  t = WorkgroupId.z, K % block_elems == 0.
+// R = kQ4_0RowsPerGroup rows per workgroup; LPB lanes share a block (kLocalSize / LPB blocks per pass).
+// load_x(xb, sub) loads the lane's x slice of the block whose first vec4 is x[xb] (once per block,
+// reused from registers for the R rows); row_dot(g, sub, xstate, acc) returns acc + the lane's partial
+// dot of global block g of one row. W is the raw GGUF tensor as a u32 SSBO (size padded to 4 bytes).
+// ---------------------------------------------------------------------------
+template <class LoadX, class RowDot>
+inline std::vector<uint32_t> k_gemv_tiled(const char* name, uint32_t block_elems, uint32_t lpb, LoadX&& load_x,
+                                          RowDot&& row_dot, uint32_t* nb_out, uint32_t* pb) {
+    Module m(name);
+    const Buffer W = m.buffer(0, Ty::U32, "Wq", true);
+    const Buffer x = m.buffer(1, Ty::V4F, "x", true);
+    const Buffer y = m.buffer(2, Ty::F32, "y");
+    const auto pc = m.push_constants({{"M", Ty::U32}, {"K", Ty::U32}, {"accumulate", Ty::U32}});
+    constexpr uint32_t R = kQ4_0RowsPerGroup, T = kLocalSize / R, STRIDE = kLocalSize + T;
+    constexpr auto log2u = [](uint32_t v) { uint32_t r = 0; while (v > 1) v >>= 1, ++r; return r; };
+    if ((lpb & (lpb - 1)) || lpb > kLocalSize || (block_elems & (block_elems - 1)))
+        throw std::logic_error(std::string(name) + ": lanes per block and block size must be powers of two");
+    const Shared sh = m.shared(Ty::F32, R * STRIDE, "part");
+    const Shared sh2 = m.shared(Ty::F32, kLocalSize, "part2");
+    const Val lid = m.builtin(builtin::LocalInvocationId)[0];
+    const Val wg = m.builtin(builtin::WorkgroupId);
+    const Val nwg = m.builtin(builtin::NumWorkgroups);
+    const Val row0 = linear_workgroup(m, wg, nwg) * R;
+    const Val tok = wg[2];
+    const Val xoff = tok * (pc[1] >> 2);
+    const Val yoff = tok * pc[0];
+    const Val nb = pc[1] >> log2u(block_elems);
+    const Val sub = lpb == 1 ? m.cu(0) : lid & (lpb - 1);
+    const Val blk = lid >> log2u(lpb);
+    const Val last = pc[0] - 1;
+    Val rbase[R];
+    for (uint32_t r = 0; r < R; ++r) {
+        const Val rr = row0 + r;
+        const Val rowc = m.ext(glsl::UMin, Ty::U32, {rr, last});  // tail rows re-read the last row; never stored
+        rbase[r] = rowc * nb;
+    }
+    std::vector<Var> accs;
+    for (uint32_t r = 0; r < R; ++r) accs.push_back(m.var(Ty::F32, 0.0));
+    m.for_range(blk, nb, kLocalSize / lpb, [&](Val b) {
+        const Val bx = b * (block_elems / 4);
+        const Val xb = bx + xoff;
+        const auto xs = load_x(m, x, xb, sub);
+        for (uint32_t r = 0; r < R; ++r) {
+            const Val g = rbase[r] + b;
+            const Val a = accs[r].get();
+            accs[r].set(row_dot(m, W, g, sub, xs, a));
+        }
+    });
+    for (uint32_t r = 0; r < R; ++r) {
+        const Ptr dst = sh[static_cast<double>(r * STRIDE) + lid];
+        m.store(dst, accs[r].get());
+    }
+    m.barrier();
+    const Val rr = lid >> log2u(T);
+    const Val p = lid & (T - 1);
+    const Val base = (rr * STRIDE) + p;
+    Val s = m.load(sh[base]);
+    for (uint32_t i = 1; i < R; ++i) s = s + m.load(sh[base + i * T]);
+    m.store(sh2[lid], s);
+    m.barrier();
+    const Val row = row0 + lid;
+    const Val c1 = lid < R;
+    const Val c2 = row < pc[0];
+    m.if_(c1 & c2, [&] {
+        const Val b2 = lid * T;
+        Val tot = m.load(sh2[b2]);
+        for (uint32_t i = 1; i < T; ++i) tot = tot + m.load(sh2[b2 + i]);
+        const Val c = m.ne(pc[2], 0);
+        const Val yrow = row + yoff;
+        const Val yv = m.load(y[yrow]);
+        const Val prev = m.select(c, yv, 0.0);
+        const Ptr dst = y[yrow];
+        m.store(dst, tot + prev);
+    });
+    if (nb_out) *nb_out = m.num_bindings(), *pb = m.push_bytes();
+    return m.finish();
+}
+
+inline Val u4c(Module& m, uint32_t v) { return m.cvec(Ty::V4U, {double(v), double(v), double(v), double(v)}); }
+inline Val f4c(Module& m, double v) { return m.cvec(Ty::V4F, {v, v, v, v}); }
+
+// Signed int8 in the low byte of each lane (upper bits ignored) -> exact float: ((b + 128) & 255) - 128.
+inline Val s8_to_f32(Module& m, Val v) {
+    if (v.t == Ty::V4U) {
+        const Val biased = (v + u4c(m, 128)) & u4c(m, 255);
+        return m.to_f32(biased) - f4c(m, 128.0);
+    }
+    const Val biased = (v + 128.0) & 255.0;
+    return m.to_f32(biased) - 128.0;
+}
+
+// 32-bit little-endian load of bytes [A, A+4) of W where A = 4*w + 2*odd (A % 4 is 0 or 2; sh = 16*odd).
+// Reads W[w + 1] too, so the caller guarantees it lies inside the (4-byte padded) tensor.
+inline Val load_u32_half_aligned(Module& m, const Buffer& W, Val w, Val sh) {
+    const Val lo = m.load(W[w]) >> sh;
+    const Val w1 = w + 1;
+    const Val hi0 = m.load(W[w1]) << 16u;
+    const Val ns = 16.0 - sh;
+    const Val hi = hi0 << ns;  // sh = 0: (v << 16) << 16 = 0 (a single shift by 32 is undefined in SPIR-V)
+    return lo | hi;
+}
+
+// GGUF Q8_0, 34-byte blocks (fp16 d | int8 qs[32]): w = d * qs[j]. Block g starts at byte 34g = word
+// (17g >> 1) plus (g & 1) half-words (same parity trick as the 18-byte Q4_0). LPB = 2 lanes per block,
+// lane `sub` owns qs words 4sub..4sub+3 (elements 16sub..16sub+15, x vec4 xb + 4sub + j).
+inline std::vector<uint32_t> k_gemv_q8_0_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val v[4]; };
+    auto load_x = [](Module& m, const Buffer& x, Val xb, Val sub) {
+        XS s;
+        const Val base = xb + (sub << 2u);
+        for (uint32_t j = 0; j < 4; ++j) s.v[j] = m.load(x[base + j]);
+        return s;
+    };
+    auto row_dot = [](Module& m, const Buffer& W, Val g, Val sub, const XS& xs, Val acc) {
+        const Val g17 = g * 17u;
+        const Val wi = g17 >> 1u;      // word holding d (byte 34g = 4*wi + 2*(g&1))
+        const Val odd = g & 1u;
+        const Val s16 = odd << 4u;     // 0 or 16: bit offset of the block inside word wi
+        const Val ns = 16.0 - s16;     // 16 or 0
+        const Val dw = m.load(W[wi]);
+        const Val d = half_to_f32(m, dw >> s16);
+        const Val wb = wi + (sub << 2u);
+        Val words[5];
+        for (uint32_t k = 0; k <= 4; ++k) words[k] = m.load(W[wb + k]);  // max wi + 8: inside the block
+        const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        Val t{};
+        for (uint32_t j = 0; j < 4; ++j) {
+            const Val lo16 = words[j] >> 16u;
+            const Val lo = lo16 >> s16;
+            const Val hi = words[j + 1] << ns;
+            const Val q = lo | hi;  // qs bytes 4(4sub+j) .. +3 of the block
+            const Val qv = m.vec(Ty::V4U, {q, q, q, q});
+            const Val sv = s8_to_f32(m, qv >> shv);
+            const Val dj = m.dot(sv, xs.v[j]);
+            t = j == 0 ? dj : t + dj;
+        }
+        return m.ext(glsl::Fma, Ty::F32, {d, t, acc});
+    };
+    return k_gemv_tiled("gemv_q8_0_gguf", 32, 2, load_x, row_dot, nb, pb);
+}
+
+// GGUF Q4_K, 144-byte super-blocks of 256 (always word aligned): fp16 d | fp16 dmin | scales[12] | qs[128].
+// Chunk j (0..3) of 64 elements: qs[32j + l] low nibble -> element 64j + l (sub-block 2j), high nibble ->
+// element 64j + 32 + l (sub-block 2j + 1); w = d * sc[is] * q - dmin * m[is] with (sc, m) =
+// get_scale_min_k4(is, scales). LPB = 8: lane sub -> j = sub >> 1, half h = sub & 1 owns l = 16h..16h+15.
+inline std::vector<uint32_t> k_gemv_q4_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val lo[4], hi[4], sxlo, sxhi, is0, is1, qoff; };
+    auto load_x = [](Module& m, const Buffer& x, Val xb, Val sub) {
+        XS s;
+        const Val j = sub >> 1u;
+        const Val h = sub & 1u;
+        const Val xl = (xb + (j << 4u)) + (h << 2u);  // element 64j + 16h
+        const Val one = f4c(m, 1.0);
+        Val sl{}, shh{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            s.lo[i] = m.load(x[xl + i]);
+            const Val xh = xl + (8 + i);                // element 64j + 32 + 16h + 4i
+            s.hi[i] = m.load(x[xh]);
+            sl = i == 0 ? s.lo[i] : sl + s.lo[i];
+            shh = i == 0 ? s.hi[i] : shh + s.hi[i];
+        }
+        s.sxlo = m.dot(sl, one);
+        s.sxhi = m.dot(shh, one);
+        s.is0 = j << 1u;
+        s.is1 = s.is0 + 1u;
+        s.qoff = (j << 3u) + (h << 2u) + 4u;  // word offset of this lane's 4 qs words inside the block
+        return s;
+    };
+    auto row_dot = [](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
+        const Val bw = g * 36u;
+        const Val w0 = m.load(W[bw]);
+        const Val d = half_to_f32(m, w0);
+        const Val dmin = half_to_f32(m, w0 >> 16u);
+        const Val s0 = m.load(W[bw + 1u]);
+        const Val s1 = m.load(W[bw + 2u]);
+        const Val s2 = m.load(W[bw + 3u]);
+        auto byte = [&](Val k) {  // scales[k], k < 12
+            const Val c4 = k < 4.0;
+            const Val c8 = k < 8.0;
+            const Val w = m.select(c4, s0, m.select(c8, s1, s2));
+            const Val sh = (k & 3u) << 3u;
+            return (w >> sh) & 255.0;
+        };
+        auto scale_min = [&](Val is) {  // get_scale_min_k4(is, scales), is < 8
+            const Val a = byte(is);
+            const Val b = byte(is + 4u);
+            const Val is4 = is + 4u;
+            const Val c = byte(is4 & 7u);  // scales[is - 4] for is >= 4 (unused, in range, for is < 4)
+            const Val lowj = is < 4.0;
+            const Val sc_hi = (b & 15u) | ((c >> 6u) << 4u);
+            const Val m_hi = (b >> 4u) | ((a >> 6u) << 4u);
+            const Val sc = m.select(lowj, a & 63u, sc_hi);
+            const Val mn = m.select(lowj, b & 63u, m_hi);
+            return std::pair<Val, Val>{m.to_f32(sc), m.to_f32(mn)};
+        };
+        const auto [sc0, m0] = scale_min(xs.is0);
+        const auto [sc1, m1] = scale_min(xs.is1);
+        const Val shl = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        const Val shh = m.cvec(Ty::V4U, {4, 12, 20, 28});
+        const Val mask = u4c(m, 15);
+        const Val qb = bw + xs.qoff;
+        Val dlo{}, dhi{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Val q = m.load(W[qb + i]);
+            const Val qv = m.vec(Ty::V4U, {q, q, q, q});
+            const Val lo = m.to_f32((qv >> shl) & mask);
+            const Val hi = m.to_f32((qv >> shh) & mask);
+            const Val a = m.dot(lo, xs.lo[i]);
+            const Val b = m.dot(hi, xs.hi[i]);
+            dlo = i == 0 ? a : dlo + a;
+            dhi = i == 0 ? b : dhi + b;
+        }
+        const Val tq = (sc0 * dlo) + (sc1 * dhi);
+        const Val tm = (m0 * xs.sxlo) + (m1 * xs.sxhi);
+        const Val a1 = m.ext(glsl::Fma, Ty::F32, {d, tq, acc});
+        const Val nd = -dmin;
+        return m.ext(glsl::Fma, Ty::F32, {nd, tm, a1});
+    };
+    return k_gemv_tiled("gemv_q4_k_gguf", kGgufQK_K, 8, load_x, row_dot, nb, pb);
+}
+
+// GGUF Q6_K, 210-byte super-blocks of 256: ql[128] | qh[64] | int8 scales[16] | fp16 d (byte 208). Half
+// n (0..1) of 128 elements, l = 0..31, is = l / 16 (src/gguf_loader.hpp dequant_block_q6_k):
+//   y[128n + l]      = d * sc[8n+is]   * ((ql[64n+l]    & 15 | ((qh[32n+l] >> 0) & 3) << 4) - 32)
+//   y[128n + l + 32] = d * sc[8n+is+2] * ((ql[64n+l+32] & 15 | ((qh[32n+l] >> 2) & 3) << 4) - 32)
+//   y[128n + l + 64] = d * sc[8n+is+4] * ((ql[64n+l]   >> 4 | ((qh[32n+l] >> 4) & 3) << 4) - 32)
+//   y[128n + l + 96] = d * sc[8n+is+6] * ((ql[64n+l+32] >> 4 | ((qh[32n+l] >> 6) & 3) << 4) - 32)
+// Block g starts at byte 210g (= 2*(g&1) mod 4); every field this kernel reads sits at a multiple of 4
+// inside the block, so each 32-bit value is a half-word funnel shift. LPB = 8: lane sub -> n = sub >> 2,
+// lq = sub & 3 owns l = 8lq..8lq+7 (2 words of ql / ql+32 / qh, 32 outputs).
+inline std::vector<uint32_t> k_gemv_q6_k_gguf(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
+    struct XS { Val v[4][2], ra, rb, rh, rs, is8; };
+    auto load_x = [](Module& m, const Buffer& x, Val xb, Val sub) {
+        XS s;
+        const Val n = sub >> 2u;
+        const Val lq = sub & 3u;
+        const Val xn = (xb + (n << 5u)) + (lq << 1u);  // element 128n + 8lq
+        for (uint32_t grp = 0; grp < 4; ++grp)
+            for (uint32_t k = 0; k < 2; ++k) {
+                const Val xi = xn + (8 * grp + k);
+                s.v[grp][k] = m.load(x[xi]);
+            }
+        const Val lq2 = lq << 1u;
+        const Val n16 = n << 4u;
+        s.ra = n16 + lq2;                   // word of ql[64n + 8lq]
+        s.rb = s.ra + 8u;                   // word of ql[64n + 32 + 8lq]
+        s.rh = ((n << 3u) + lq2) + 32u;     // word of qh[32n + 8lq]  (byte 128 + 32n + 8lq)
+        s.rs = (n << 1u) + 48u;             // word of scales[8n]      (byte 192 + 8n)
+        s.is8 = (lq >> 1u) << 3u;           // bit offset of scales[8n + is] inside that word
+        return s;
+    };
+    auto row_dot = [](Module& m, const Buffer& W, Val g, Val /*sub*/, const XS& xs, Val acc) {
+        const Val A = g * 210u;
+        const Val wbase = A >> 2u;
+        const Val sh = (A & 2u) << 3u;  // 0 or 16
+        auto ld = [&](Val rel_word) { return load_u32_half_aligned(m, W, wbase + rel_word, sh); };
+        const Val dwi = wbase + 52u;
+        const Val dw = m.load(W[dwi]) >> sh;
+        const Val d = half_to_f32(m, dw);
+        const Val S0 = ld(xs.rs);
+        const Val rs1 = xs.rs + 1u;
+        const Val S1 = ld(rs1);
+        const Val is16 = xs.is8 + 16u;
+        const Val sc0 = s8_to_f32(m, S0 >> xs.is8);
+        const Val sc2 = s8_to_f32(m, S0 >> is16);
+        const Val sc4 = s8_to_f32(m, S1 >> xs.is8);
+        const Val sc6 = s8_to_f32(m, S1 >> is16);
+        const Val shv = m.cvec(Ty::V4U, {0, 8, 16, 24});
+        const Val m15 = u4c(m, 15), m3 = u4c(m, 3), c2 = u4c(m, 2), c4 = u4c(m, 4), c6 = u4c(m, 6);
+        const Val off = f4c(m, 32.0);
+        Val D[4]{};
+        for (uint32_t k = 0; k < 2; ++k) {
+            const Val qla = ld(xs.ra + k);
+            const Val qlb = ld(xs.rb + k);
+            const Val qh = ld(xs.rh + k);
+            const Val av = m.vec(Ty::V4U, {qla, qla, qla, qla}) >> shv;
+            const Val bv = m.vec(Ty::V4U, {qlb, qlb, qlb, qlb}) >> shv;
+            const Val hv = m.vec(Ty::V4U, {qh, qh, qh, qh}) >> shv;
+            const Val h0 = (hv & m3) << c4;
+            const Val h1 = ((hv >> c2) & m3) << c4;
+            const Val h2 = ((hv >> c4) & m3) << c4;
+            const Val h3 = ((hv >> c6) & m3) << c4;
+            const Val q1 = (av & m15) | h0;
+            const Val q2 = (bv & m15) | h1;
+            const Val q3 = ((av >> c4) & m15) | h2;
+            const Val q4 = ((bv >> c4) & m15) | h3;
+            const Val qs[4] = {q1, q2, q3, q4};
+            for (uint32_t grp = 0; grp < 4; ++grp) {
+                const Val f = m.to_f32(qs[grp]) - off;
+                const Val dd = m.dot(f, xs.v[grp][k]);
+                D[grp] = k == 0 ? dd : D[grp] + dd;
+            }
+        }
+        const Val t01 = (sc0 * D[0]) + (sc2 * D[1]);
+        const Val t23 = (sc4 * D[2]) + (sc6 * D[3]);
+        return m.ext(glsl::Fma, Ty::F32, {d, t01 + t23, acc});
+    };
+    return k_gemv_tiled("gemv_q6_k_gguf", kGgufQK_K, 8, load_x, row_dot, nb, pb);
 }
 
 inline std::vector<uint32_t> k_softmax_f32(uint32_t* nb = nullptr, uint32_t* pb = nullptr) {
@@ -1214,7 +1540,10 @@ enum class Kernel : uint32_t {
     attn_decode_f32 = 6,
     gemv_q4_0_gguf = 7,
     gemv_q4_1_gguf = 8,
-    count = 9,
+    gemv_q8_0_gguf = 9,
+    gemv_q4_k_gguf = 10,
+    gemv_q6_k_gguf = 11,
+    count = 12,
 };
 
 struct Shader {
@@ -1227,11 +1556,12 @@ struct Shader {
 inline const char* kernel_name(Kernel k) {
     static constexpr const char* names[] = {"rmsnorm_f32", "silu_mul_f32",    "rope_f32",
                                             "gemv_f32",    "gemv_q4_0",       "softmax_f32",
-                                            "attn_decode_f32", "gemv_q4_0_gguf", "gemv_q4_1_gguf"};
+                                            "attn_decode_f32", "gemv_q4_0_gguf", "gemv_q4_1_gguf",
+                                            "gemv_q8_0_gguf",  "gemv_q4_k_gguf",  "gemv_q6_k_gguf"};
     return names[static_cast<uint32_t>(k)];
 }
 
-// Builds every kernel (uncached). ~0.2-0.5 ms for all nine on a desktop CPU.
+// Builds every kernel (uncached). Well under a millisecond for all twelve on a desktop CPU.
 inline std::vector<Shader> build_all() {
     std::vector<Shader> out(static_cast<size_t>(Kernel::count));
     for (uint32_t i = 0; i < static_cast<uint32_t>(Kernel::count); ++i) {
@@ -1249,6 +1579,9 @@ inline std::vector<Shader> build_all() {
             case Kernel::attn_decode_f32: s.code = k_attn_decode_f32(nb, pb); break;
             case Kernel::gemv_q4_0_gguf: s.code = k_gemv_q4(Q4Fmt::GgufQ4_0, nb, pb); break;
             case Kernel::gemv_q4_1_gguf: s.code = k_gemv_q4(Q4Fmt::GgufQ4_1, nb, pb); break;
+            case Kernel::gemv_q8_0_gguf: s.code = k_gemv_q8_0_gguf(nb, pb); break;
+            case Kernel::gemv_q4_k_gguf: s.code = k_gemv_q4_k_gguf(nb, pb); break;
+            case Kernel::gemv_q6_k_gguf: s.code = k_gemv_q6_k_gguf(nb, pb); break;
             case Kernel::count: break;
         }
     }

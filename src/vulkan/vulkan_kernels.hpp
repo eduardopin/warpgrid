@@ -1,6 +1,7 @@
-// WarpGrid portable Vulkan LLM kernels: the 9 SPIR-V compute pipelines (built at runtime in pure
-// C++20 by spv_builder.hpp), repacked Q4_0 and native GGUF Q4_0 / Q4_1 packing, double-precision CPU
-// golden references and a single-token transformer-block benchmark.
+// WarpGrid portable Vulkan LLM kernels: the 12 SPIR-V compute pipelines (built at runtime in pure
+// C++20 by spv_builder.hpp), repacked Q4_0 and native GGUF Q4_0 / Q4_1 / Q8_0 / Q4_K / Q6_K GEMV and
+// batched multi-token GEMM, double-precision CPU golden references and a single-token transformer-block
+// benchmark.
 #pragma once
 
 #include "spv_builder.hpp"
@@ -188,6 +189,34 @@ inline void dequantize_gguf_q4(GgufQ4 f, const uint8_t* q, size_t M, size_t K, f
     }
 }
 
+// Every native GGUF weight format the Vulkan GEMV/GEMM kernels read verbatim (byte-exact with ggml).
+enum class GgufFmt { Q4_0, Q4_1, Q8_0, Q4_K, Q6_K };
+
+constexpr uint32_t gguf_fmt_block_elems(GgufFmt f) {
+    return f == GgufFmt::Q4_K || f == GgufFmt::Q6_K ? spirv::kGgufQK_K : kQ4Block;
+}
+constexpr uint32_t gguf_fmt_block_bytes(GgufFmt f) {
+    switch (f) {
+        case GgufFmt::Q4_0: return spirv::kGgufQ4_0BlockBytes;
+        case GgufFmt::Q4_1: return spirv::kGgufQ4_1BlockBytes;
+        case GgufFmt::Q8_0: return spirv::kGgufQ8_0BlockBytes;
+        case GgufFmt::Q4_K: return spirv::kGgufQ4_KBlockBytes;
+        default: return spirv::kGgufQ6_KBlockBytes;
+    }
+}
+constexpr const char* gguf_fmt_name(GgufFmt f) {
+    switch (f) {
+        case GgufFmt::Q4_0: return "Q4_0";
+        case GgufFmt::Q4_1: return "Q4_1";
+        case GgufFmt::Q8_0: return "Q8_0";
+        case GgufFmt::Q4_K: return "Q4_K";
+        default: return "Q6_K";
+    }
+}
+inline size_t gguf_fmt_bytes(GgufFmt f, size_t M, size_t K) {
+    return M * (K / gguf_fmt_block_elems(f)) * gguf_fmt_block_bytes(f);
+}
+
 // Device buffer holding a raw GGUF Q4 tensor exactly as stored in the file (e.g. a pointer into the
 // mmap'd model): copied verbatim, zero requantization, size padded to a multiple of 4 bytes.
 inline VkBuf make_gguf_weight_buffer(VkContext& ctx, const void* raw, size_t bytes) {
@@ -206,16 +235,23 @@ struct PcGemv { uint32_t M, K, accumulate; };
 struct PcAttn { uint32_t seq_len, n_heads, n_kv_heads, head_dim; float scale; };
 static_assert(sizeof(PcRmsNorm) == 8 && sizeof(PcRope) == 12 && sizeof(PcGemv) == 12 && sizeof(PcAttn) == 20);
 
+// Bytes a binding exposes to the shader (range, or the rest of the buffer for VK_WHOLE_SIZE).
+inline uint64_t bound_bytes(const BufView& v) {
+    if (!v.buf) return 0;
+    return v.range != VK_WHOLE_SIZE ? v.range : v.buf->size() - std::min<uint64_t>(v.offset, v.buf->size());
+}
+
 class VkKernels {
 public:
     explicit VkKernels(VkContext& ctx) : ctx_(&ctx) {
-        static_assert(static_cast<uint32_t>(Kernel::count) == 9);
+        static_assert(static_cast<uint32_t>(Kernel::count) == 12);
         const auto& shaders = spirv::shaders();  // built once per process, < 1 ms
         const PushSize push[] = {{Kernel::rmsnorm_f32, sizeof(PcRmsNorm)},  {Kernel::silu_mul_f32, sizeof(PcN)},
                                  {Kernel::rope_f32, sizeof(PcRope)},        {Kernel::gemv_f32, sizeof(PcGemv)},
                                  {Kernel::gemv_q4_0, sizeof(PcGemv)},       {Kernel::softmax_f32, sizeof(PcN)},
                                  {Kernel::attn_decode_f32, sizeof(PcAttn)}, {Kernel::gemv_q4_0_gguf, sizeof(PcGemv)},
-                                 {Kernel::gemv_q4_1_gguf, sizeof(PcGemv)}};
+                                 {Kernel::gemv_q4_1_gguf, sizeof(PcGemv)}, {Kernel::gemv_q8_0_gguf, sizeof(PcGemv)},
+                                 {Kernel::gemv_q4_k_gguf, sizeof(PcGemv)}, {Kernel::gemv_q6_k_gguf, sizeof(PcGemv)}};
         for (const auto& p : push) {
             const auto& s = shaders[static_cast<uint32_t>(p.k)];
             if (s.push_constant_bytes != p.bytes)
@@ -255,12 +291,15 @@ public:
         auto g = grid_2d((pairs + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::rope_f32), {x, rope_freqs(head_dim, theta)}, &pc, g.first, g.second);
     }
-    // y[M] (+)= W[M, K] x[K]   (K % 4 == 0)
-    void gemv_f32(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false) const {
+    // y[t, M] (+)= W[M, K] x[t, K] for t < T   (K % 4 == 0; T = 1 is the single-token GEMV)
+    void gemv_f32(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false,
+                  uint32_t T = 1) const {
         if (K % 4) throw std::invalid_argument("gemv_f32: K must be a multiple of 4");
+        check_tokens("gemv_f32", x, y, M, K, T);
+        if (bound_bytes(W) < uint64_t(M) * K * 4) throw std::invalid_argument("gemv_f32: weight binding smaller than M*K floats");
         PcGemv pc{M, K, accumulate ? 1u : 0u};
         auto g = grid_2d(M, ctx_->info().max_wg_count[0]);
-        b.dispatch(pipeline(Kernel::gemv_f32), {W, x, y}, &pc, g.first, g.second);
+        b.dispatch(pipeline(Kernel::gemv_f32), {W, x, y}, &pc, g.first, g.second, T);
     }
     // y[M] (+)= dequant_q4_0(Wq)[M, K] x[K]   (K % 32 == 0)
     void gemv_q4_0(VkBatch& b, BufView Wq, BufView x, BufView y, uint32_t M, uint32_t K, bool accumulate = false) const {
@@ -273,23 +312,54 @@ public:
     // y[M] (+)= dequant(W)[M, K] x[K] straight from a native GGUF Q4_0 (18 B) or Q4_1 (20 B) tensor
     // (K % 32 == 0). The bound range of W must cover pad4(gguf_q4_bytes(fmt, M, K)) bytes.
     void gemv_gguf_q4(VkBatch& b, GgufQ4 fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
-                      bool accumulate = false) const {
-        if (K % kQ4Block) throw std::invalid_argument("gemv_gguf_q4: K must be a multiple of 32");
-        if (!W.buf) throw std::invalid_argument("gemv_gguf_q4: null weight buffer");
-        const uint64_t need = pad4(gguf_q4_bytes(fmt, M, K));
-        const uint64_t have = W.range != VK_WHOLE_SIZE ? W.range : W.buf->size() - std::min(W.offset, W.buf->size());
-        if (have < need) throw std::invalid_argument("gemv_gguf_q4: weight binding smaller than the padded GGUF tensor");
+                      bool accumulate = false, uint32_t T = 1) const {
+        gemv_gguf(b, fmt == GgufQ4::Q4_0 ? GgufFmt::Q4_0 : GgufFmt::Q4_1, W, x, y, M, K, accumulate, T);
+    }
+    // y[t, M] (+)= dequant(W)[M, K] x[t, K] for t < T, W the raw GGUF tensor (any GgufFmt) bound as-is;
+    // K % block_elems == 0 (32, or 256 for Q4_K / Q6_K). The bound range of W must cover
+    // pad4(gguf_fmt_bytes(fmt, M, K)) bytes. T rides on the dispatch z dimension (T <= maxWorkGroupCount.z).
+    void gemv_gguf(VkBatch& b, GgufFmt fmt, BufView W, BufView x, BufView y, uint32_t M, uint32_t K,
+                   bool accumulate = false, uint32_t T = 1) const {
+        const std::string nm = std::string("gemv_") + gguf_fmt_name(fmt) + "_gguf";
+        if (K % gguf_fmt_block_elems(fmt))
+            throw std::invalid_argument(nm + ": K must be a multiple of " + std::to_string(gguf_fmt_block_elems(fmt)));
+        if (!W.buf) throw std::invalid_argument(nm + ": null weight buffer");
+        if (bound_bytes(W) < pad4(gguf_fmt_bytes(fmt, M, K)))
+            throw std::invalid_argument(nm + ": weight binding smaller than the padded GGUF tensor");
+        check_tokens(nm.c_str(), x, y, M, K, T);
         PcGemv pc{M, K, accumulate ? 1u : 0u};
         const uint32_t R = spirv::kQ4_0RowsPerGroup;
         auto g = grid_2d((uint64_t(M) + R - 1) / R, ctx_->info().max_wg_count[0]);
-        b.dispatch(pipeline(fmt == GgufQ4::Q4_0 ? Kernel::gemv_q4_0_gguf : Kernel::gemv_q4_1_gguf), {W, x, y}, &pc,
-                   g.first, g.second);
+        b.dispatch(pipeline(kernel_of(fmt)), {W, x, y}, &pc, g.first, g.second, T);
     }
-    void gemv_q4_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false) const {
-        gemv_gguf_q4(b, GgufQ4::Q4_0, W, x, y, M, K, acc);
+    void gemv_q4_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q4_0, W, x, y, M, K, acc, T);
     }
-    void gemv_q4_1_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false) const {
-        gemv_gguf_q4(b, GgufQ4::Q4_1, W, x, y, M, K, acc);
+    void gemv_q4_1_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q4_1, W, x, y, M, K, acc, T);
+    }
+    void gemv_q8_0_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q8_0, W, x, y, M, K, acc, T);
+    }
+    void gemv_q4_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q4_K, W, x, y, M, K, acc, T);
+    }
+    void gemv_q6_k_gguf(VkBatch& b, BufView W, BufView x, BufView y, uint32_t M, uint32_t K, bool acc = false,
+                        uint32_t T = 1) const {
+        gemv_gguf(b, GgufFmt::Q6_K, W, x, y, M, K, acc, T);
+    }
+    static Kernel kernel_of(GgufFmt f) {
+        switch (f) {
+            case GgufFmt::Q4_0: return Kernel::gemv_q4_0_gguf;
+            case GgufFmt::Q4_1: return Kernel::gemv_q4_1_gguf;
+            case GgufFmt::Q8_0: return Kernel::gemv_q8_0_gguf;
+            case GgufFmt::Q4_K: return Kernel::gemv_q4_k_gguf;
+            default: return Kernel::gemv_q6_k_gguf;
+        }
     }
     // y[r, :] = softmax(x[r, :])
     void softmax(VkBatch& b, BufView x, BufView y, uint32_t rows, uint32_t ncols) const {
@@ -338,6 +408,14 @@ private:
         Kernel k;
         uint32_t bytes;
     };
+    // T tokens: x[T, K] and y[T, M] must be bound in full; T rides on the z grid dimension.
+    void check_tokens(const std::string& nm, const BufView& x, const BufView& y, uint32_t M, uint32_t K, uint32_t T) const {
+        if (T == 0) throw std::invalid_argument(nm + ": T must be >= 1");
+        if (T > ctx_->info().max_wg_count[2])
+            throw std::invalid_argument(nm + ": T exceeds maxComputeWorkGroupCount[2]; split the batch");
+        if (bound_bytes(x) < uint64_t(T) * K * 4) throw std::invalid_argument(nm + ": x binding smaller than T*K floats");
+        if (bound_bytes(y) < uint64_t(T) * M * 4) throw std::invalid_argument(nm + ": y binding smaller than T*M floats");
+    }
     VkContext* ctx_;
     std::array<std::unique_ptr<VkComputePipeline>, static_cast<size_t>(Kernel::count)> pipes_;
     mutable std::mutex rope_mu_;  // guards rope_freqs_ (lazily filled from const methods)
