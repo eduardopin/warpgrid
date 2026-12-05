@@ -36,6 +36,7 @@
 #include "model_family.hpp"
 #include "prefix_cache.hpp"
 #include "sampling.hpp"
+#include "ssd_prefix_cache.hpp"
 #include "tokenizer.hpp"
 #ifdef WARPGRID_VULKAN
 #include "vulkan/vk_gguf_backend.hpp"
@@ -215,6 +216,15 @@ struct GenericConfig {
     // Sliding-window attention (<arch>.attention.sliding_window, e.g. Mistral): a query at position p attends
     // to keys [max(0, p + 1 - window), p]. 0 = full causal attention.
     int sliding_window_size = 0;
+    // Routed MoE parameters (Qwen3-MoE, Qwen2-MoE, Mixtral, ...). expert_count == 0 for dense models.
+    int expert_count = 0;
+    int expert_used_count = 0;
+    int expert_ffn_length = 0;
+    int shared_expert_ffn_length = 0;
+    int leading_dense_blocks = 0;
+    int expert_gating_func = 1; // 1 = softmax (default), 2 = sigmoid
+    bool expert_weights_norm = false;
+    float expert_weights_scale = 1.0f;
     // Fields read by OpenAIServer (inert for this engine)
     int rel_extent = 0;
     float final_logit_softcapping = 0.0f;
@@ -232,6 +242,12 @@ struct GgufMatrix {
 struct GenericLayer {
     std::vector<float> attn_norm, ffn_norm, q_norm, k_norm, bq, bk, bv;
     GgufMatrix wq, wk, wv, wo, w_gate, w_up, w_down;
+    // Routed MoE layer weights (active when is_moe == true)
+    bool is_moe = false;
+    GgufMatrix ffn_gate_inp; // [D, expert_count] router projection
+    std::vector<float> ffn_gate_inp_b, ffn_exp_probs_b;
+    std::vector<GgufMatrix> exp_gate, exp_up, exp_down; // [expert_count]
+    GgufMatrix sh_gate, sh_up, sh_down, sh_gate_inp;    // optional shared expert + optional sigmoid gate
 };
 
 // Llama-3 RoPE frequency scaling (Meta's apply_scaling / HF rope_type "llama3"): high-frequency pairs
@@ -445,6 +461,13 @@ public:
     double vulkan_budget_gb = 0;  // > 0: weight budget on the device; 0 = automatic (vk_gguf_backend.hpp)
     double ram_budget_gb = 0;     // > 0: host RAM envelope (--ram-budget); 0 = 70% of MemAvailable
     double kv_budget_gb = 0;      // > 0: explicit KV pool cap (--kv-budget-gb)
+    // Persistent NVMe prefix cache (--ssd-cache <dir> [--ssd-cache-gb N])
+    std::string ssd_cache_dir;
+    double ssd_cache_gb = 8.0;
+    // Lossless speculative decoding: either a smaller GGUF draft model (--draft-model) or zero-RAM
+    // prompt-lookup N-gram drafting (--spec-ngram). draft_k is clamped to [0, 7].
+    std::string draft_model_path;
+    bool spec_ngram = false;
 
     // Weights
     GgufMatrix tok_embd, output;
@@ -553,24 +576,65 @@ public:
         }
 
         pool_.resize(n_threads);
+        slot_history_.assign((size_t)max_slots, {});
+        draft_pos_.assign((size_t)max_slots, 0);
+
+        // Persistent NVMe prefix cache (optional --ssd-cache)
+        if (!ssd_cache_dir.empty()) {
+            ssd_store_.init(ssd_cache_dir, compute_model_fingerprint(), ssd_cache_gb);
+            if (ssd_store_.enabled() && !quiet) {
+                fprintf(stderr, "[generic-ssd] Persistent NVMe prefix cache ON: dir=%s quota=%.1f GB fp=%016llx\n",
+                        ssd_cache_dir.c_str(), ssd_cache_gb, (unsigned long long)ssd_store_.model_fingerprint());
+            }
+        } else {
+            ssd_store_ = SsdPrefixCacheStore{};
+        }
+
+        // Lossless speculative decoding: optional smaller GGUF draft model or zero-RAM N-gram prompt lookup.
+        draft_model_.reset();
+        if (!draft_model_path.empty()) {
+            auto dm = std::make_unique<GenericTransformerModel>();
+            dm->kv_type = kv_type;
+            dm->n_threads = n_threads;
+            dm->q8_activations = q8_activations;
+            dm->quiet = true;
+            dm->load(draft_model_path, max_seq_len, max_batch_tokens, max_slots);
+            if (dm->cfg.n_vocab_tokens < cfg.n_vocab_tokens && !quiet) {
+                fprintf(stderr, "[generic-spec] warning: draft vocab (%d) < target vocab (%d)\n",
+                        dm->cfg.n_vocab_tokens, cfg.n_vocab_tokens);
+            }
+            draft_model_ = std::move(dm);
+            if (draft_k <= 0) draft_k = 5;
+        } else if (spec_ngram) {
+            if (draft_k <= 0) draft_k = 5;
+        }
+        if (draft_k > 7) draft_k = 7;
+        if (draft_k < 0) draft_k = 0;
+
         if (!quiet) {
             fprintf(stderr,
-                    "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s\n",
+                    "[generic] %s (%s, arch=%s): D=%d L=%d heads=%d/%d hd=%d ffn=%d vocab=%d rope=%s theta=%.0f%s%s%s%s%s\n",
                     cfg.name.c_str(), model_family_name(cfg.family), cfg.arch.c_str(), cfg.hidden_size, cfg.num_layers,
                     cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, cfg.intermediate_size, cfg.vocab_size,
                     cfg.rope_neox ? "neox" : "norm", cfg.rope_theta, cfg.qkv_bias ? " +qkv_bias" : "",
                     cfg.qk_norm ? " +qk_norm" : "", cfg.tied_embeddings ? " +tied_head" : "",
-                    cfg.no_rope_layer_step > 0 ? (" +nope/" + std::to_string(cfg.no_rope_layer_step)).c_str() : "");
+                    cfg.no_rope_layer_step > 0 ? (" +nope/" + std::to_string(cfg.no_rope_layer_step)).c_str() : "",
+                    cfg.expert_count > 0 ? (" +moe(" + std::to_string(cfg.expert_used_count) + "/" +
+                                            std::to_string(cfg.expert_count) + ")").c_str()
+                                         : "");
             fprintf(stderr, "[generic] weights %s (%.2f GB mmap), KV %s %.1f KB/token (%.2f GB at %d ctx/slot), %d slots, %d threads\n",
                     weight_types_summary().c_str(), (double)gguf.file_size() / 1e9, kv_cache_type_name(kv_type),
                     kv_bytes_per_token() / 1024.0, kv_bytes_per_token() * (double)max_seq_len / 1e9, max_seq_len,
                     max_slots, pool_.size());
-            fprintf(stderr, "[generic] matmul: %s; prefix cache: %d shared KV blocks of %d tokens%s\n",
+            fprintf(stderr, "[generic] matmul: %s; prefix cache: %d shared KV blocks of %d tokens%s%s\n",
                     q8_activations ? (std::string("INT8-activation GEMM (") + gguf::q8_isa_name(gguf::q8_active_isa()) +
                                       ", 4-token tiles)").c_str()
                                    : "fp32 vec_dot",
                     num_kv_blocks, kKvBlockSize,
-                    cfg.sliding_window_size > 0 ? (", sliding window " + std::to_string(cfg.sliding_window_size)).c_str() : "");
+                    cfg.sliding_window_size > 0 ? (", sliding window " + std::to_string(cfg.sliding_window_size)).c_str() : "",
+                    draft_k > 0 ? (draft_model_ ? (", spec: draft-gguf k=" + std::to_string(draft_k))
+                                                : (", spec: ngram-pld k=" + std::to_string(draft_k))).c_str()
+                                : "");
         }
     }
 
@@ -750,7 +814,7 @@ public:
         h_logits_flat.assign(logits_.begin(), logits_.begin() + (size_t)B * cfg.vocab_size);
     }
 
-    // ---- OpenAIServer compatibility hooks (no speculative decoding / vision / SSD prefix cache) ----
+    // ---- OpenAIServer compatibility hooks (SSD prefix cache + lossless speculative decoding) ----
     const char* backend_name() const {
 #ifdef WARPGRID_VULKAN
         if (vk_) return "vulkan";
@@ -764,27 +828,254 @@ public:
         return n + (vk_out_ >= 0);
     }
     bool has_vision() const { return false; }
-    bool ssd_cache_enabled() const { return false; }
+    bool ssd_cache_enabled() const { return ssd_store_.enabled(); }
+    uint64_t ssd_model_fingerprint() const { return ssd_store_.model_fingerprint(); }
     bool supports_ragged_prefill() const { return false; }
-    int max_dspark_slots() const { return 0; }
+    int max_dspark_slots() const { return draft_k > 0 ? max_slots : 0; }
+    bool has_draft_model() const { return draft_model_ != nullptr; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
     template <typename... Args> void prepare_slot_vision(Args&&...) {}
     void set_common_prefix_pages(int) {}
-    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
-    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
-    template <typename... Args> void commit_dspark_context(Args&&...) {}
-    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
-    template <typename... Args> void draft_tokens(Args&&...) { unsupported("draft_tokens"); }
-    template <typename... Args> void draft_tokens_batch(Args&&...) { unsupported("draft_tokens_batch"); }
-    template <typename... Args> void forward_verify_greedy(Args&&...) { unsupported("forward_verify_greedy"); }
-    template <typename... Args> void forward_batch_verify_greedy(Args&&...) { unsupported("forward_batch_verify_greedy"); }
-    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) {
-        unsupported("forward_verify_sampled");
-        return SpecVerifyResult{};
+
+    // Persist published RadixPrefixCache blocks (plus F16 sink rows for INT4 KV) to NVMe SSD.
+    bool export_prefix_to_ssd(int /*slot_id*/, const std::vector<int64_t>& tokens,
+                              int num_blocks, const std::vector<int32_t>& phys_blocks, int snap_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ssd_store_.enabled() || num_blocks <= 0 || snap_id < 0 || snap_id >= num_snapshots) return false;
+        if ((int)phys_blocks.size() < num_blocks || (int)tokens.size() < num_blocks * kKvBlockSize) return false;
+        const size_t blk_b = block_bytes();
+        for (int b = 0; b < num_blocks; ++b) {
+            int32_t pb = phys_blocks[(size_t)b];
+            if (pb < 0 || pb >= num_kv_blocks || !pool_blocks_[(size_t)pb]) return false;
+        }
+        if (sink_tokens_ > 0) {
+            int32_t pb0 = phys_blocks[0];
+            if ((size_t)pb0 >= pool_sinks_.size() || !pool_sinks_[(size_t)pb0]) return false;
+        }
+        SsdKvPayload payload;
+        payload.hdr.num_blocks = (uint32_t)num_blocks;
+        payload.hdr.num_global_visits = (uint32_t)cfg.num_layers;
+        payload.hdr.num_local_visits = (sink_tokens_ > 0) ? 1u : 0u;
+        payload.hdr.kv_dim = (uint32_t)(cfg.num_kv_heads * cfg.head_dim);
+        payload.hdr.num_kv_heads = (uint32_t)cfg.num_kv_heads;
+        payload.hdr.hidden_size = (uint32_t)cfg.hidden_size;
+        payload.hdr.local_cap = (uint32_t)sink_tokens_;
+        payload.hdr.flags = ssd_kv_flags();
+        payload.tokens.assign(tokens.begin(), tokens.begin() + (size_t)num_blocks * kKvBlockSize);
+        payload.global_kv_raw.resize((size_t)num_blocks * blk_b);
+        for (int b = 0; b < num_blocks; ++b) {
+            std::memcpy(payload.global_kv_raw.data() + (size_t)b * blk_b,
+                        pool_blocks_[(size_t)phys_blocks[(size_t)b]].get(), blk_b);
+        }
+        if (sink_tokens_ > 0) {
+            const size_t sk_b = sink_bytes();
+            payload.local_snap_raw.resize(sk_b);
+            std::memcpy(payload.local_snap_raw.data(), pool_sinks_[(size_t)phys_blocks[0]].get(), sk_b);
+        }
+        return ssd_store_.save(std::move(payload));
     }
-    template <typename... Args> void forward_batch_verify_sampled(Args&&...) { unsupported("forward_batch_verify_sampled"); }
-    template <typename... Args> void rollback_conv_states(Args&&...) {}
-    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+
+    // Rehydrate the longest matching prefix from NVMe SSD straight into RadixPrefixCache + pool_blocks_.
+    bool import_prefix_from_ssd(const std::vector<int64_t>& prompt_tokens,
+                                RadixPrefixCache& pcache, PrefixMatch& out_match) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ssd_store_.enabled() || num_snapshots <= 0) return false;
+        SsdKvPayload payload;
+        if (!ssd_store_.load_longest_match(prompt_tokens, payload)) return false;
+
+        const int num_blocks = (int)payload.hdr.num_blocks;
+        const size_t blk_b = block_bytes();
+        const size_t sk_b = sink_tokens_ > 0 ? sink_bytes() : 0;
+        if (num_blocks <= 0 ||
+            payload.hdr.flags != ssd_kv_flags() ||
+            payload.hdr.num_global_visits != (uint32_t)cfg.num_layers ||
+            payload.hdr.num_local_visits != ((sink_tokens_ > 0) ? 1u : 0u) ||
+            payload.hdr.kv_dim != (uint32_t)(cfg.num_kv_heads * cfg.head_dim) ||
+            payload.hdr.num_kv_heads != (uint32_t)cfg.num_kv_heads ||
+            payload.hdr.hidden_size != (uint32_t)cfg.hidden_size ||
+            payload.hdr.local_cap != (uint32_t)sink_tokens_ ||
+            payload.global_kv_raw.size() != (size_t)num_blocks * blk_b ||
+            payload.local_snap_raw.size() != sk_b) {
+            return false;
+        }
+        std::vector<int32_t> blocks;
+        blocks.reserve((size_t)num_blocks);
+        for (int b = 0; b < num_blocks; ++b) {
+            int32_t blk = pcache.alloc_block();
+            if (blk < 0) {
+                pcache.release_slot_blocks(blocks);
+                return false;
+            }
+            blocks.push_back(blk);
+        }
+        int32_t sid = pcache.alloc_snapshot();
+        if (sid < 0) {
+            pcache.release_slot_blocks(blocks);
+            return false;
+        }
+        for (int b = 0; b < num_blocks; ++b) {
+            auto& dst = pool_blocks_[(size_t)blocks[(size_t)b]];
+            if (!dst) dst.reset(new uint8_t[blk_b]);
+            std::memcpy(dst.get(), payload.global_kv_raw.data() + (size_t)b * blk_b, blk_b);
+        }
+        if (sink_tokens_ > 0) {
+            auto& dst_sk = pool_sinks_[(size_t)blocks[0]];
+            if (!dst_sk) dst_sk.reset(new uint8_t[sk_b]);
+            std::memcpy(dst_sk.get(), payload.local_snap_raw.data(), sk_b);
+        }
+        pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
+        pcache.release_slot_blocks(blocks);
+        out_match = pcache.acquire_prefix(prompt_tokens);
+        if (!quiet && out_match.hit_tokens > 0) {
+            fprintf(stderr, "[generic-ssd] Rehydrated %d cached prefix tokens (%d blocks) from NVMe SSD\n",
+                    out_match.hit_tokens, num_blocks);
+        }
+        return out_match.hit_tokens > 0;
+    }
+
+    // ---- Lossless Speculative Decoding (N-gram Prompt Lookup or Draft GGUF Model) ----
+    // Seed per-slot token history (e.g. after prefix-cache hit) so N-gram / draft model stay synced.
+    void seed_slot_history(int slot_id, const int32_t* tokens, int n) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slot_history_.size() || n < 0) return;
+        slot_history_[(size_t)slot_id].assign(tokens, tokens + n);
+        draft_pos_[(size_t)slot_id] = 0;
+    }
+
+    void commit_dspark_context(int n_tokens, int start_pos, int slot_id = 0, int /*aux_off*/ = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id < 0 || slot_id >= (int)slot_history_.size()) return;
+        const int end_pos = std::max(0, start_pos + n_tokens);
+        if ((int)slot_history_[(size_t)slot_id].size() > end_pos) {
+            slot_history_[(size_t)slot_id].resize((size_t)end_pos);
+        }
+        if (draft_pos_[(size_t)slot_id] > end_pos) draft_pos_[(size_t)slot_id] = end_pos;
+    }
+
+    void commit_dspark_context_batch(const int32_t* counts, const int32_t* starts, const int32_t* slots,
+                                     const int32_t* /*aux_offs*/, int B) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int b = 0; b < B; ++b) {
+            int sid = slots[b];
+            if (sid < 0 || sid >= (int)slot_history_.size()) continue;
+            const int end_pos = std::max(0, starts[b] + counts[b]);
+            if ((int)slot_history_[(size_t)sid].size() > end_pos) {
+                slot_history_[(size_t)sid].resize((size_t)end_pos);
+            }
+            if (draft_pos_[(size_t)sid] > end_pos) draft_pos_[(size_t)sid] = end_pos;
+        }
+    }
+
+    // Returns actual number of speculative draft tokens proposed (0..k). For N-gram PLD, returns 0 on miss so
+    // callers can run a single 1-token decode step with zero speculative overhead; draft_tokens() fills all k.
+    int try_draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id);
+    }
+
+    void draft_tokens(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id = 0,
+                      const void* /*sel_params*/ = nullptr, void* /*out_q_dists*/ = nullptr) {
+        std::lock_guard<std::mutex> lk(mu_);
+        (void)draft_tokens_unlocked(anchor_tok, pos, k, out_drafts, slot_id);
+    }
+
+    void draft_tokens_batch(const int32_t* anchors, const int32_t* positions, const int32_t* slots,
+                            int B, int k, int32_t* out_drafts_flat,
+                            const void* /*sel_params*/ = nullptr, void* /*out_q_dists*/ = nullptr) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int b = 0; b < B; ++b) {
+            draft_tokens_unlocked(anchors[b], positions[b], k, out_drafts_flat + (size_t)b * k, slots[b]);
+        }
+    }
+
+    void forward_verify_greedy(const int32_t* h_tokens, int T, int start_pos, int32_t* h_out_tokens, int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
+        std::vector<int> rows((size_t)T);
+        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
+        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
+        for (int t = 0; t < T; ++t) {
+            h_out_tokens[t] = argmax_row(logits_.data() + (size_t)t * cfg.vocab_size);
+        }
+    }
+
+    SpecVerifyResult forward_verify_sampled(
+        const int32_t* h_tokens, int T, int start_pos,
+        float temp, float top_p, std::mt19937& rng,
+        const ThinkingBudgetTracker* think_tracker = nullptr,
+        int top_k = 0,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* draft_dists = nullptr,
+        float min_p = 0.0f,
+        const DryRepetitionTracker* dry_tracker = nullptr,
+        int slot_id = 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<int32_t> slots((size_t)T, slot_id), pos((size_t)T);
+        std::vector<int> rows((size_t)T);
+        for (int t = 0; t < T; ++t) { pos[(size_t)t] = start_pos + t; rows[(size_t)t] = t; }
+        forward_core(h_tokens, slots.data(), pos.data(), T, rows.data(), T);
+        return speculative_verify_sequence(
+            logits_.data(), T - 1, cfg.n_vocab_tokens, h_tokens + 1,
+            temp, top_p, rng, cfg.final_logit_softcapping,
+            draft_dists, think_tracker, top_k, min_p, dry_tracker);
+    }
+
+    void forward_batch_verify_greedy(const int32_t* h_tokens_flat, const int32_t* h_slots,
+                                     const int32_t* h_positions, int B, int L, int32_t* h_out_flat) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int total = B * L;
+        std::vector<int32_t> slots((size_t)total), pos((size_t)total);
+        std::vector<int> rows((size_t)total);
+        for (int b = 0; b < B; ++b) {
+            for (int j = 0; j < L; ++j) {
+                int idx = b * L + j;
+                slots[(size_t)idx] = h_slots[b];
+                pos[(size_t)idx] = h_positions[b] + j;
+                rows[(size_t)idx] = idx;
+            }
+        }
+        forward_core(h_tokens_flat, slots.data(), pos.data(), total, rows.data(), total);
+        for (int i = 0; i < total; ++i) {
+            h_out_flat[i] = argmax_row(logits_.data() + (size_t)i * cfg.vocab_size);
+        }
+    }
+
+    void forward_batch_verify_sampled(
+        const int32_t* h_tokens_flat, const int32_t* h_slots, const int32_t* h_positions,
+        int B, int L,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* thinks, SpecVerifyResult* out_results,
+        const int* top_ks = nullptr,
+        const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists = nullptr,
+        const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* drys = nullptr) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const int total = B * L;
+        std::vector<int32_t> slots((size_t)total), pos((size_t)total);
+        std::vector<int> rows((size_t)total);
+        for (int b = 0; b < B; ++b) {
+            for (int j = 0; j < L; ++j) {
+                int idx = b * L + j;
+                slots[(size_t)idx] = h_slots[b];
+                pos[(size_t)idx] = h_positions[b] + j;
+                rows[(size_t)idx] = idx;
+            }
+        }
+        forward_core(h_tokens_flat, slots.data(), pos.data(), total, rows.data(), total);
+        for (int b = 0; b < B; ++b) {
+            const float* bl = logits_.data() + (size_t)b * L * cfg.vocab_size;
+            out_results[b] = speculative_verify_sequence(
+                bl, L - 1, cfg.n_vocab_tokens, h_tokens_flat + (size_t)b * L + 1,
+                temps[b], top_ps[b], *rngs[b], cfg.final_logit_softcapping,
+                draft_dists ? draft_dists[b] : nullptr,
+                thinks ? thinks[b] : nullptr,
+                top_ks ? top_ks[b] : 0,
+                min_ps ? min_ps[b] : 0.0f,
+                drys ? drys[b] : nullptr);
+        }
+    }
+
+    void rollback_conv_states(int /*emitted*/, int /*slot_id*/ = 0) {}
+    void rollback_conv_states_batch(const int32_t* /*lens*/, const int32_t* /*slots*/, int /*B*/) {}
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) { unsupported("forward_ragged_prefill_greedy"); }
     void reset_profile() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -824,6 +1115,10 @@ private:
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
+    SsdPrefixCacheStore ssd_store_;
+    std::unique_ptr<GenericTransformerModel> draft_model_;
+    std::vector<std::vector<int32_t>> slot_history_; // per-slot token history for N-gram PLD & draft model sync
+    std::vector<int> draft_pos_;                     // draft_model_ KV cursor per slot
     gguf::Q8ActBuffer actq_, actq_tmp_;                   // quantized activations (shared input / per-call)
     uint32_t k_row_type_ = gguf::GGML_F16;
     uint32_t v_row_type_ = gguf::GGML_F16;
@@ -840,7 +1135,121 @@ private:
     std::vector<std::vector<float>> thr_ml_;     // per-thread running max / sum
 
     [[noreturn]] static void unsupported(const char* what) {
-        throw std::runtime_error(std::string("GenericTransformerModel: ") + what + " is not supported (no speculative decoding)");
+        throw std::runtime_error(std::string("GenericTransformerModel: ") + what + " is not supported");
+    }
+
+    uint32_t ssd_kv_flags() const {
+        // Distinct generic-engine flag namespace (bit 8) + exact KvCacheType so generic and Inkling entries never collide.
+        return (1u << 8) | static_cast<uint32_t>(kv_type);
+    }
+
+    uint64_t compute_model_fingerprint() const {
+        Sha256Hasher h;
+        auto add_str = [&](const std::string& s) {
+            uint64_t len = (uint64_t)s.size();
+            h.update(&len, sizeof(len));
+            if (len) h.update(s.data(), (size_t)len);
+        };
+        auto add_u64 = [&](uint64_t v) { h.update(&v, sizeof(v)); };
+        add_str("warpgrid-generic-gguf-v1");
+        add_str(cfg.arch);
+        add_str(cfg.name);
+        add_u64((uint64_t)cfg.hidden_size);
+        add_u64((uint64_t)cfg.num_layers);
+        add_u64((uint64_t)cfg.num_heads);
+        add_u64((uint64_t)cfg.num_kv_heads);
+        add_u64((uint64_t)cfg.head_dim);
+        add_u64((uint64_t)cfg.intermediate_size);
+        add_u64((uint64_t)cfg.vocab_size);
+        add_u64((uint64_t)cfg.rope_dim);
+        add_u64((uint64_t)cfg.rope_neox);
+        add_u64((uint64_t)cfg.no_rope_layer_step);
+        add_u64((uint64_t)cfg.sliding_window_size);
+        add_u64((uint64_t)cfg.expert_count);
+        add_u64((uint64_t)cfg.expert_used_count);
+        uint32_t theta_bits = 0;
+        std::memcpy(&theta_bits, &cfg.rope_theta, 4);
+        add_u64(theta_bits);
+        add_str(cfg.rope_scaling_type);
+        uint32_t rsf_bits = 0;
+        std::memcpy(&rsf_bits, &cfg.rope_scaling_factor, 4);
+        add_u64(rsf_bits);
+        add_u64((uint64_t)ssd_kv_flags());
+        add_u64((uint64_t)k_row_type_);
+        add_u64((uint64_t)v_row_type_);
+        add_u64((uint64_t)sink_tokens_);
+        add_u64((uint64_t)gguf.file_size());
+        // Include tensor layout + first 16 bytes of each tensor's weights to distinguish distinct checkpoints/quants.
+        for (const auto& t : gguf.tensors()) {
+            add_str(t.name);
+            add_u64((uint64_t)t.type);
+            add_u64((uint64_t)t.nbytes);
+            if (t.data && t.nbytes > 0) h.update(t.data, std::min<size_t>(t.nbytes, 16));
+        }
+        return h.finalize_u64();
+    }
+
+    int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id) {
+        if (k <= 0) return 0;
+        const int32_t safe_tok = (anchor_tok >= 0 && anchor_tok < cfg.n_vocab_tokens) ? anchor_tok : 0;
+        for (int j = 0; j < k; ++j) out_drafts[j] = safe_tok;
+        if (slot_id < 0 || slot_id >= (int)slot_history_.size()) return 0;
+        auto& hist = slot_history_[(size_t)slot_id];
+        if ((int)hist.size() > pos) hist.resize((size_t)pos);
+
+        if (draft_model_) {
+            // Sync draft model KV up to `pos` using recorded slot_history_, then generate k draft tokens.
+            int& dp = draft_pos_[(size_t)slot_id];
+            if (dp > pos) {
+                draft_model_->reset_cache(slot_id);
+                dp = 0;
+            }
+            if (dp < pos && (int)hist.size() >= pos) {
+                int cur = dp;
+                while (cur < pos) {
+                    int chunk = std::min(draft_model_->max_batch_tokens, pos - cur);
+                    draft_model_->forward_and_greedy(hist.data() + cur, chunk, cur, slot_id);
+                    cur += chunk;
+                }
+                dp = pos;
+            }
+            int32_t cur_tok = safe_tok;
+            int cur_pos = pos;
+            int produced = 0;
+            for (int j = 0; j < k && cur_pos < draft_model_->max_seq_len; ++j) {
+                if (cur_tok >= draft_model_->tok_embd.N) cur_tok = 0;
+                int32_t nxt = draft_model_->forward_and_greedy(&cur_tok, 1, cur_pos++, slot_id);
+                if (nxt < 0 || nxt >= cfg.n_vocab_tokens) nxt = safe_tok;
+                out_drafts[j] = nxt;
+                cur_tok = nxt;
+                ++produced;
+            }
+            dp = pos; // will advance on next call once accepted tokens land in slot_history_
+            return produced;
+        }
+
+        // Zero-RAM Prompt-Lookup / N-gram drafting: search backward for longest matching suffix (n = 4, 3, 2)
+        // ending with `anchor_tok` at position `pos` inside slot_history_[0..pos-1]. Returns 0 on miss.
+        const int hlen = (int)hist.size();
+        if (hlen < 3) return 0;
+        for (int n = 4; n >= 2; --n) {
+            if (hlen < n) continue;
+            for (int start = hlen - n; start >= 0; --start) {
+                if (start + n >= hlen) continue;
+                if (hist[(size_t)(start + n - 1)] != anchor_tok) continue;
+                bool ok = true;
+                for (int m = 0; m < n - 1; ++m) {
+                    if (hist[(size_t)(start + m)] != hist[(size_t)(hlen - (n - 1) + m)]) { ok = false; break; }
+                }
+                if (ok) {
+                    int avail = std::min(k, hlen - (start + n));
+                    for (int j = 0; j < avail; ++j) out_drafts[j] = hist[(size_t)(start + n + j)];
+                    for (int j = avail; j < k; ++j) out_drafts[j] = hist[(size_t)(hlen - 1)];
+                    return avail;
+                }
+            }
+        }
+        return 0;
     }
 
     // ---- config / weights ----
@@ -855,9 +1264,27 @@ private:
         cfg.num_heads = (int)g.arch_int("attention.head_count", 0);
         cfg.num_kv_heads = (int)g.arch_int("attention.head_count_kv", cfg.num_heads);
         cfg.intermediate_size = (int)g.arch_int("feed_forward_length", 0);
+        cfg.expert_count = (int)g.arch_int("expert_count", 0);
+        cfg.expert_used_count = (int)g.arch_int("expert_used_count", 0);
+        cfg.expert_ffn_length = (int)g.arch_int("expert_feed_forward_length", cfg.intermediate_size);
+        cfg.shared_expert_ffn_length = (int)g.arch_int("expert_shared_feed_forward_length", 0);
+        cfg.leading_dense_blocks = (int)g.arch_int("leading_dense_block_count", 0);
+        cfg.expert_gating_func = (int)g.arch_int("expert_gating_func", 1);
+        const bool default_norm_topk = (cfg.arch == "qwen3moe" || cfg.arch == "qwen3_moe" ||
+                                        cfg.arch == "qwen2moe" || cfg.arch == "qwen2_moe" ||
+                                        cfg.arch == "mixtral" || cfg.arch == "llama");
+        cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
+        cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
+        if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
         if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
             cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
             throw std::runtime_error("gguf: missing/invalid hyper-parameters for arch '" + cfg.arch + "'");
+        }
+        if (cfg.expert_count > 0 && (cfg.expert_used_count <= 0 || cfg.expert_used_count > cfg.expert_count ||
+                                     cfg.expert_ffn_length <= 0)) {
+            throw std::runtime_error("gguf: invalid MoE hyper-parameters (experts=" + std::to_string(cfg.expert_count) +
+                                     ", topk=" + std::to_string(cfg.expert_used_count) +
+                                     ", ffn=" + std::to_string(cfg.expert_ffn_length) + ")");
         }
         cfg.head_dim = (int)g.arch_int("attention.key_length", cfg.hidden_size / cfg.num_heads);
         int vdim = (int)g.arch_int("attention.value_length", cfg.head_dim);
@@ -934,6 +1361,34 @@ private:
         return out;
     }
 
+    // Slice a 3D packed GGUF expert tensor [K, N, E] into E independent 2D GgufMatrix views, or load split
+    // per-expert tensors `<prefix>.<e>.weight` as fallback.
+    std::vector<GgufMatrix> load_experts_3d(const std::string& packed_name, const std::string& split_prefix,
+                                            int64_t K, int64_t N, int E) const {
+        std::vector<GgufMatrix> out((size_t)E);
+        if (const gguf::GgufTensor* t = gguf.tensor(packed_name)) {
+            if (!gguf::type_supported_compute(t->type)) {
+                throw std::runtime_error("gguf: tensor " + packed_name + " has unsupported type " +
+                                         gguf::type_traits(t->type).name);
+            }
+            if (t->ne[0] != K || t->ne[1] != N || t->ne[2] != E || t->ne[3] != 1) {
+                throw std::runtime_error("gguf: tensor " + packed_name + " has shape [" + std::to_string(t->ne[0]) + "," +
+                                         std::to_string(t->ne[1]) + "," + std::to_string(t->ne[2]) + "], expected [" +
+                                         std::to_string(K) + "," + std::to_string(N) + "," + std::to_string(E) + "]");
+            }
+            const size_t rb = t->row_size();
+            const size_t exp_bytes = (size_t)N * rb;
+            for (int e = 0; e < E; ++e) {
+                out[(size_t)e] = GgufMatrix{t->type, t->data + (size_t)e * exp_bytes, K, N, rb};
+            }
+            return out;
+        }
+        for (int e = 0; e < E; ++e) {
+            out[(size_t)e] = mat(split_prefix + "." + std::to_string(e) + ".weight", K, N);
+        }
+        return out;
+    }
+
     void load_weights() {
         const int D = cfg.hidden_size, I = cfg.intermediate_size, hd = cfg.head_dim;
         const int qd = cfg.num_heads * hd, kvd = cfg.num_kv_heads * hd;
@@ -966,9 +1421,29 @@ private:
             L.bv = vec(p + "attn_v.bias", kvd, false);
             L.q_norm = vec(p + "attn_q_norm.weight", hd, false);
             L.k_norm = vec(p + "attn_k_norm.weight", hd, false);
-            L.w_gate = mat(p + "ffn_gate.weight", D, I);
-            L.w_up = mat(p + "ffn_up.weight", D, I);
-            L.w_down = mat(p + "ffn_down.weight", I, D);
+            const bool layer_is_moe = cfg.expert_count > 0 && l >= cfg.leading_dense_blocks &&
+                                      gguf.tensor(p + "ffn_gate_inp.weight") != nullptr;
+            L.is_moe = layer_is_moe;
+            if (layer_is_moe) {
+                const int E = cfg.expert_count, Ie = cfg.expert_ffn_length;
+                L.ffn_gate_inp = mat(p + "ffn_gate_inp.weight", D, E);
+                L.ffn_gate_inp_b = vec(p + "ffn_gate_inp.bias", E, false);
+                L.ffn_exp_probs_b = vec(p + "exp_probs_b.bias", E, false);
+                L.exp_gate = load_experts_3d(p + "ffn_gate_exps.weight", p + "ffn_gate", D, Ie, E);
+                L.exp_up = load_experts_3d(p + "ffn_up_exps.weight", p + "ffn_up", D, Ie, E);
+                L.exp_down = load_experts_3d(p + "ffn_down_exps.weight", p + "ffn_down", Ie, D, E);
+                if (const gguf::GgufTensor* shg = gguf.tensor(p + "ffn_gate_shexp.weight")) {
+                    const int64_t Ish = shg->ne[1];
+                    L.sh_gate = mat(p + "ffn_gate_shexp.weight", D, Ish);
+                    L.sh_up = mat(p + "ffn_up_shexp.weight", D, Ish);
+                    L.sh_down = mat(p + "ffn_down_shexp.weight", Ish, D);
+                    L.sh_gate_inp = mat(p + "ffn_gate_inp_shexp.weight", D, 1, false);
+                }
+            } else {
+                L.w_gate = mat(p + "ffn_gate.weight", D, I);
+                L.w_up = mat(p + "ffn_up.weight", D, I);
+                L.w_down = mat(p + "ffn_down.weight", I, D);
+            }
             if (l == 0) {
                 cfg.qkv_bias = !L.bq.empty();
                 cfg.qk_norm = !L.q_norm.empty();
@@ -979,7 +1454,16 @@ private:
     std::string weight_types_summary() const {
         int counts[64] = {};
         auto add = [&](const GgufMatrix& m) { if (m.data && m.type < 64) ++counts[m.type]; };
-        for (const auto& L : layers) { add(L.wq); add(L.wk); add(L.wv); add(L.wo); add(L.w_gate); add(L.w_up); add(L.w_down); }
+        for (const auto& L : layers) {
+            add(L.wq); add(L.wk); add(L.wv); add(L.wo);
+            if (L.is_moe) {
+                add(L.ffn_gate_inp);
+                if (!L.exp_gate.empty()) { add(L.exp_gate[0]); add(L.exp_up[0]); add(L.exp_down[0]); }
+                add(L.sh_gate);
+            } else {
+                add(L.w_gate); add(L.w_up); add(L.w_down);
+            }
+        }
         std::string s;
         for (int t = 0; t < 64; ++t) {
             if (!counts[t]) continue;
@@ -1001,6 +1485,9 @@ private:
         SlotKv& s = slots_[(size_t)slot_id];
         s.pages.clear();
         s.sink.reset();
+        if (slot_id < (int)slot_history_.size()) slot_history_[(size_t)slot_id].clear();
+        if (slot_id < (int)draft_pos_.size()) draft_pos_[(size_t)slot_id] = 0;
+        if (draft_model_) draft_model_->reset_cache(slot_id);
     }
 
     bool kv_row_present(int slot, int pos) const {
@@ -1389,6 +1876,105 @@ private:
         }
     }
 
+    // ---- routed MoE FFN (x += sum_{k in topK} w_k * Expert_k(xn) [+ SharedExpert(xn)]) ----
+    void forward_moe_ffn(const GenericLayer& L, int T) {
+        const int D = cfg.hidden_size, E = cfg.expert_count, K = cfg.expert_used_count, Ie = cfg.expert_ffn_length;
+        std::vector<float> router_logits((size_t)T * E);
+        matmul(L.ffn_gate_inp, xn_.data(), T, router_logits.data(), L.ffn_gate_inp_b.empty() ? nullptr : &L.ffn_gate_inp_b);
+
+        // Select top-K experts per token and group tokens by expert for batched matmul.
+        std::vector<std::vector<std::pair<int, float>>> exp_tokens((size_t)E);
+        std::vector<float> probs((size_t)E);
+        std::vector<int> idx((size_t)E);
+        for (int t = 0; t < T; ++t) {
+            const float* rl = router_logits.data() + (size_t)t * E;
+            if (cfg.expert_gating_func == 2) {
+                for (int e = 0; e < E; ++e) probs[(size_t)e] = 1.0f / (1.0f + std::exp(-rl[e]));
+            } else {
+                float mx = rl[0];
+                for (int e = 1; e < E; ++e) mx = std::max(mx, rl[e]);
+                double sum = 0.0;
+                for (int e = 0; e < E; ++e) { probs[(size_t)e] = std::exp(rl[e] - mx); sum += probs[(size_t)e]; }
+                const float inv = sum > 0.0 ? (float)(1.0 / sum) : 0.0f;
+                for (int e = 0; e < E; ++e) probs[(size_t)e] *= inv;
+            }
+            for (int e = 0; e < E; ++e) idx[(size_t)e] = e;
+            auto score_of = [&](int e) {
+                return L.ffn_exp_probs_b.empty() ? probs[(size_t)e] : (probs[(size_t)e] + L.ffn_exp_probs_b[(size_t)e]);
+            };
+            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+                const float sa = score_of(a), sb = score_of(b);
+                return sa != sb ? sa > sb : a < b;
+            });
+            double wsum = 0.0;
+            for (int k = 0; k < K; ++k) wsum += probs[(size_t)idx[(size_t)k]];
+            const float norm = (cfg.expert_weights_norm && wsum > 0.0) ? (float)(1.0 / wsum) : 1.0f;
+            for (int k = 0; k < K; ++k) {
+                int e = idx[(size_t)k];
+                float w = probs[(size_t)e] * norm * cfg.expert_weights_scale;
+                exp_tokens[(size_t)e].push_back({t, w});
+            }
+        }
+
+        std::vector<float> ex_in, ex_g, ex_u, ex_out;
+        for (int e = 0; e < E; ++e) {
+            const auto& list = exp_tokens[(size_t)e];
+            if (list.empty()) continue;
+            const int Te = (int)list.size();
+            ex_in.resize((size_t)Te * D);
+            ex_g.resize((size_t)Te * Ie);
+            ex_u.resize((size_t)Te * Ie);
+            ex_out.resize((size_t)Te * D);
+            for (int i = 0; i < Te; ++i) {
+                std::memcpy(ex_in.data() + (size_t)i * D, xn_.data() + (size_t)list[(size_t)i].first * D, (size_t)D * 4);
+            }
+            const bool q8 = uses_q8(L.exp_gate[(size_t)e]) || uses_q8(L.exp_up[(size_t)e]);
+            if (q8) quantize_act(ex_in.data(), Te, D, actq_);
+            matmul(L.exp_gate[(size_t)e], ex_in.data(), Te, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+            matmul(L.exp_up[(size_t)e], ex_in.data(), Te, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+            for (size_t i = 0; i < (size_t)Te * Ie; ++i) {
+                float gv = ex_g[i];
+                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+            }
+            matmul(L.exp_down[(size_t)e], ex_g.data(), Te, ex_out.data());
+            for (int i = 0; i < Te; ++i) {
+                const int tok_i = list[(size_t)i].first;
+                const float w = list[(size_t)i].second;
+                float* dst = x_.data() + (size_t)tok_i * D;
+                const float* src = ex_out.data() + (size_t)i * D;
+                for (int d = 0; d < D; ++d) dst[d] += w * src[d];
+            }
+        }
+
+        // Optional shared expert (Qwen2-MoE / Qwen3-MoE / DeepSeek style)
+        if (L.sh_gate.data) {
+            const int Ish = (int)L.sh_gate.N;
+            ex_g.resize((size_t)T * Ish);
+            ex_u.resize((size_t)T * Ish);
+            ex_out.resize((size_t)T * D);
+            const bool q8 = uses_q8(L.sh_gate) || uses_q8(L.sh_up);
+            if (q8) quantize_act(xn_.data(), T, D, actq_);
+            matmul(L.sh_gate, xn_.data(), T, ex_g.data(), nullptr, q8 ? &actq_ : nullptr);
+            matmul(L.sh_up, xn_.data(), T, ex_u.data(), nullptr, q8 ? &actq_ : nullptr);
+            for (size_t i = 0; i < (size_t)T * Ish; ++i) {
+                float gv = ex_g[i];
+                ex_g[i] = gv / (1.0f + std::exp(-gv)) * ex_u[i];
+            }
+            matmul(L.sh_down, ex_g.data(), T, ex_out.data());
+            std::vector<float> sh_scale((size_t)T, 1.0f);
+            if (L.sh_gate_inp.data) {
+                matmul(L.sh_gate_inp, xn_.data(), T, sh_scale.data());
+                for (int t = 0; t < T; ++t) sh_scale[(size_t)t] = 1.0f / (1.0f + std::exp(-sh_scale[(size_t)t]));
+            }
+            for (int t = 0; t < T; ++t) {
+                float* dst = x_.data() + (size_t)t * D;
+                const float* src = ex_out.data() + (size_t)t * D;
+                const float sc = sh_scale[(size_t)t];
+                for (int d = 0; d < D; ++d) dst[d] += sc * src[d];
+            }
+        }
+    }
+
     // ---- full forward for T tokens with per-token (slot, pos); logits for the listed rows ----
     void forward_core(const int32_t* toks, const int32_t* slots, const int32_t* pos, int T, const int* logit_rows, int n_logits) {
         if (T <= 0) throw std::runtime_error("GenericTransformerModel: empty forward");
@@ -1404,7 +1990,14 @@ private:
             }
             if (toks[t] < 0 || toks[t] >= tok_embd.N) throw std::runtime_error("GenericTransformerModel: token id out of range");
         }
-        for (int t = 0; t < T; ++t) ensure_pages(slots[t], pos[t]);
+        for (int t = 0; t < T; ++t) {
+            ensure_pages(slots[t], pos[t]);
+            if (draft_k > 0 && slots[t] < (int)slot_history_.size()) {
+                auto& hist = slot_history_[(size_t)slots[t]];
+                if ((int)hist.size() <= pos[t]) hist.resize((size_t)pos[t] + 1, 0);
+                hist[(size_t)pos[t]] = toks[t];
+            }
+        }
 
         x_.resize((size_t)T * D);
         xn_.resize((size_t)T * D);
@@ -1461,19 +2054,21 @@ private:
             for (int t = 0; t < T; ++t)
                 rms_norm_row(x_.data() + (size_t)t * D, L.ffn_norm.data(), xn_.data() + (size_t)t * D, D, cfg.rms_eps);
             auto t3 = clk::now();
-            {
+            if (L.is_moe) {
+                forward_moe_ffn(L, T);
+            } else {
                 const GgufMatrix* W[2] = {&L.w_gate, &L.w_up};
                 const int ids[2] = {vid.gate, vid.up};
                 float* ys[2] = {gate_.data(), up_.data()};
                 const std::vector<float>* bs[2] = {nullptr, nullptr};
                 project_group(2, W, ids, xn_.data(), T, D, ys, bs);
+                for (size_t i = 0; i < (size_t)T * I; ++i) {
+                    float gv = gate_[i];
+                    gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
+                }
+                project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data());
+                for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             }
-            for (size_t i = 0; i < (size_t)T * I; ++i) {
-                float gv = gate_[i];
-                gate_[i] = gv / (1.0f + std::exp(-gv)) * up_[i];
-            }
-            project(L.w_down, vid.down, gate_.data(), T, tmp_d_.data());
-            for (size_t i = 0; i < (size_t)T * D; ++i) x_[i] += tmp_d_[i];
             auto t4 = clk::now();
             if (profile_stages) {
                 prof_.proj_ms += ms(t0, t1) + ms(t2, t3);
