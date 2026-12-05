@@ -60,6 +60,11 @@ struct GenericRunOptions {
     double vulkan_budget_gb = 0.0;    // --vram-budget <GB>
     double ram_budget_gb = 0.0;       // --ram-budget <GB>
     double kv_budget_gb = 0.0;        // --kv-budget-gb <GB>
+    std::string ssd_cache_dir;        // --ssd-cache <dir>
+    double ssd_cache_gb = 8.0;        // --ssd-cache-gb <GB>
+    std::string draft_model_path;     // --draft-model <small.gguf>
+    bool spec_ngram = false;          // --spec-ngram
+    int draft_k = 0;                  // --draft-k <N>
 };
 
 // GGUF / non-Inkling, non-Qwen4 checkpoints: portable multi-threaded CPU engine (GenericTransformerModel).
@@ -72,6 +77,11 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
     model.vulkan_budget_gb = o.vulkan_budget_gb;
     model.ram_budget_gb = o.ram_budget_gb;
     model.kv_budget_gb = o.kv_budget_gb;
+    model.ssd_cache_dir = o.ssd_cache_dir;
+    model.ssd_cache_gb = o.ssd_cache_gb;
+    model.draft_model_path = o.draft_model_path;
+    model.spec_ngram = o.spec_ngram;
+    model.draft_k = o.draft_k;
     model.load(o.model_path, o.max_seq, o.max_chunk, o.max_slots);
 
     ink::Tokenizer tok;
@@ -129,11 +139,56 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
 
         std::vector<int32_t> gen{next_tok};
         int pos = (int)ids.size();
+        int spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
         auto td0 = std::chrono::steady_clock::now();
-        for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
-            if (tok.is_stop_token(next_tok)) break;
-            next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
-            gen.push_back(next_tok);
+        if (model.draft_k > 0) {
+            int32_t drafts[8], verify_in[8], verify_out[8];
+            while ((int)gen.size() < o.bench_tokens && pos < model.max_seq_len) {
+                if (tok.is_stop_token(next_tok)) break;
+                int cur_k = std::min({model.draft_k, o.bench_tokens - (int)gen.size(), model.max_seq_len - pos - 1});
+                if (cur_k <= 0) {
+                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                    gen.push_back(next_tok);
+                    break;
+                }
+                int n_draft = model.try_draft_tokens(next_tok, pos, cur_k, drafts, 0);
+                if (n_draft <= 0) {
+                    next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                    gen.push_back(next_tok);
+                    continue;
+                }
+                verify_in[0] = next_tok;
+                for (int j = 0; j < n_draft; ++j) verify_in[j + 1] = drafts[j];
+                model.forward_verify_greedy(verify_in, n_draft + 1, pos, verify_out, 0);
+                int acc = 0;
+                for (int j = 0; j < n_draft; ++j) {
+                    if (verify_out[j] == drafts[j]) ++acc;
+                    else break;
+                }
+                int emitted = acc + 1;
+                model.commit_dspark_context(emitted, pos, 0);
+                spec_steps += 1;
+                spec_drafted += n_draft;
+                spec_accepted += acc;
+                bool hit_eos = false;
+                for (int j = 0; j < acc; ++j) {
+                    gen.push_back(drafts[j]);
+                    if (tok.is_stop_token(drafts[j])) { hit_eos = true; break; }
+                }
+                if (!hit_eos && (int)gen.size() < o.bench_tokens) {
+                    next_tok = verify_out[acc];
+                    gen.push_back(next_tok);
+                    if (tok.is_stop_token(next_tok)) hit_eos = true;
+                }
+                pos += emitted;
+                if (hit_eos) break;
+            }
+        } else {
+            for (int step = 1; step < o.bench_tokens && pos < model.max_seq_len; ++step) {
+                if (tok.is_stop_token(next_tok)) break;
+                next_tok = model.forward_and_greedy(&next_tok, 1, pos++);
+                gen.push_back(next_tok);
+            }
         }
         auto td1 = std::chrono::steady_clock::now();
         if (o.profile_mode) model.print_profile();
@@ -145,6 +200,13 @@ int run_generic_model(GenericRunOptions o, const ink::ModelFamilyInfo& fam) {
         if (dec_n > 0) {
             printf("Decode : %d tokens in %.3f s (%.2f tok/s, %.2f ms/tok)\n", dec_n, dec_s, dec_n / dec_s,
                    (dec_s * 1000.0) / dec_n);
+        }
+        if (spec_steps > 0) {
+            printf("Spec   : %s k=%d, steps=%d, accept=%d/%d (%.1f%%), mean_a=%.2f tok/step\n",
+                   model.has_draft_model() ? "draft-gguf" : "ngram-pld", model.draft_k,
+                   spec_steps, spec_accepted, spec_drafted,
+                   100.0 * spec_accepted / std::max(1, spec_drafted),
+                   (double)(spec_accepted + spec_steps) / spec_steps);
         }
         printf("KV     : %s, %.1f MB allocated (%.1f KB/token)\n", ink::kv_cache_type_name(model.kv_type),
                model.kv_bytes_allocated() / 1e6, model.kv_bytes_per_token() / 1024.0);
@@ -199,6 +261,8 @@ int main(int argc, char** argv) {
     int bench_tokens = 128;
     int bench_prefill = 0;
     int draft_k = 0;
+    std::string draft_model_path;
+    bool spec_ngram = false;
     std::string draft_vocab_file;
     std::string dflash2_dir;
     std::string dump_imatrix_path;
@@ -237,6 +301,8 @@ int main(int argc, char** argv) {
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc) draft_k = std::stoi(argv[++i]);
+        else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
+        else if (a == "--spec-ngram") spec_ngram = true;
         else if (a == "--draft-vocab-file" && i + 1 < argc) draft_vocab_file = argv[++i];
         else if (a == "--dflash2" && i + 1 < argc) dflash2_dir = argv[++i];
         else if (a == "--dump-imatrix" && i + 1 < argc) dump_imatrix_path = argv[++i];
@@ -309,7 +375,10 @@ int main(int argc, char** argv) {
                     "  --bench [--bench-tokens N] [--bench-prefill N] [--profile]\n"
                     "  --vulkan               GGUF engine: offload projections to a Vulkan GPU (make NO_CUDA=1 VULKAN=1)\n"
                     "  --vulkan-device <D>    Vulkan device index or name/vendor substring (intel, rtx, amd, llvmpipe);\n"
-                    "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n",
+                    "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
+                    "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
+                    "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
+                    "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n",
                     argv[0]);
             return 0;
         }
@@ -601,6 +670,11 @@ int main(int argc, char** argv) {
                 o.vulkan_budget_gb = vram_budget_gb;
                 o.ram_budget_gb = ram_budget_gb;
                 o.kv_budget_gb = kv_budget_gb;
+                o.ssd_cache_dir = ssd_cache_dir;
+                o.ssd_cache_gb = ssd_cache_gb;
+                o.draft_model_path = draft_model_path;
+                o.spec_ngram = spec_ngram;
+                o.draft_k = draft_k;
                 return run_generic_model(std::move(o), fam);
             }
 #if defined(WARPGRID_NO_CUDA)

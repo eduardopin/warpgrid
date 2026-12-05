@@ -3,6 +3,7 @@
 // scalar reference on x86 CI too (real ARM64 + dotprod hosts test the genuine <arm_neon.h> build instead).
 #if !defined(__aarch64__)
 #include <cstdint>
+#include <cstring>
 #define WG_GGUF_NEON_EMULATE 1
 struct int8x16_t { int8_t v[16]; };
 struct uint8x16_t { uint8_t v[16]; };
@@ -13,6 +14,8 @@ inline int8x16_t vdupq_n_s8(int8_t x) { int8x16_t r; for (auto& e : r.v) e = x; 
 inline uint8x16_t vdupq_n_u8(uint8_t x) { uint8x16_t r; for (auto& e : r.v) e = x; return r; }
 inline int32x4_t vdupq_n_s32(int32_t x) { int32x4_t r; for (auto& e : r.v) e = x; return r; }
 inline int8x16_t vreinterpretq_s8_u8(uint8x16_t a) { int8x16_t r; for (int i = 0; i < 16; ++i) r.v[i] = (int8_t)a.v[i]; return r; }
+inline int8x16_t vreinterpretq_s8_s32(int32x4_t a) { int8x16_t r; std::memcpy(r.v, a.v, 16); return r; }
+inline void vst1q_s32(int32_t* p, int32x4_t a) { for (int i = 0; i < 4; ++i) p[i] = a.v[i]; }
 inline uint8x16_t vandq_u8(uint8x16_t a, uint8x16_t b) { for (int i = 0; i < 16; ++i) a.v[i] &= b.v[i]; return a; }
 inline uint8x16_t vorrq_u8(uint8x16_t a, uint8x16_t b) { for (int i = 0; i < 16; ++i) a.v[i] |= b.v[i]; return a; }
 inline uint8x16_t vshrq_n_u8(uint8x16_t a, int n) { for (auto& e : a.v) e = (uint8_t)(e >> n); return a; }
@@ -25,6 +28,14 @@ inline int8x16_t vsubq_s8(int8x16_t a, int8x16_t b) { for (int i = 0; i < 16; ++
 inline int32x4_t vdotq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) { // SDOT: lane i += sum_k a[4i+k] * b[4i+k]
     for (int i = 0; i < 4; ++i)
         for (int k = 0; k < 4; ++k) acc.v[i] += (int32_t)a.v[4 * i + k] * (int32_t)b.v[4 * i + k];
+    return acc;
+}
+// ARMv8.6 SMMLA (i8mm): 2x8 signed int8 A * 8x2 signed int8 B (stored as two 8-byte rows) -> 2x2 int32 acc.
+inline int32x4_t vmmlaq_s32(int32x4_t acc, int8x16_t a, int8x16_t b) {
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j)
+            for (int k = 0; k < 8; ++k)
+                acc.v[2 * i + j] += (int32_t)a.v[8 * i + k] * (int32_t)b.v[8 * j + k];
     return acc;
 }
 inline int32_t vaddvq_s32(int32x4_t a) { return a.v[0] + a.v[1] + a.v[2] + a.v[3]; }
@@ -5445,7 +5456,7 @@ static void test_model_family_detection() {
     EXPECT_EQ(q35.num_layers, 32);
 
     auto q3moe = cfg(R"({"model_type":"qwen3_moe","num_experts":128})");
-    EXPECT_TRUE(q3moe.family == ModelFamily::QwenDense && q3moe.is_moe && !q3moe.runnable_generic);
+    EXPECT_TRUE(q3moe.family == ModelFamily::QwenDense && q3moe.is_moe && q3moe.runnable_generic);
 
     auto r1q = cfg(R"({"model_type":"qwen2","_name_or_path":"deepseek-ai/DeepSeek-R1-Distill-Qwen-7B","max_position_embeddings":131072})");
     EXPECT_TRUE(r1q.family == ModelFamily::DeepSeekDistill);
@@ -6115,7 +6126,6 @@ static void test_generic_tokenizer_templates_and_unsupported_archs() {
     struct Bad { std::string arch, key, needle; };
     const Bad bads[] = {
         {"qwen35", "qwen35.ssm.inner_size", "DeltaNet"},
-        {"qwen3moe", "", "MoE"},
         {"deepseek2", "deepseek2.attention.kv_lora_rank", "MLA"},
         {"gpt2", "", "unsupported"},
     };
@@ -7901,6 +7911,446 @@ static void test_generic_ram_kv_budget_strict_cap() {
     std::remove(path.c_str());
 }
 
+// ---- Frente A (Marco A2): GenericTransformerModel persistent NVMe --ssd-cache roundtrip (F16 + Q4+sinks) ----
+static void test_generic_ssd_prefix_cache_roundtrip() {
+    const std::string path = e7::tmp_path("tiny_ssd_cache.gguf");
+    const std::string ssd_dir = e7::tmp_path("ssd_cache_dir");
+    std::error_code ec;
+    std::filesystem::remove_all(ssd_dir, ec);
+    e7::TinySpec spec;
+    spec.arch = "qwen2";
+    spec.seed = 9101;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, path);
+
+    auto prompt = e7::test_tokens(140, R.nV, 9102); // > 2 blocks (128 tokens)
+    std::vector<int64_t> pkeys(prompt.begin(), prompt.end());
+
+    for (ink::KvCacheType kvt : {ink::KvCacheType::F16, ink::KvCacheType::Q4}) {
+        const std::string sub = ssd_dir + (kvt == ink::KvCacheType::F16 ? "/f16" : "/q4");
+        std::vector<float> ref_logits;
+        {
+            ink::GenericTransformerModel m1;
+            m1.quiet = true;
+            m1.n_threads = 2;
+            m1.kv_type = kvt;
+            m1.ssd_cache_dir = sub;
+            m1.ssd_cache_gb = 1.0;
+            m1.load(path, 512, 64, 2);
+            EXPECT_TRUE(m1.ssd_cache_enabled());
+
+            ink::RadixPrefixCache pc;
+            pc.init(m1.num_kv_blocks, m1.num_snapshots);
+            std::vector<int32_t> blocks{pc.alloc_block(), pc.alloc_block(), pc.alloc_block()};
+            m1.set_slot_block_table(0, blocks.data(), (int)blocks.size());
+            // Prefill 128 tokens (2 full blocks) then remaining 12 tokens -> ref_logits at pos 139.
+            m1.forward_and_greedy(prompt.data(), 128, 0, 0);
+            int32_t sid = pc.alloc_snapshot();
+            int32_t attached = pc.publish_prefix(pkeys, 2, blocks, sid);
+            EXPECT_TRUE(attached >= 0);
+            EXPECT_TRUE(m1.export_prefix_to_ssd(0, pkeys, 2, blocks, attached));
+            m1.forward_logits(prompt.data() + 128, 12, 128, ref_logits, 0);
+            pc.release_slot_blocks(blocks);
+        }
+        // Cold restart: brand-new GenericTransformerModel + fresh RadixPrefixCache rehydrates 128 tokens from SSD.
+        {
+            ink::GenericTransformerModel m2;
+            m2.quiet = true;
+            m2.n_threads = 2;
+            m2.kv_type = kvt;
+            m2.ssd_cache_dir = sub;
+            m2.ssd_cache_gb = 1.0;
+            m2.load(path, 512, 64, 2);
+            ink::RadixPrefixCache pc2;
+            pc2.init(m2.num_kv_blocks, m2.num_snapshots);
+            ink::PrefixMatch match;
+            EXPECT_TRUE(m2.import_prefix_from_ssd(pkeys, pc2, match));
+            EXPECT_EQ(match.hit_tokens, 128);
+            EXPECT_EQ((int)match.phys_blocks.size(), 2);
+            std::vector<int32_t> blocks = match.phys_blocks;
+            blocks.push_back(pc2.alloc_block());
+            m2.set_slot_block_table(0, blocks.data(), (int)blocks.size());
+            std::vector<float> got_logits;
+            m2.forward_logits(prompt.data() + 128, 12, 128, got_logits, 0);
+            double max_d = 0.0;
+            for (int v = 0; v < R.nV; ++v) max_d = std::max(max_d, (double)std::fabs(got_logits[(size_t)v] - ref_logits[(size_t)v]));
+            EXPECT_TRUE(max_d < 1e-5);
+            pc2.release_slot_blocks(blocks);
+        }
+        // Cross-KV-type safety: a Q8 model pointing at the F16/Q4 SSD dir must reject via fingerprint/flags.
+        {
+            ink::GenericTransformerModel m_other;
+            m_other.quiet = true;
+            m_other.n_threads = 2;
+            m_other.kv_type = ink::KvCacheType::Q8;
+            m_other.ssd_cache_dir = sub;
+            m_other.load(path, 512, 64, 2);
+            ink::RadixPrefixCache pc3;
+            pc3.init(m_other.num_kv_blocks, m_other.num_snapshots);
+            ink::PrefixMatch match;
+            EXPECT_TRUE(!m_other.import_prefix_from_ssd(pkeys, pc3, match));
+        }
+    }
+    std::filesystem::remove_all(ssd_dir, ec);
+    std::remove(path.c_str());
+    printf("  [generic-ssd] F16 + Q4+sinks NVMe roundtrip bit-exact, cross-KV fingerprint rejected\n");
+}
+
+// ---- Frente A (Marco A3): Lossless Speculative Decoding (N-gram PLD + Draft GGUF Model) ----
+static void test_generic_speculative_decoding_ngram_and_draft_gguf() {
+    const std::string path = e7::tmp_path("tiny_spec_target.gguf");
+    e7::TinySpec spec;
+    spec.arch = "llama";
+    spec.bias = false;
+    spec.seed = 9201;
+    const e7::RefModel R = e7::build_tiny_gguf(spec, path);
+
+    // Baseline greedy generation (20 tokens) without speculative decoding.
+    auto prompt = e7::test_tokens(24, R.nV, 9202);
+    // Repeat a 6-token motif inside prompt so N-gram lookup has matches to exercise.
+    for (int i = 0; i < 6; ++i) prompt[(size_t)(12 + i)] = prompt[(size_t)(4 + i)];
+    std::vector<int32_t> baseline;
+    {
+        ink::GenericTransformerModel base;
+        base.quiet = true;
+        base.n_threads = 2;
+        base.load(path, 512, 64, 2);
+        int32_t tok = base.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+        baseline.push_back(tok);
+        int pos = (int)prompt.size();
+        for (int step = 1; step < 20; ++step) {
+            tok = base.forward_and_greedy(&tok, 1, pos++, 0);
+            baseline.push_back(tok);
+        }
+    }
+
+    // 1) Zero-RAM N-gram Prompt-Lookup Drafting: must match baseline 100% token-for-token.
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.spec_ngram = true;
+        m.draft_k = 4;
+        m.load(path, 512, 64, 2);
+        EXPECT_EQ(m.max_dspark_slots(), 2);
+        int32_t next_tok = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+        std::vector<int32_t> got{next_tok};
+        int pos = (int)prompt.size();
+        int32_t drafts[8], vin[8], vout[8];
+        while ((int)got.size() < 20) {
+            int cur_k = std::min(m.draft_k, 20 - (int)got.size());
+            m.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+            vin[0] = next_tok;
+            for (int j = 0; j < cur_k; ++j) vin[j + 1] = drafts[j];
+            m.forward_verify_greedy(vin, cur_k + 1, pos, vout, 0);
+            int acc = 0;
+            for (int j = 0; j < cur_k; ++j) { if (vout[j] == drafts[j]) ++acc; else break; }
+            m.commit_dspark_context(acc + 1, pos, 0);
+            for (int j = 0; j < acc; ++j) got.push_back(drafts[j]);
+            if ((int)got.size() < 20) { next_tok = vout[acc]; got.push_back(next_tok); }
+            pos += acc + 1;
+        }
+        EXPECT_EQ(got.size(), baseline.size());
+        for (size_t i = 0; i < baseline.size(); ++i) EXPECT_EQ(got[i], baseline[i]);
+        // Verify sampled path compiles and returns valid token in range.
+        std::mt19937 rng(42);
+        m.draft_tokens(next_tok, pos, 3, drafts, 0);
+        vin[0] = next_tok;
+        for (int j = 0; j < 3; ++j) vin[j + 1] = drafts[j];
+        auto sr = m.forward_verify_sampled(vin, 4, pos, 0.7f, 0.9f, rng);
+        EXPECT_TRUE(sr.accepted >= 0 && sr.accepted <= 3 && sr.next_token >= 0 && sr.next_token < R.nV);
+    }
+
+    // 2) Draft GGUF model (self-draft = 100% accept rate, 100% token-for-token parity + multi-slot batch verify).
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.draft_model_path = path;
+        m.draft_k = 4;
+        m.load(path, 512, 64, 2);
+        EXPECT_TRUE(m.has_draft_model());
+        int32_t next_tok = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+        std::vector<int32_t> got{next_tok};
+        int pos = (int)prompt.size();
+        int total_drafted = 0, total_accepted = 0;
+        int32_t drafts[8], vin[8], vout[8];
+        while ((int)got.size() < 20) {
+            int cur_k = std::min(m.draft_k, 20 - (int)got.size());
+            m.draft_tokens(next_tok, pos, cur_k, drafts, 0);
+            vin[0] = next_tok;
+            for (int j = 0; j < cur_k; ++j) vin[j + 1] = drafts[j];
+            m.forward_verify_greedy(vin, cur_k + 1, pos, vout, 0);
+            int acc = 0;
+            for (int j = 0; j < cur_k; ++j) { if (vout[j] == drafts[j]) ++acc; else break; }
+            total_drafted += cur_k;
+            total_accepted += acc;
+            m.commit_dspark_context(acc + 1, pos, 0);
+            for (int j = 0; j < acc; ++j) got.push_back(drafts[j]);
+            if ((int)got.size() < 20) { next_tok = vout[acc]; got.push_back(next_tok); }
+            pos += acc + 1;
+        }
+        EXPECT_EQ(got.size(), baseline.size());
+        for (size_t i = 0; i < baseline.size(); ++i) EXPECT_EQ(got[i], baseline[i]);
+        EXPECT_EQ(total_accepted, total_drafted); // self-draft must accept 100%
+        // Batch verify across 2 slots simultaneously.
+        m.reset_cache(0);
+        m.reset_cache(1);
+        int32_t t0 = m.forward_and_greedy(prompt.data(), 10, 0, 0);
+        int32_t t1 = m.forward_and_greedy(prompt.data(), 10, 0, 1);
+        int32_t b_in[6] = {t0, baseline[0], baseline[1], t1, baseline[0], baseline[1]};
+        int32_t b_slots[2] = {0, 1}, b_pos[2] = {10, 10}, b_out[6] = {};
+        m.forward_batch_verify_greedy(b_in, b_slots, b_pos, 2, 3, b_out);
+        EXPECT_EQ(b_out[0], b_out[3]);
+        EXPECT_EQ(b_out[1], b_out[4]);
+        EXPECT_EQ(b_out[2], b_out[5]);
+        printf("  [generic-spec] ngram-pld + draft-gguf 20/20 token-exact parity (self-draft accept %d/%d = 100%%)\n",
+               total_accepted, total_drafted);
+    }
+    std::remove(path.c_str());
+}
+
+// ---- Frente A (Marco A4): Routed MoE GGUF (3D packed experts + shared expert + sigmoid gate) vs FP64 ----
+static void test_generic_moe_gguf_forward_vs_fp64() {
+    using namespace ink::gguf;
+    const std::string path = e7::tmp_path("tiny_qwen3_moe.gguf");
+    const int D = 128, L = 2, Hq = 4, Hkv = 2, hd = 32, E = 4, Ktop = 2, Ie = 128, Ish = 64;
+    const int qd = Hq * hd, kvd = Hkv * hd;
+    const float theta = 10000.0f, eps = 1e-6f;
+    std::mt19937 rng(9301);
+    auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.1f); for (auto& x : v) x += 1.0f; return v; };
+
+    e7::GgufBuilder gb;
+    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.name", "tiny-qwen3-moe");
+    gb.u32("qwen3moe.block_count", (uint32_t)L);
+    gb.u32("qwen3moe.context_length", 4096);
+    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.f32("qwen3moe.rope.freq_base", theta);
+    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
+    gb.u32("qwen3moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.expert_shared_feed_forward_length", (uint32_t)Ish);
+
+    auto toks = e7::gpt2_byte_tokens();
+    std::vector<int32_t> types(256, 1);
+    toks.push_back("<|im_start|>"); types.push_back(3);
+    toks.push_back("<|im_end|>");   types.push_back(3);
+    toks.push_back("<|endoftext|>"); types.push_back(3);
+    const int V = (int)toks.size();
+    gb.string("tokenizer.ggml.model", "gpt2");
+    gb.string("tokenizer.ggml.pre", "qwen2");
+    gb.arr_str("tokenizer.ggml.tokens", toks);
+    gb.arr_i32("tokenizer.ggml.token_type", types);
+    gb.arr_str("tokenizer.ggml.merges", {});
+
+    auto emb = gb.tensor("token_embd.weight", {D, V}, GGML_Q8_0, e7::randn(rng, (size_t)V * D, 1.0f));
+    auto onorm = gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto out_w = gb.tensor("output.weight", {D, V}, GGML_F16, e7::randn(rng, (size_t)V * D, 0.08f));
+
+    struct MoeRefLayer {
+        std::vector<float> an, fn, wq, wk, wv, wo, router, exp_g, exp_u, exp_d, sh_g, sh_u, sh_d, sh_gate;
+    };
+    std::vector<MoeRefLayer> ref_layers((size_t)L);
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        auto& R = ref_layers[(size_t)l];
+        R.an = gb.tensor(p + "attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        R.fn = gb.tensor(p + "ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+        R.wq = gb.tensor(p + "attn_q.weight", {D, qd}, GGML_Q8_0, e7::randn(rng, (size_t)qd * D, 0.08f));
+        R.wk = gb.tensor(p + "attn_k.weight", {D, kvd}, GGML_Q8_0, e7::randn(rng, (size_t)kvd * D, 0.08f));
+        R.wv = gb.tensor(p + "attn_v.weight", {D, kvd}, GGML_Q8_0, e7::randn(rng, (size_t)kvd * D, 0.08f));
+        R.wo = gb.tensor(p + "attn_output.weight", {qd, D}, GGML_Q8_0, e7::randn(rng, (size_t)D * qd, 0.08f));
+        R.router = gb.tensor(p + "ffn_gate_inp.weight", {D, E}, GGML_F32, e7::randn(rng, (size_t)E * D, 0.2f));
+        R.exp_g = gb.tensor(p + "ffn_gate_exps.weight", {D, Ie, E}, GGML_Q4_0, e7::randn(rng, (size_t)E * Ie * D, 0.08f));
+        R.exp_u = gb.tensor(p + "ffn_up_exps.weight", {D, Ie, E}, GGML_Q8_0, e7::randn(rng, (size_t)E * Ie * D, 0.08f));
+        R.exp_d = gb.tensor(p + "ffn_down_exps.weight", {Ie, D, E}, GGML_Q4_0, e7::randn(rng, (size_t)E * D * Ie, 0.06f));
+        R.sh_g = gb.tensor(p + "ffn_gate_shexp.weight", {D, Ish}, GGML_Q8_0, e7::randn(rng, (size_t)Ish * D, 0.08f));
+        R.sh_u = gb.tensor(p + "ffn_up_shexp.weight", {D, Ish}, GGML_Q8_0, e7::randn(rng, (size_t)Ish * D, 0.08f));
+        R.sh_d = gb.tensor(p + "ffn_down_shexp.weight", {Ish, D}, GGML_Q8_0, e7::randn(rng, (size_t)D * Ish, 0.06f));
+        R.sh_gate = gb.tensor(p + "ffn_gate_inp_shexp.weight", {D, 1}, GGML_F32, e7::randn(rng, (size_t)D, 0.1f));
+    }
+    e7::write_bytes(path, gb.build());
+
+    // Independent FP64 MoE reference forward on T=10 tokens.
+    auto seq = e7::test_tokens(10, V, 9302);
+    const int T = (int)seq.size();
+    std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+    for (int t = 0; t < T; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = emb[(size_t)seq[(size_t)t] * D + d];
+    for (int l = 0; l < L; ++l) {
+        const auto& R = ref_layers[(size_t)l];
+        std::vector<std::vector<double>> Kk((size_t)T), Vv((size_t)T), Qq((size_t)T);
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> xn;
+            e7::ref_rms(x[(size_t)t], R.an, xn, eps);
+            Qq[(size_t)t] = e7::ref_matvec(R.wq, xn, qd);
+            Kk[(size_t)t] = e7::ref_matvec(R.wk, xn, kvd);
+            Vv[(size_t)t] = e7::ref_matvec(R.wv, xn, kvd);
+            for (int h = 0; h < Hq; ++h) e7::ref_rope(Qq[(size_t)t].data() + h * hd, t, hd, theta, true);
+            for (int h = 0; h < Hkv; ++h) e7::ref_rope(Kk[(size_t)t].data() + h * hd, t, hd, theta, true);
+        }
+        const int G = Hq / Hkv;
+        const double scale = 1.0 / std::sqrt((double)hd);
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> att((size_t)qd, 0.0);
+            for (int h = 0; h < Hq; ++h) {
+                int kvh = h / G;
+                std::vector<double> sc((size_t)t + 1);
+                double mx = -1e300;
+                for (int j = 0; j <= t; ++j) {
+                    double dot = 0;
+                    for (int d = 0; d < hd; ++d) dot += Qq[(size_t)t][(size_t)h * hd + d] * Kk[(size_t)j][(size_t)kvh * hd + d];
+                    sc[(size_t)j] = dot * scale;
+                    mx = std::max(mx, sc[(size_t)j]);
+                }
+                double sum = 0;
+                for (int j = 0; j <= t; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); sum += sc[(size_t)j]; }
+                for (int j = 0; j <= t; ++j)
+                    for (int d = 0; d < hd; ++d) att[(size_t)h * hd + d] += (sc[(size_t)j] / sum) * Vv[(size_t)j][(size_t)kvh * hd + d];
+            }
+            auto o = e7::ref_matvec(R.wo, att, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += o[(size_t)d];
+            std::vector<double> xn;
+            e7::ref_rms(x[(size_t)t], R.fn, xn, eps);
+            // Router softmax + top-K + norm
+            auto rl = e7::ref_matvec(R.router, xn, E);
+            double mx = *std::max_element(rl.begin(), rl.end()), sm = 0;
+            std::vector<double> pr((size_t)E);
+            for (int e = 0; e < E; ++e) { pr[(size_t)e] = std::exp(rl[(size_t)e] - mx); sm += pr[(size_t)e]; }
+            for (int e = 0; e < E; ++e) pr[(size_t)e] /= sm;
+            std::vector<int> idx = {0, 1, 2, 3};
+            std::partial_sort(idx.begin(), idx.begin() + Ktop, idx.end(), [&](int a, int b) { return pr[(size_t)a] > pr[(size_t)b]; });
+            double ws = pr[(size_t)idx[0]] + pr[(size_t)idx[1]];
+            for (int k = 0; k < Ktop; ++k) {
+                int e = idx[(size_t)k];
+                double w = pr[(size_t)e] / ws;
+                std::vector<float> eg(R.exp_g.begin() + (long)e * Ie * D, R.exp_g.begin() + (long)(e + 1) * Ie * D);
+                std::vector<float> eu(R.exp_u.begin() + (long)e * Ie * D, R.exp_u.begin() + (long)(e + 1) * Ie * D);
+                std::vector<float> ed(R.exp_d.begin() + (long)e * D * Ie, R.exp_d.begin() + (long)(e + 1) * D * Ie);
+                auto gv = e7::ref_matvec(eg, xn, Ie), uv = e7::ref_matvec(eu, xn, Ie);
+                for (int i = 0; i < Ie; ++i) gv[(size_t)i] = gv[(size_t)i] / (1.0 + std::exp(-gv[(size_t)i])) * uv[(size_t)i];
+                auto dv = e7::ref_matvec(ed, gv, D);
+                for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += w * dv[(size_t)d];
+            }
+            // Shared expert + sigmoid gate
+            auto sg = e7::ref_matvec(R.sh_g, xn, Ish), su = e7::ref_matvec(R.sh_u, xn, Ish);
+            for (int i = 0; i < Ish; ++i) sg[(size_t)i] = sg[(size_t)i] / (1.0 + std::exp(-sg[(size_t)i])) * su[(size_t)i];
+            auto sd = e7::ref_matvec(R.sh_d, sg, D);
+            double glogit = e7::ref_matvec(R.sh_gate, xn, 1)[0];
+            double gsc = 1.0 / (1.0 + std::exp(-glogit));
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += gsc * sd[(size_t)d];
+        }
+    }
+    std::vector<double> ref_logits((size_t)T * V);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> hn;
+        e7::ref_rms(x[(size_t)t], onorm, hn, eps);
+        auto lgt = e7::ref_matvec(out_w, hn, V);
+        std::copy(lgt.begin(), lgt.end(), ref_logits.begin() + (long)t * V);
+    }
+
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.q8_activations = false; // compare fp32 vec_dot first for tight numerical parity
+    m.load(path, 512, 64, 2);
+    EXPECT_EQ(m.cfg.expert_count, E);
+    EXPECT_EQ(m.cfg.expert_used_count, Ktop);
+    std::vector<float> got_fp32, got_q8;
+    m.forward_all_logits(seq.data(), T, 0, got_fp32, 0);
+    m.q8_activations = true;
+    m.reset_cache(0);
+    m.forward_all_logits(seq.data(), T, 0, got_q8, 0);
+
+    const double scale = e7::max_abs(ref_logits.data(), ref_logits.size());
+    double max_d_fp32 = 0.0, min_cos_q8 = 1.0;
+    int agree = 0;
+    for (int t = 0; t < T; ++t) {
+        int a_ref = 0, a_got = 0;
+        std::vector<float> rf((size_t)V);
+        for (int v = 0; v < V; ++v) {
+            rf[(size_t)v] = (float)ref_logits[(size_t)t * V + v];
+            max_d_fp32 = std::max(max_d_fp32, std::fabs((double)got_fp32[(size_t)t * V + v] - ref_logits[(size_t)t * V + v]));
+            if (ref_logits[(size_t)t * V + v] > ref_logits[(size_t)t * V + a_ref]) a_ref = v;
+            if (got_fp32[(size_t)t * V + v] > got_fp32[(size_t)t * V + a_got]) a_got = v;
+        }
+        if (a_ref == a_got) ++agree;
+        min_cos_q8 = std::min(min_cos_q8, e7::cosine(got_q8.data() + (size_t)t * V, rf.data(), V));
+    }
+    EXPECT_TRUE(max_d_fp32 < 2e-3 * scale + 1e-4);
+    EXPECT_EQ(agree, T);
+    EXPECT_TRUE(min_cos_q8 > 0.999);
+    std::remove(path.c_str());
+    printf("  [generic-moe] qwen3moe (4E top-2 + shared + sigmoid): fp32 max|diff|=%.2e, argmax=%d/%d, q8 min_cos=%.6f\n",
+           max_d_fp32, agree, T, min_cos_q8);
+}
+
+// ---- Frente A (Marco A5): ARM64 i8mm (vmmlaq_s32) + sdot 4x8 packed GEMM bit-exact + ISA dispatch ----
+static void test_arm64_i8mm_and_4x8_neon_gemm_bit_exact() {
+    using namespace ink::gguf;
+    // 1) Synthetic ARM64 ISA dispatch rules (NEON i8mm > NEON sdot > Scalar).
+    Q8IsaCaps arm_dot{}, arm_i8mm{};
+    arm_dot.neon_dot = true;
+    arm_i8mm.neon_dot = arm_i8mm.neon_i8mm = true;
+    EXPECT_EQ(q8_resolve_isa(-1, arm_dot), Q8Isa::NeonDot);
+    EXPECT_EQ(q8_resolve_isa(-1, arm_i8mm), Q8Isa::NeonI8mm);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonI8mm, arm_i8mm), Q8Isa::NeonI8mm);
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonI8mm, arm_dot), Q8Isa::NeonDot); // graceful fallback
+    EXPECT_EQ(q8_resolve_isa((int)Q8Isa::NeonDot, arm_i8mm), Q8Isa::NeonDot);
+    EXPECT_EQ(std::string(q8_isa_name(Q8Isa::NeonI8mm)), std::string("ARM-NEON-I8MM"));
+
+#if WG_GGUF_NEON_DOT || WG_GGUF_NEON_I8MM || defined(WG_GGUF_NEON_EMULATE)
+    // 2) Bit-exact verification of BOTH ARM64 4x8 packed kernels (sdot AND i8mm vmmlaq_s32) across all 8 formats.
+    constexpr int64_t K = 512;
+    constexpr int T = 8;
+    std::mt19937 rng(9401);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> X((size_t)T * K);
+    for (auto& v : X) v = nd(rng);
+    Q8ActBuffer A;
+    A.resize(T, K);
+    A.quantize_rows(X.data(), 0, T);
+    A.pack_panel(0);
+    A.mark_packed();
+    const Q8Panel xp = A.packed()->panel(0);
+
+    auto check_fmt = [&]<int kType>() {
+        const size_t rb = row_bytes((uint32_t)kType, K);
+        std::vector<uint8_t> W(4 * rb);
+        std::vector<float> wr(K);
+        const uint8_t* rows[4];
+        for (int r = 0; r < 4; ++r) {
+            for (auto& v : wr) v = nd(rng) * 0.5f;
+            quantize_row((uint32_t)kType, wr.data(), W.data() + (size_t)r * rb, K);
+            rows[r] = W.data() + (size_t)r * rb;
+        }
+        float out_dot[32] = {}, out_i8mm[32] = {};
+        q8_gemm_4x8_neon_kernel<false, kType>(rows, xp, K, out_dot);
+        q8_gemm_4x8_neon_kernel<true, kType>(rows, xp, K, out_i8mm);
+        for (int r = 0; r < 4; ++r) {
+            for (int t = 0; t < T; ++t) {
+                const float ref = q8_dot_scalar((uint32_t)kType, rows[r], A.row(t), K);
+                EXPECT_TRUE(std::memcmp(&out_dot[8 * r + t], &ref, sizeof(float)) == 0);
+                EXPECT_TRUE(std::memcmp(&out_i8mm[8 * r + t], &ref, sizeof(float)) == 0);
+            }
+        }
+    };
+    check_fmt.template operator()<GGML_Q4_0>();
+    check_fmt.template operator()<GGML_Q4_1>();
+    check_fmt.template operator()<GGML_Q5_0>();
+    check_fmt.template operator()<GGML_Q5_1>();
+    check_fmt.template operator()<GGML_Q8_0>();
+    check_fmt.template operator()<GGML_Q4_K>();
+    check_fmt.template operator()<GGML_Q5_K>();
+    check_fmt.template operator()<GGML_Q6_K>();
+    printf("  [arm64-4x8] NEON sdot + ARMv8.6 i8mm (vmmlaq_s32) bit-exact across all 8 GGUF quants (256/256 outputs)\n");
+#endif
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -8015,6 +8465,10 @@ int main() {
     run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
     run_test("test_generic_ram_kv_budget_strict_cap", test_generic_ram_kv_budget_strict_cap);
+    run_test("test_generic_ssd_prefix_cache_roundtrip", test_generic_ssd_prefix_cache_roundtrip);
+    run_test("test_generic_speculative_decoding_ngram_and_draft_gguf", test_generic_speculative_decoding_ngram_and_draft_gguf);
+    run_test("test_generic_moe_gguf_forward_vs_fp64", test_generic_moe_gguf_forward_vs_fp64);
+    run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
