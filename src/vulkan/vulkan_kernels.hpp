@@ -378,21 +378,35 @@ public:
     // Batched RoPE (T consecutive tokens starting at pos0), mode=0 NeoX, mode=1 Llama interleaved.
     void rope_batch(VkBatch& b, BufView x, BufView freqs_buf, uint32_t pos0, uint32_t head_dim, uint32_t num_heads,
                     uint32_t rope_dim, bool neox, float mscale, uint32_t T = 1) const {
-        if (rope_dim == 0 || rope_dim % 2 || rope_dim > head_dim)
-            throw std::invalid_argument("rope_batch: bad rope_dim");
-        if (pos0 + T > spirv::kRopeMaxPos) throw std::invalid_argument("rope_batch: pos >= kRopeMaxPos");
+        if (T == 0 || rope_dim == 0 || rope_dim % 2 || rope_dim > head_dim)
+            throw std::invalid_argument("rope_batch: bad rope_dim or T");
+        if (static_cast<uint64_t>(pos0) + T > spirv::kRopeMaxPos)
+            throw std::invalid_argument("rope_batch: pos >= kRopeMaxPos");
+        if (bound_bytes(x) < static_cast<uint64_t>(T) * num_heads * head_dim * 4ull)
+            throw std::invalid_argument("rope_batch: x binding too small");
+        if (bound_bytes(freqs_buf) < static_cast<uint64_t>(rope_dim) * 4ull)
+            throw std::invalid_argument("rope_batch: freqs_buf binding too small");
         PcRopeBatch pc{pos0, head_dim, num_heads, rope_dim, neox ? 0u : 1u, mscale};
         const uint64_t pairs = static_cast<uint64_t>(num_heads) * (rope_dim / 2);
         auto g = grid_2d((pairs + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::rope_batch_f32), {x, freqs_buf}, &pc, g.first, g.second, T);
     }
     void add_bias(VkBatch& b, BufView y, BufView bias, uint32_t n, uint32_t T = 1) const {
+        if (T == 0 || n == 0) throw std::invalid_argument("add_bias: empty dispatch");
+        if (bound_bytes(y) < static_cast<uint64_t>(T) * n * 4ull || bound_bytes(bias) < static_cast<uint64_t>(n) * 4ull)
+            throw std::invalid_argument("add_bias: binding too small");
         PcN pc{n};
         auto g = grid_2d((n + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
         b.dispatch(pipeline(Kernel::add_bias_f32), {y, bias}, &pc, g.first, g.second, T);
     }
     void kv_write(VkBatch& b, BufView k_in, BufView v_in, BufView k_dst, BufView v_dst,
                   uint32_t start_pos, uint32_t kv_dim, uint32_t T = 1) const {
+        if (T == 0 || kv_dim == 0) throw std::invalid_argument("kv_write: empty dispatch");
+        const uint64_t in_bytes = static_cast<uint64_t>(T) * kv_dim * 4ull;
+        const uint64_t end_bytes = (static_cast<uint64_t>(start_pos) + T) * kv_dim * 4ull;
+        if (bound_bytes(k_in) < in_bytes || bound_bytes(v_in) < in_bytes ||
+            bound_bytes(k_dst) < end_bytes || bound_bytes(v_dst) < end_bytes)
+            throw std::invalid_argument("kv_write: binding too small");
         PcKvWrite pc{start_pos, kv_dim, T};
         const uint64_t total = static_cast<uint64_t>(T) * kv_dim;
         auto g = grid_2d((total + spirv::kLocalSize - 1) / spirv::kLocalSize, ctx_->info().max_wg_count[0]);
@@ -401,9 +415,15 @@ public:
     void attn_causal(VkBatch& b, BufView q, BufView K, BufView V, BufView O, uint32_t start_pos,
                      uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t window,
                      float scale, uint32_t T = 1) const {
+        if (T == 0) throw std::invalid_argument("attn_causal: T == 0");
         if (head_dim % 4 || head_dim > spirv::kAttnMaxHeadDim)
             throw std::invalid_argument("attn_causal: head_dim must be a multiple of 4 and <= 256");
         if (n_kv_heads == 0 || n_heads % n_kv_heads) throw std::invalid_argument("attn_causal: bad GQA ratio");
+        const uint64_t q_bytes = static_cast<uint64_t>(T) * n_heads * head_dim * 4ull;
+        const uint64_t kv_bytes = (static_cast<uint64_t>(start_pos) + T) * n_kv_heads * head_dim * 4ull;
+        if (bound_bytes(q) < q_bytes || bound_bytes(O) < q_bytes ||
+            bound_bytes(K) < kv_bytes || bound_bytes(V) < kv_bytes)
+            throw std::invalid_argument("attn_causal: binding too small");
         PcAttnCausal pc{start_pos, n_heads, n_kv_heads, head_dim, window, scale};
         b.dispatch(pipeline(Kernel::attn_causal_f32), {q, K, V, O}, &pc, n_heads, T);
     }

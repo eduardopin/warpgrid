@@ -2846,6 +2846,7 @@ public:
     uint32_t version() const { return version_; }
     uint32_t alignment() const { return alignment_; }
     size_t file_size() const { return size_; }
+    const uint8_t* raw_data() const { return base_; }
     size_t data_offset() const { return data_off_; }
 
     // ---- metadata ----

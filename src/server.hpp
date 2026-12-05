@@ -28,6 +28,16 @@
 
 namespace ink {
 
+template <typename M>
+inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
+    if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
+        return model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id);
+    } else {
+        model.draft_tokens(anchor, pos, k, out_drafts, slot_id);
+        return k;
+    }
+}
+
 template <typename ModelT>
 class OpenAIServer {
     ModelT& model_;
@@ -835,7 +845,7 @@ class OpenAIServer {
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size);
                     }
                 } else {
-                    model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0);
+                    verify_k = try_draft_tokens_compat(model_, r->last_tok, r->pos, cur_k, drafts, 0);
                 }
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
@@ -862,7 +872,7 @@ class OpenAIServer {
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
                 if (is_df2) r->used_dflash2.store(true, std::memory_order_relaxed);
-                if (!is_df2) {
+                if (!is_df2 && verify_k > 0) {
                     if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
@@ -1004,6 +1014,7 @@ class OpenAIServer {
                             }
                         }
                     } else {
+                        int max_non_df2_k = 0;
                         for (int b = 0; b < B; ++b) {
                             auto& r = active[dec_indices[b]];
                             if (is_df2 && r->temperature > 0.0f) {
@@ -1013,8 +1024,13 @@ class OpenAIServer {
                                 model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id,
                                                     nullptr, h_batch_q + (size_t)b * draft_k_batch);
                             } else {
-                                model_.draft_tokens(r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
+                                int got = try_draft_tokens_compat(model_, r->last_tok, r->pos, draft_k_batch, drafts[b], r->slot_id);
+                                if (got > max_non_df2_k) max_non_df2_k = got;
                             }
+                        }
+                        if (!is_df2) {
+                            batch_k = std::min(batch_k, max_non_df2_k);
+                            L = batch_k + 1;
                         }
                         if (is_df2) {
                             if (force_verify_k > 0) {

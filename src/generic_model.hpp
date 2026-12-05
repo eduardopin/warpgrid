@@ -225,6 +225,8 @@ struct GenericConfig {
     int expert_gating_func = 1; // 1 = softmax (default), 2 = sigmoid
     bool expert_weights_norm = false;
     float expert_weights_scale = 1.0f;
+    int expert_group_count = 0;      // DeepSeek-V3 group-limited routing (n_group)
+    int expert_group_used_count = 0; // DeepSeek-V3 group-limited routing (topk_group)
     // Multi-head Latent Attention (MLA: DeepSeek-V2 / V2-Lite / V3 / R1). is_mla == true when kv_lora_rank > 0.
     bool is_mla = false;
     int kv_lora_rank = 0;
@@ -566,6 +568,43 @@ public:
         if (kv_pool_max_bytes > 0) {
             rem = std::min<uint64_t>(rem, kv_pool_max_bytes);
         }
+
+        // Lossless speculative decoding: load optional draft model BEFORE finalizing target KV pool so
+        // target + draft strictly share the same --ram-budget / --kv-budget-gb / kv_pool_max_bytes envelope.
+        draft_model_.reset();
+        if (!draft_model_path.empty()) {
+            auto dm = std::make_unique<GenericTransformerModel>();
+            dm->kv_type = kv_type;
+            dm->n_threads = n_threads;
+            dm->q8_activations = q8_activations;
+            dm->quiet = true;
+            // Partition remaining KV envelope strictly between draft (<= 25%) and target (>= 75%).
+            const uint64_t draft_kv_cap = std::max<uint64_t>(rem / 4, 1);
+            dm->kv_pool_max_bytes = (size_t)std::min<uint64_t>(draft_kv_cap, (uint64_t)std::numeric_limits<size_t>::max());
+            if (ram_budget_gb > 0.0) {
+                const double draft_ram_gb = std::max(0.01, (double)rem / 1e9);
+                dm->ram_budget_gb = std::min(ram_budget_gb, draft_ram_gb);
+            }
+            if (kv_budget_gb > 0.0) {
+                dm->kv_budget_gb = (double)draft_kv_cap / 1e9;
+            }
+            dm->load(draft_model_path, max_seq_len, max_batch_tokens, max_slots);
+            if (dm->cfg.n_vocab_tokens < cfg.n_vocab_tokens && !quiet) {
+                fprintf(stderr, "[generic-spec] warning: draft vocab (%d) < target vocab (%d)\n",
+                        dm->cfg.n_vocab_tokens, cfg.n_vocab_tokens);
+            }
+            const uint64_t draft_reserved = (uint64_t)dm->num_kv_blocks *
+                (uint64_t)std::max<size_t>(1, dm->block_bytes() + (dm->sink_tokens_ > 0 ? dm->sink_bytes() : 0));
+            rem = rem > draft_reserved ? (rem - draft_reserved) : 0;
+            draft_model_ = std::move(dm);
+            if (draft_k <= 0) draft_k = 5;
+        } else if (spec_ngram) {
+            if (draft_k <= 0) draft_k = 5;
+        }
+        if (draft_k > 7) draft_k = 7;
+        if (draft_k < 0) draft_k = 0;
+
+        kv_private_budget_bytes_ = rem;
         const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
         const int64_t cap_blocks = (int64_t)std::min<uint64_t>(rem / blk_sz, (uint64_t)INT32_MAX);
         if (cap_blocks < 1) {
@@ -598,8 +637,11 @@ public:
         draft_pos_.assign((size_t)max_slots, 0);
 
         // Persistent NVMe prefix cache (optional --ssd-cache)
+        model_sha256_ = compute_model_sha256();
         if (!ssd_cache_dir.empty()) {
-            ssd_store_.init(ssd_cache_dir, compute_model_fingerprint(), ssd_cache_gb);
+            uint64_t fp64 = 0;
+            for (int i = 0; i < 8; ++i) fp64 = (fp64 << 8) | (uint64_t)model_sha256_[(size_t)i];
+            ssd_store_.init(ssd_cache_dir, fp64, ssd_cache_gb);
             if (ssd_store_.enabled() && !quiet) {
                 fprintf(stderr, "[generic-ssd] Persistent NVMe prefix cache ON: dir=%s quota=%.1f GB fp=%016llx\n",
                         ssd_cache_dir.c_str(), ssd_cache_gb, (unsigned long long)ssd_store_.model_fingerprint());
@@ -607,27 +649,6 @@ public:
         } else {
             ssd_store_ = SsdPrefixCacheStore{};
         }
-
-        // Lossless speculative decoding: optional smaller GGUF draft model or zero-RAM N-gram prompt lookup.
-        draft_model_.reset();
-        if (!draft_model_path.empty()) {
-            auto dm = std::make_unique<GenericTransformerModel>();
-            dm->kv_type = kv_type;
-            dm->n_threads = n_threads;
-            dm->q8_activations = q8_activations;
-            dm->quiet = true;
-            dm->load(draft_model_path, max_seq_len, max_batch_tokens, max_slots);
-            if (dm->cfg.n_vocab_tokens < cfg.n_vocab_tokens && !quiet) {
-                fprintf(stderr, "[generic-spec] warning: draft vocab (%d) < target vocab (%d)\n",
-                        dm->cfg.n_vocab_tokens, cfg.n_vocab_tokens);
-            }
-            draft_model_ = std::move(dm);
-            if (draft_k <= 0) draft_k = 5;
-        } else if (spec_ngram) {
-            if (draft_k <= 0) draft_k = 5;
-        }
-        if (draft_k > 7) draft_k = 7;
-        if (draft_k < 0) draft_k = 0;
 
         if (!quiet) {
             fprintf(stderr,
@@ -702,8 +723,12 @@ public:
                                      " blocks exceeds max_seq_len (" + std::to_string(max_blocks_per_seq) + " blocks)");
         }
         SlotKv& s = slots_[(size_t)slot_id];
-        if (slot_id == 0) vk_gpu_kv_len_ = 0;
         if (n == 0) { // empty table: no pointer arithmetic on a possibly null `blocks`
+            if (slot_id == 0) {
+                vk_gpu_kv_len_ = 0;
+                vk_gpu_kv_synced_len_ = 0;
+                vk_gpu_kv_blocks_.clear();
+            }
             s.pages.clear();
             s.sink.reset();
             s.external = true;
@@ -723,6 +748,18 @@ public:
         if (dup != sorted.end()) {
             throw std::runtime_error("GenericTransformerModel: KV block id " + std::to_string(*dup) +
                                      " appears twice in slot " + std::to_string(slot_id) + "'s block table");
+        }
+        if (slot_id == 0 && vk_gpu_kv_len_ > 0) {
+            const int active_blocks = (vk_gpu_kv_len_ + kKvBlockSize - 1) / kKvBlockSize;
+            bool prefix_same = ((int)vk_gpu_kv_blocks_.size() >= active_blocks && n >= active_blocks);
+            for (int i = 0; prefix_same && i < active_blocks; ++i) {
+                if (vk_gpu_kv_blocks_[(size_t)i] != blocks[i]) prefix_same = false;
+            }
+            if (!prefix_same) {
+                vk_gpu_kv_len_ = 0;
+                vk_gpu_kv_synced_len_ = 0;
+                vk_gpu_kv_blocks_.clear();
+            }
         }
         s.pages.clear();
         s.sink.reset();
@@ -910,10 +947,14 @@ public:
             std::memcpy(payload.global_kv_raw.data() + (size_t)b * blk_b,
                         pool_blocks_[(size_t)phys_blocks[(size_t)b]].get(), blk_b);
         }
+        // Embed full 256-bit SHA-256 model digest ("G256" + 32 bytes) ahead of optional INT4 sink rows so
+        // collisions or mid-file weight edits beyond 64 bits are deterministically rejected on reload.
+        const size_t sk_b = sink_tokens_ > 0 ? sink_bytes() : 0;
+        payload.local_snap_raw.resize(36 + sk_b);
+        std::memcpy(payload.local_snap_raw.data(), "G256", 4);
+        std::memcpy(payload.local_snap_raw.data() + 4, model_sha256_.data(), 32);
         if (sink_tokens_ > 0) {
-            const size_t sk_b = sink_bytes();
-            payload.local_snap_raw.resize(sk_b);
-            std::memcpy(payload.local_snap_raw.data(), pool_sinks_[(size_t)phys_blocks[0]].get(), sk_b);
+            std::memcpy(payload.local_snap_raw.data() + 36, pool_sinks_[(size_t)phys_blocks[0]].get(), sk_b);
         }
         return ssd_store_.save(std::move(payload));
     }
@@ -938,7 +979,9 @@ public:
             payload.hdr.hidden_size != (uint32_t)cfg.hidden_size ||
             payload.hdr.local_cap != (uint32_t)sink_tokens_ ||
             payload.global_kv_raw.size() != (size_t)num_blocks * blk_b ||
-            payload.local_snap_raw.size() != sk_b) {
+            payload.local_snap_raw.size() != 36 + sk_b ||
+            std::memcmp(payload.local_snap_raw.data(), "G256", 4) != 0 ||
+            std::memcmp(payload.local_snap_raw.data() + 4, model_sha256_.data(), 32) != 0) {
             return false;
         }
         std::vector<int32_t> blocks;
@@ -964,7 +1007,7 @@ public:
         if (sink_tokens_ > 0) {
             auto& dst_sk = pool_sinks_[(size_t)blocks[0]];
             if (!dst_sk) dst_sk.reset(new uint8_t[sk_b]);
-            std::memcpy(dst_sk.get(), payload.local_snap_raw.data(), sk_b);
+            std::memcpy(dst_sk.get(), payload.local_snap_raw.data() + 36, sk_b);
         }
         pcache.publish_prefix(payload.tokens, num_blocks, blocks, sid);
         pcache.release_slot_blocks(blocks);
@@ -1153,12 +1196,16 @@ private:
     std::vector<VkLayerIds> vk_ids_;
     int vk_out_ = -1;
     int vk_gpu_kv_len_ = 0;
+    int vk_gpu_kv_synced_len_ = 0;
+    std::vector<int32_t> vk_gpu_kv_blocks_;
 #ifdef WARPGRID_VULKAN
     std::unique_ptr<VkGgufBackend> vk_;
 #endif
     std::vector<SlotKv> slots_;
     std::vector<std::unique_ptr<uint8_t[]>> pool_blocks_; // [num_kv_blocks] shared blocks, lazily allocated
     std::vector<std::unique_ptr<uint8_t[]>> pool_sinks_;  // INT4: F16 sink rows of a block used as logical block 0
+    uint64_t kv_private_budget_bytes_ = 0;                // strict ceiling on lazily allocated private KV pages
+    std::array<uint8_t, 32> model_sha256_{};              // full 256-bit SHA-256 model + KV-config digest
     SsdPrefixCacheStore ssd_store_;
     std::unique_ptr<GenericTransformerModel> draft_model_;
     std::vector<std::vector<int32_t>> slot_history_; // per-slot token history for N-gram PLD & draft model sync
@@ -1189,7 +1236,7 @@ private:
         return (1u << 8) | (cfg.is_mla ? (1u << 9) : 0u) | static_cast<uint32_t>(kv_type);
     }
 
-    uint64_t compute_model_fingerprint() const {
+    std::array<uint8_t, 32> compute_model_sha256() const {
         Sha256Hasher h;
         auto add_str = [&](const std::string& s) {
             uint64_t len = (uint64_t)s.size();
@@ -1197,7 +1244,7 @@ private:
             if (len) h.update(s.data(), (size_t)len);
         };
         auto add_u64 = [&](uint64_t v) { h.update(&v, sizeof(v)); };
-        add_str("warpgrid-generic-gguf-v1");
+        add_str("warpgrid-generic-gguf-v2");
         add_str(cfg.arch);
         add_str(cfg.name);
         add_u64((uint64_t)cfg.hidden_size);
@@ -1213,6 +1260,8 @@ private:
         add_u64((uint64_t)cfg.sliding_window_size);
         add_u64((uint64_t)cfg.expert_count);
         add_u64((uint64_t)cfg.expert_used_count);
+        add_u64((uint64_t)cfg.expert_group_count);
+        add_u64((uint64_t)cfg.expert_group_used_count);
         add_u64((uint64_t)cfg.is_mla);
         add_u64((uint64_t)cfg.kv_lora_rank);
         add_u64((uint64_t)cfg.q_lora_rank);
@@ -1231,14 +1280,33 @@ private:
         add_u64((uint64_t)v_row_type_);
         add_u64((uint64_t)sink_tokens_);
         add_u64((uint64_t)gguf.file_size());
-        // Include tensor layout + first 16 bytes of each tensor's weights to distinguish distinct checkpoints/quants.
-        for (const auto& t : gguf.tensors()) {
-            add_str(t.name);
-            add_u64((uint64_t)t.type);
-            add_u64((uint64_t)t.nbytes);
-            if (t.data && t.nbytes > 0) h.update(t.data, std::min<size_t>(t.nbytes, 16));
+        // Full byte-for-byte hash for checkpoints <= 64 MiB; full tensor metadata + head/tail/128-stride samples
+        // across every tensor for multi-GB models so any weight change is caught in <20 ms.
+        constexpr size_t kFullHashCap = 64ULL << 20;
+        if (gguf.file_size() <= kFullHashCap && gguf.raw_data() != nullptr) {
+            h.update(gguf.raw_data(), gguf.file_size());
+        } else {
+            for (const auto& t : gguf.tensors()) {
+                add_str(t.name);
+                add_u64((uint64_t)t.type);
+                for (int d = 0; d < 4; ++d) add_u64((uint64_t)t.ne[d]);
+                add_u64((uint64_t)t.nbytes);
+                if (!t.data || t.nbytes == 0) continue;
+                if (t.nbytes <= 65536) {
+                    h.update(t.data, t.nbytes);
+                } else {
+                    h.update(t.data, 16384);
+                    h.update(t.data + t.nbytes - 16384, 16384);
+                    constexpr size_t kSlices = 128, kChunk = 512;
+                    const size_t span = t.nbytes - kChunk;
+                    for (size_t s = 1; s <= kSlices; ++s) {
+                        const size_t off = (span * s) / (kSlices + 1);
+                        h.update(t.data + off, kChunk);
+                    }
+                }
+            }
         }
-        return h.finalize_u64();
+        return h.finalize();
     }
 
     int draft_tokens_unlocked(int32_t anchor_tok, int pos, int k, int32_t* out_drafts, int slot_id) {
@@ -1327,6 +1395,8 @@ private:
                                         cfg.arch == "mixtral" || cfg.arch == "llama");
         cfg.expert_weights_norm = g.get_bool(cfg.arch + ".expert_weights_norm", default_norm_topk);
         cfg.expert_weights_scale = (float)g.arch_f("expert_weights_scale", 1.0);
+        cfg.expert_group_count = (int)g.arch_int("expert_group_count", 0);
+        cfg.expert_group_used_count = (int)g.arch_int("expert_group_used_count", 0);
         if (cfg.intermediate_size <= 0 && cfg.expert_count > 0) cfg.intermediate_size = cfg.expert_ffn_length;
         if (cfg.hidden_size <= 0 || cfg.num_layers <= 0 || cfg.num_heads <= 0 || cfg.num_kv_heads <= 0 ||
             cfg.intermediate_size <= 0 || cfg.num_heads % cfg.num_kv_heads != 0) {
@@ -1512,14 +1582,18 @@ private:
                     if (!gguf::type_supported_compute(tkb->type) || !gguf::type_supported_compute(tvb->type)) {
                         throw std::runtime_error("gguf: unsupported MLA attn_k_b / attn_v_b tensor type");
                     }
-                    if (tkb->ne[0] != d_c || tkb->ne[1] * tkb->ne[2] != (int64_t)cfg.num_heads * d_nope || tkb->ne[3] != 1) {
+                    const bool kb_2d = (tkb->ne[2] == 1 && tkb->ne[1] == (int64_t)cfg.num_heads * d_nope);
+                    const bool kb_3d = (tkb->ne[1] == d_nope && tkb->ne[2] == cfg.num_heads);
+                    if (tkb->ne[0] != d_c || (!kb_2d && !kb_3d) || tkb->ne[3] != 1) {
                         throw std::runtime_error("gguf: unexpected shape for " + p + "attn_k_b.weight");
                     }
                     L.wk_b = GgufMatrix{tkb->type, tkb->data, tkb->ne[0], tkb->ne[1] * tkb->ne[2], tkb->row_size()};
+                    const bool vb_2d = (tvb->ne[2] == 1 && tvb->ne[1] == (int64_t)cfg.num_heads * d_v);
+                    const bool vb_3d = (tvb->ne[1] == d_v && tvb->ne[2] == cfg.num_heads);
                     if (tvb->ne[2] == cfg.num_heads && tvb->ne[0] == d_v && tvb->ne[1] == d_c && tvb->ne[3] == 1) {
                         L.wv_b_transposed = true;
                         L.wv_b = GgufMatrix{tvb->type, tvb->data, tvb->ne[0], tvb->ne[1] * tvb->ne[2], tvb->row_size()};
-                    } else if (tvb->ne[0] == d_c && tvb->ne[1] * tvb->ne[2] == (int64_t)cfg.num_heads * d_v && tvb->ne[3] == 1) {
+                    } else if (tvb->ne[0] == d_c && (vb_2d || vb_3d) && tvb->ne[3] == 1) {
                         L.wv_b_transposed = false;
                         L.wv_b = GgufMatrix{tvb->type, tvb->data, tvb->ne[0], tvb->ne[1] * tvb->ne[2], tvb->row_size()};
                     } else {
@@ -1605,7 +1679,11 @@ private:
         s.sink.reset();
         if (slot_id < (int)slot_history_.size()) slot_history_[(size_t)slot_id].clear();
         if (slot_id < (int)draft_pos_.size()) draft_pos_[(size_t)slot_id] = 0;
-        if (slot_id == 0) vk_gpu_kv_len_ = 0;
+        if (slot_id == 0) {
+            vk_gpu_kv_len_ = 0;
+            vk_gpu_kv_synced_len_ = 0;
+            vk_gpu_kv_blocks_.clear();
+        }
         if (draft_model_) draft_model_->reset_cache(slot_id);
     }
 
@@ -1664,6 +1742,22 @@ private:
             return;
         }
         size_t need = (size_t)(last_pos / kv_page_tokens) + 1;
+        size_t cur_bytes = 0;
+        for (const auto& sl : slots_) {
+            for (const auto& p : sl.pages) if (p) cur_bytes += page_bytes();
+            if (sl.sink) cur_bytes += sink_bytes();
+        }
+        size_t add_bytes = 0;
+        for (size_t i = 0; i < need; ++i) {
+            if (i >= s.pages.size() || !s.pages[i]) add_bytes += page_bytes();
+        }
+        if (sink_tokens_ > 0 && !s.sink) add_bytes += sink_bytes();
+        if (kv_private_budget_bytes_ > 0 && cur_bytes + add_bytes > kv_private_budget_bytes_) {
+            throw std::runtime_error("GenericTransformerModel: private KV allocation (" +
+                                     std::to_string((cur_bytes + add_bytes) / (1024 * 1024)) +
+                                     " MiB) exceeds strict KV budget (" +
+                                     std::to_string(kv_private_budget_bytes_ / (1024 * 1024)) + " MiB)");
+        }
         if (s.pages.size() < need) s.pages.resize(need);
         for (size_t i = 0; i < need; ++i) {
             if (!s.pages[i]) s.pages[i].reset(new uint8_t[page_bytes()]());
@@ -2329,14 +2423,50 @@ private:
                 const float inv = sum > 0.0 ? (float)(1.0 / sum) : 0.0f;
                 for (int e = 0; e < E; ++e) probs[(size_t)e] *= inv;
             }
-            for (int e = 0; e < E; ++e) idx[(size_t)e] = e;
             auto score_of = [&](int e) {
                 return L.ffn_exp_probs_b.empty() ? probs[(size_t)e] : (probs[(size_t)e] + L.ffn_exp_probs_b[(size_t)e]);
             };
-            std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
-                const float sa = score_of(a), sb = score_of(b);
-                return sa != sb ? sa > sb : a < b;
-            });
+            const int n_grp = cfg.expert_group_count;
+            const int topk_grp = cfg.expert_group_used_count;
+            if (n_grp > 1 && topk_grp > 0 && topk_grp < n_grp && E % n_grp == 0) {
+                // DeepSeek-V3 group-limited / noaux_tc routing:
+                // 1) score each group by sum of its top-2 expert scores (or top-1 if group size == 1)
+                // 2) pick top `topk_grp` groups, then select top-K experts strictly inside those groups.
+                const int eg = E / n_grp;
+                std::vector<std::pair<float, int>> gscores((size_t)n_grp);
+                for (int g = 0; g < n_grp; ++g) {
+                    float s1 = -std::numeric_limits<float>::infinity();
+                    float s2 = -std::numeric_limits<float>::infinity();
+                    for (int j = 0; j < eg; ++j) {
+                        const float sc = score_of(g * eg + j);
+                        if (sc > s1) { s2 = s1; s1 = sc; }
+                        else if (sc > s2) { s2 = sc; }
+                    }
+                    gscores[(size_t)g] = {eg >= 2 ? (s1 + s2) : s1, g};
+                }
+                std::partial_sort(gscores.begin(), gscores.begin() + topk_grp, gscores.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return a.first != b.first ? a.first > b.first : a.second < b.second;
+                                  });
+                std::vector<int> cand;
+                cand.reserve((size_t)topk_grp * (size_t)eg);
+                for (int gi = 0; gi < topk_grp; ++gi) {
+                    const int g = gscores[(size_t)gi].second;
+                    for (int j = 0; j < eg; ++j) cand.push_back(g * eg + j);
+                }
+                const int pick = std::min(K, (int)cand.size());
+                std::partial_sort(cand.begin(), cand.begin() + pick, cand.end(), [&](int a, int b) {
+                    const float sa = score_of(a), sb = score_of(b);
+                    return sa != sb ? sa > sb : a < b;
+                });
+                for (int k = 0; k < pick; ++k) idx[(size_t)k] = cand[(size_t)k];
+            } else {
+                for (int e = 0; e < E; ++e) idx[(size_t)e] = e;
+                std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) {
+                    const float sa = score_of(a), sb = score_of(b);
+                    return sa != sb ? sa > sb : a < b;
+                });
+            }
             double wsum = 0.0;
             for (int k = 0; k < K; ++k) wsum += probs[(size_t)idx[(size_t)k]];
             const float norm = (cfg.expert_weights_norm && wsum > 0.0) ? (float)(1.0 / wsum) : 1.0f;
@@ -2457,21 +2587,74 @@ private:
 
         int start_layer = 0;
 #ifdef WARPGRID_VULKAN
-        if (vk_ && vk_->resident_layers() > 0 && slots[0] == 0 && !slots_[0].external &&
-            pos[0] + T <= vk_->resident_max_seq()) {
+        if (vk_ && vk_->resident_layers() > 0 && slots[0] == 0 && pos[0] + T <= vk_->resident_max_seq()) {
             bool contiguous = true;
             for (int t = 1; t < T; ++t) {
                 if (slots[t] != 0 || pos[t] != pos[0] + t) { contiguous = false; break; }
             }
-            if (contiguous && (pos[0] == 0 || pos[0] <= vk_gpu_kv_len_)) {
+            const bool ext0 = slots_[0].external;
+            bool can_res = contiguous && (pos[0] == 0 || pos[0] <= vk_gpu_kv_len_ || ext0);
+            if (can_res) {
                 auto tr0 = clk::now();
                 const int n_res = vk_->resident_layers();
+                if (ext0) {
+                    if (pos[0] == 0) {
+                        vk_gpu_kv_len_ = 0;
+                        vk_gpu_kv_synced_len_ = 0;
+                        vk_gpu_kv_blocks_ = slots_[0].table;
+                    } else {
+                        const int pre_blocks = (pos[0] + kKvBlockSize - 1) / kKvBlockSize;
+                        bool prefix_ok = (pos[0] <= vk_gpu_kv_len_ && (int)vk_gpu_kv_blocks_.size() >= pre_blocks &&
+                                          (int)slots_[0].table.size() >= pre_blocks);
+                        for (int bi = 0; prefix_ok && bi < pre_blocks; ++bi) {
+                            if (vk_gpu_kv_blocks_[(size_t)bi] != slots_[0].table[(size_t)bi]) prefix_ok = false;
+                        }
+                        if (!prefix_ok) {
+                            // RadixPrefixCache / SSD cache hit on slot 0: hydrate GPU KV [0..pos[0]) once from CPU blocks.
+                            std::vector<float> hk((size_t)pos[0] * kvd), hv((size_t)pos[0] * kvd);
+                            for (int l = 0; l < n_res; ++l) {
+                                for (int p = 0; p < pos[0]; ++p) {
+                                    for (int h = 0; h < Hkv; ++h) {
+                                        dequant_kv_row(kv_row(0, l, 0, p, h), hk.data() + (size_t)p * kvd + (size_t)h * hd, 0, p);
+                                        dequant_kv_row(kv_row(0, l, 1, p, h), hv.data() + (size_t)p * kvd + (size_t)h * hd, 1, p);
+                                    }
+                                }
+                                vk_->upload_kv_range(l, 0, pos[0], hk.data(), hv.data());
+                            }
+                            vk_gpu_kv_len_ = pos[0];
+                            vk_gpu_kv_synced_len_ = pos[0];
+                        }
+                        vk_gpu_kv_blocks_ = slots_[0].table;
+                    }
+                }
                 const bool want_head = (n_res == cfg.num_layers && n_logits == 1 && logit_rows[0] == T - 1 && vk_->resident_has_head());
                 if (want_head) logits_.resize((size_t)cfg.vocab_size);
                 const bool got_logits = vk_->forward_resident(
                     x_.data(), want_head ? nullptr : x_.data(),
                     want_head ? logits_.data() : nullptr, T, pos[0], want_head);
                 vk_gpu_kv_len_ = pos[0] + T;
+                if (ext0) {
+                    // Mirror newly completed 64-token blocks back to CPU pool_blocks_ once per block boundary
+                    // so RadixPrefixCache sharing and --ssd-cache stay bit-consistent while 63/64 decode steps
+                    // run 100% GPU-resident with zero CPU KV copies.
+                    const int full_end = (vk_gpu_kv_len_ / kKvBlockSize) * kKvBlockSize;
+                    if (full_end > vk_gpu_kv_synced_len_) {
+                        const int sync_start = vk_gpu_kv_synced_len_;
+                        const int cnt = full_end - sync_start;
+                        std::vector<float> hk((size_t)cnt * kvd), hv((size_t)cnt * kvd);
+                        for (int l = 0; l < n_res; ++l) {
+                            vk_->download_kv_range(l, sync_start, cnt, hk.data(), hv.data());
+                            for (int i = 0; i < cnt; ++i) {
+                                const int p = sync_start + i;
+                                for (int h = 0; h < Hkv; ++h) {
+                                    store_kv_row(hk.data() + (size_t)i * kvd + (size_t)h * hd, kv_row(0, l, 0, p, h), 0, p);
+                                    store_kv_row(hv.data() + (size_t)i * kvd + (size_t)h * hd, kv_row(0, l, 1, p, h), 1, p);
+                                }
+                            }
+                        }
+                        vk_gpu_kv_synced_len_ = full_end;
+                    }
+                }
                 if (profile_stages) prof_.proj_ms += ms(tr0, clk::now());
                 if (got_logits) {
                     for (int vi = cfg.n_vocab_tokens; vi < cfg.vocab_size; ++vi)

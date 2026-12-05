@@ -21,6 +21,7 @@
 #include "vulkan_kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -201,8 +202,34 @@ public:
     int resident_layers() const { return resident_layers_; }
     bool resident_has_head() const { return resident_layers_ > 0 && out_norm_id_ >= 0 && out_mat_id_ >= 0; }
     int resident_max_seq() const { return res_cfg_.max_kv_seq; }
-    uint64_t resident_submits() const { return resident_submits_; }
-    void reset_resident_submits() { std::lock_guard<std::mutex> lk(mu_); resident_submits_ = 0; }
+    uint64_t resident_submits() const { return resident_submits_.load(std::memory_order_relaxed); }
+    void reset_resident_submits() { resident_submits_.store(0, std::memory_order_relaxed); }
+
+    // Sync a contiguous token range [start_pos, start_pos + count) for resident layer `layer` between host
+    // FP32 buffers (layout [count, num_kv_heads * head_dim]) and the GPU KV pool. Used to hydrate GPU KV on
+    // RadixPrefixCache / SSD hits and mirror completed 64-token blocks back for OpenAIServer sharing.
+    void upload_kv_range(int layer, int start_pos, int count, const float* k_src, const float* v_src) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_ || layer < 0 || layer >= resident_layers_ || count <= 0 ||
+            start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
+            throw std::invalid_argument("VkGgufBackend::upload_kv_range: invalid range");
+        const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
+        const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
+        const uint64_t bytes = static_cast<uint64_t>(count) * kvd * 4ull;
+        kv_k_[static_cast<size_t>(layer)].upload(k_src, bytes, off);
+        kv_v_[static_cast<size_t>(layer)].upload(v_src, bytes, off);
+    }
+    void download_kv_range(int layer, int start_pos, int count, float* k_dst, float* v_dst) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!ctx_ || layer < 0 || layer >= resident_layers_ || count <= 0 ||
+            start_pos < 0 || start_pos + count > res_cfg_.max_kv_seq)
+            throw std::invalid_argument("VkGgufBackend::download_kv_range: invalid range");
+        const uint64_t kvd = static_cast<uint64_t>(res_cfg_.num_kv_heads) * static_cast<uint64_t>(res_cfg_.head_dim);
+        const uint64_t off = static_cast<uint64_t>(start_pos) * kvd * 4ull;
+        const uint64_t bytes = static_cast<uint64_t>(count) * kvd * 4ull;
+        kv_k_[static_cast<size_t>(layer)].download(k_dst, bytes, off);
+        kv_v_[static_cast<size_t>(layer)].download(v_dst, bytes, off);
+    }
 
     // Upload a 1D fp32 vector (norm weights, biases, RoPE freq pairs). Returns vec id >= 0 or -1.
     int upload_vec(const std::vector<float>& v) {
@@ -465,7 +492,7 @@ public:
 
             res_batch_->end();
             res_batch_->submit_wait();
-            ++resident_submits_;
+            resident_submits_.fetch_add(1, std::memory_order_relaxed);
 
             if (do_head) {
                 const float* src = static_cast<const float*>(rlog_.host_mapped() ? rlog_.mapped() : rslog_.mapped());
@@ -615,7 +642,7 @@ private:
     warpgrid::vulkan::VkBuf rope_freqs_buf_;
     int resident_layers_ = 0;
     int out_norm_id_ = -1, out_mat_id_ = -1;
-    uint64_t resident_submits_ = 0;
+    std::atomic<uint64_t> resident_submits_{0};
     std::unique_ptr<warpgrid::vulkan::VkBatch> res_batch_;
     warpgrid::vulkan::VkBuf rx_, rxn_, rq_, rk_, rv_, ratt_, rg_, ru_, ract_, rlog_, rsx_, rslog_;
     warpgrid::vulkan::VkBuf dx_, sx_, dy_[kMaxGroup], sy_[kMaxGroup];

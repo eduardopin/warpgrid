@@ -1,6 +1,7 @@
 #pragma once
 #include "prefix_cache.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -146,7 +147,7 @@ struct Sha256Hasher {
         }
     }
 
-    uint64_t finalize_u64() {
+    std::array<uint8_t, 32> finalize() {
         buf[buf_len++] = 0x80u;
         if (buf_len > 56) {
             std::memset(buf + buf_len, 0, 64 - buf_len);
@@ -158,7 +159,21 @@ struct Sha256Hasher {
             buf[56 + i] = static_cast<uint8_t>((total_bits >> (56 - i * 8)) & 0xFFu);
         }
         compress(buf);
-        return (static_cast<uint64_t>(state[0]) << 32) | static_cast<uint64_t>(state[1]);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4 + 0] = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
+            out[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
+            out[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
+            out[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xFFu);
+        }
+        return out;
+    }
+
+    uint64_t finalize_u64() {
+        auto d = finalize();
+        uint64_t r = 0;
+        for (int i = 0; i < 8; ++i) r = (r << 8) | static_cast<uint64_t>(d[i]);
+        return r;
     }
 };
 

@@ -8058,10 +8058,35 @@ static void test_generic_ssd_prefix_cache_roundtrip() {
             ink::PrefixMatch match;
             EXPECT_TRUE(!m_other.import_prefix_from_ssd(pkeys, pc3, match));
         }
+        // Mid-file weight mutation safety (full 256-bit SHA-256): flipping 1 byte deep inside the checkpoint
+        // (>16 B past tensor start) must deterministically invalidate the cached SSD entry.
+        if (kvt == ink::KvCacheType::F16) {
+            const std::string mutated = e7::tmp_path("tiny_ssd_mutated.gguf");
+            std::ifstream in(path, std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            EXPECT_TRUE(raw.size() > 4096);
+            raw[raw.size() - 1024] ^= 0x01u;
+            std::ofstream out(mutated, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(raw.data()), (std::streamsize)raw.size());
+            out.close();
+
+            ink::GenericTransformerModel m_mut;
+            m_mut.quiet = true;
+            m_mut.n_threads = 2;
+            m_mut.kv_type = kvt;
+            m_mut.ssd_cache_dir = sub;
+            m_mut.load(mutated, 512, 64, 2);
+            ink::RadixPrefixCache pc_mut;
+            pc_mut.init(m_mut.num_kv_blocks, m_mut.num_snapshots);
+            ink::PrefixMatch match_mut;
+            EXPECT_TRUE(!m_mut.import_prefix_from_ssd(pkeys, pc_mut, match_mut));
+            std::remove(mutated.c_str());
+        }
     }
     std::filesystem::remove_all(ssd_dir, ec);
     std::remove(path.c_str());
-    printf("  [generic-ssd] F16 + Q4+sinks NVMe roundtrip bit-exact, cross-KV fingerprint rejected\n");
+    printf("  [generic-ssd] F16 + Q4+sinks NVMe roundtrip bit-exact, cross-KV & mid-file 1-bit mutation rejected\n");
 }
 
 // ---- Frente A (Marco A3): Lossless Speculative Decoding (N-gram PLD + Draft GGUF Model) ----
@@ -8495,12 +8520,202 @@ static void test_generic_vulkan_resident_parity_and_single_submit() {
         vk.forward_logits(toks.data(), 5, 0, lv, 0);
         check_parity(lc, lv, "post-reset");
 
-        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset PASS, 1 submit/token\n",
+        // 4) OpenAIServer external block-table mode: must STILL use 1-submit/token resident execution!
+        if (variant == 0) {
+            ink::GenericTransformerModel vk_srv, cpu_srv;
+            vk_srv.quiet = cpu_srv.quiet = true;
+            vk_srv.n_threads = cpu_srv.n_threads = 2;
+            cpu_srv.q8_activations = false;
+            vk_srv.use_vulkan = true;
+            vk_srv.vulkan_device = "auto";
+            cpu_srv.load(path, 128, 64, 2);
+            vk_srv.load(path, 128, 64, 2);
+            const int32_t bt[2] = {0, 1};
+            cpu_srv.set_slot_block_table(0, bt, 2);
+            vk_srv.set_slot_block_table(0, bt, 2);
+            auto long_toks = e7::test_tokens(70, R.nV, 9530);
+            // Prefill 64 tokens (completes block 0 -> mirrors to pool_blocks_[0]), then 4 decode steps.
+            cpu_srv.forward_logits(long_toks.data(), 64, 0, lc, 0);
+            vk_srv.forward_logits(long_toks.data(), 64, 0, lv, 0);
+            EXPECT_EQ(vk_srv.vulkan_resident_submits(), (uint64_t)1);
+            check_parity(lc, lv, "ext-prefill-64");
+            for (int step = 0; step < 4; ++step) {
+                const uint64_t sb = vk_srv.vulkan_resident_submits();
+                const int p = 64 + step;
+                cpu_srv.forward_logits(&long_toks[(size_t)p], 1, p, lc, 0);
+                vk_srv.forward_logits(&long_toks[(size_t)p], 1, p, lv, 0);
+                EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb + 1);
+                check_parity(lc, lv, "ext-decode");
+            }
+            // Simulate RadixPrefixCache hit on a fresh slot-0 sequence starting at pos=64 using block 0!
+            const int32_t bt_hit[2] = {0, 2};
+            cpu_srv.set_slot_block_table(0, bt_hit, 2);
+            vk_srv.set_slot_block_table(0, bt_hit, 2);
+            const uint64_t sb_hit = vk_srv.vulkan_resident_submits();
+            cpu_srv.forward_logits(&long_toks[64], 2, 64, lc, 0);
+            vk_srv.forward_logits(&long_toks[64], 2, 64, lv, 0);
+            EXPECT_EQ(vk_srv.vulkan_resident_submits(), sb_hit + 1);
+            check_parity(lc, lv, "ext-cache-hit-rehydrate");
+        }
+
+        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset+server-ext PASS, 1 submit/token\n",
                s.arch.c_str(), vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
         std::remove(path.c_str());
     }
 }
 #endif
+
+// ---- Trio High #2: DeepSeek-V3 group-limited / noaux_tc MoE routing vs independent FP64 reference ----
+static void test_generic_deepseek_v3_group_limited_routing() {
+    using namespace ink::gguf;
+    const std::string path = e7::tmp_path("tiny_dsv3_group_moe.gguf");
+    const int D = 64, L = 1, Hq = 4, Hkv = 2, hd = 16;
+    const int E = 8, G = 4, Gused = 2, Ktop = 2, Ie = 64; // 4 groups of 2 experts, pick top-2 groups then top-2
+    const int V = 32;
+    const float eps = 1e-6f;
+    std::mt19937 rng(9601);
+    e7::GgufBuilder gb;
+    gb.string("general.architecture", "qwen3moe");
+    gb.string("general.name", "tiny-dsv3-group-moe");
+    gb.u32("qwen3moe.block_count", (uint32_t)L);
+    gb.u32("qwen3moe.embedding_length", (uint32_t)D);
+    gb.u32("qwen3moe.feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.attention.head_count", (uint32_t)Hq);
+    gb.u32("qwen3moe.attention.head_count_kv", (uint32_t)Hkv);
+    gb.u32("qwen3moe.attention.key_length", (uint32_t)hd);
+    gb.u32("qwen3moe.attention.value_length", (uint32_t)hd);
+    gb.f32("qwen3moe.attention.layer_norm_rms_epsilon", eps);
+    gb.f32("qwen3moe.rope.freq_base", 10000.0f);
+    gb.u32("qwen3moe.expert_count", (uint32_t)E);
+    gb.u32("qwen3moe.expert_used_count", (uint32_t)Ktop);
+    gb.u32("qwen3moe.expert_group_count", (uint32_t)G);
+    gb.u32("qwen3moe.expert_group_used_count", (uint32_t)Gused);
+    gb.u32("qwen3moe.expert_feed_forward_length", (uint32_t)Ie);
+    gb.u32("qwen3moe.expert_gating_func", 2); // sigmoid (DeepSeek-V3)
+    gb.boolean("qwen3moe.expert_weights_norm", true);
+    gb.f32("qwen3moe.expert_weights_scale", 2.5f);
+    std::vector<std::string> toks;
+    std::vector<int32_t> ttypes;
+    for (int i = 0; i < V; ++i) { toks.push_back("t" + std::to_string(i)); ttypes.push_back(1); }
+    gb.string("tokenizer.ggml.model", "gpt2");
+    gb.string("tokenizer.ggml.pre", "qwen2");
+    gb.arr_str("tokenizer.ggml.tokens", toks);
+    gb.arr_i32("tokenizer.ggml.token_type", ttypes);
+    gb.arr_str("tokenizer.ggml.merges", {});
+
+    auto ones_ish = [&](size_t n) { auto v = e7::randn(rng, n, 0.05f); for (auto& x : v) x += 1.0f; return v; };
+    auto emb = gb.tensor("token_embd.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.5f));
+    auto onorm = gb.tensor("output_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto out_w = gb.tensor("output.weight", {D, V}, GGML_F32, e7::randn(rng, (size_t)V * D, 0.1f));
+
+    auto an = gb.tensor("blk.0.attn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto fn = gb.tensor("blk.0.ffn_norm.weight", {D}, GGML_F32, ones_ish((size_t)D));
+    auto wq = gb.tensor("blk.0.attn_q.weight", {D, Hq * hd}, GGML_F32, e7::randn(rng, (size_t)Hq * hd * D, 0.05f));
+    auto wk = gb.tensor("blk.0.attn_k.weight", {D, Hkv * hd}, GGML_F32, e7::randn(rng, (size_t)Hkv * hd * D, 0.05f));
+    auto wv = gb.tensor("blk.0.attn_v.weight", {D, Hkv * hd}, GGML_F32, e7::randn(rng, (size_t)Hkv * hd * D, 0.05f));
+    auto wo = gb.tensor("blk.0.attn_output.weight", {Hq * hd, D}, GGML_F32, e7::randn(rng, (size_t)D * Hq * hd, 0.05f));
+    // Craft router weights near-zero + explicit exp_probs_b so:
+    // Group 0: [0.95, 0.01] -> sum=0.96 (global #1 is e0!)
+    // Group 1: [0.60, 0.59] -> sum=1.19 (rank 1 group!)
+    // Group 2: [0.58, 0.57] -> sum=1.15 (rank 2 group!)
+    // Group 3: [0.10, 0.10] -> sum=0.20
+    // Global top-2 would pick (e0, e2), whereas group-limited top-2 groups (Group 1 + Group 2) MUST pick (e2, e3)!
+    std::vector<float> router_w((size_t)E * D, 0.0f);
+    for (int e = 0; e < E; ++e) router_w[(size_t)e * D] = 0.01f * (float)(e + 1);
+    auto rw = gb.tensor("blk.0.ffn_gate_inp.weight", {D, E}, GGML_F32, router_w);
+    std::vector<float> exp_b = {0.95f, -0.45f, 0.60f, 0.59f, 0.58f, 0.57f, -0.30f, -0.30f};
+    auto eb = gb.tensor("blk.0.exp_probs_b.bias", {E}, GGML_F32, exp_b);
+    auto eg = gb.tensor("blk.0.ffn_gate_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.1f));
+    auto eu = gb.tensor("blk.0.ffn_up_exps.weight", {D, Ie, E}, GGML_F32, e7::randn(rng, (size_t)E * Ie * D, 0.1f));
+    auto ed = gb.tensor("blk.0.ffn_down_exps.weight", {Ie, D, E}, GGML_F32, e7::randn(rng, (size_t)E * D * Ie, 0.1f));
+    e7::write_bytes(path, gb.build());
+
+    // Independent FP64 reference with group-limited routing.
+    std::vector<int32_t> seq = {1, 5, 9, 13};
+    const int T = (int)seq.size();
+    std::vector<std::vector<double>> x((size_t)T, std::vector<double>((size_t)D));
+    for (int t = 0; t < T; ++t)
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] = emb[(size_t)seq[(size_t)t] * D + d];
+    std::vector<std::vector<double>> Kv((size_t)T), Vv((size_t)T);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> xn;
+        e7::ref_rms(x[(size_t)t], an, xn, eps);
+        auto q = e7::ref_matvec(wq, xn, Hq * hd);
+        auto k = e7::ref_matvec(wk, xn, Hkv * hd);
+        auto v = e7::ref_matvec(wv, xn, Hkv * hd);
+        for (int h = 0; h < Hq; ++h) e7::ref_rope(q.data() + h * hd, t, hd, 10000.0f, true);
+        for (int h = 0; h < Hkv; ++h) e7::ref_rope(k.data() + h * hd, t, hd, 10000.0f, true);
+        Kv[(size_t)t] = k; Vv[(size_t)t] = v;
+        std::vector<double> att((size_t)Hq * hd, 0.0);
+        for (int h = 0; h < Hq; ++h) {
+            int kvh = h / (Hq / Hkv);
+            std::vector<double> sc((size_t)(t + 1));
+            double mx = -1e300;
+            for (int j = 0; j <= t; ++j) {
+                double s = 0;
+                for (int d = 0; d < hd; ++d) s += q[(size_t)h * hd + d] * Kv[(size_t)j][(size_t)kvh * hd + d];
+                sc[(size_t)j] = s / std::sqrt((double)hd);
+                mx = std::max(mx, sc[(size_t)j]);
+            }
+            double sm = 0;
+            for (int j = 0; j <= t; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); sm += sc[(size_t)j]; }
+            for (int j = 0; j <= t; ++j)
+                for (int d = 0; d < hd; ++d) att[(size_t)h * hd + d] += (sc[(size_t)j] / sm) * Vv[(size_t)j][(size_t)kvh * hd + d];
+        }
+        auto o = e7::ref_matvec(wo, att, D);
+        for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += o[(size_t)d];
+        e7::ref_rms(x[(size_t)t], fn, xn, eps);
+        auto rl = e7::ref_matvec(rw, xn, E);
+        std::vector<double> pr((size_t)E), sc((size_t)E);
+        for (int e = 0; e < E; ++e) {
+            pr[(size_t)e] = 1.0 / (1.0 + std::exp(-rl[(size_t)e]));
+            sc[(size_t)e] = pr[(size_t)e] + eb[(size_t)e];
+        }
+        // Group-limited: top-2 groups by sum of top-2 scores, then top-K inside those groups.
+        std::vector<std::pair<double, int>> gs((size_t)G);
+        for (int g = 0; g < G; ++g) gs[(size_t)g] = {sc[(size_t)(g * 2)] + sc[(size_t)(g * 2 + 1)], g};
+        std::sort(gs.begin(), gs.end(), [](auto a, auto b) { return a.first > b.first; });
+        // Verify global top-1 (expert 0 in group 0) is EXCLUDED by group-limited routing!
+        EXPECT_TRUE(gs[0].second != 0 && gs[1].second != 0);
+        std::vector<int> cand = {gs[0].second * 2, gs[0].second * 2 + 1, gs[1].second * 2, gs[1].second * 2 + 1};
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) { return sc[(size_t)a] > sc[(size_t)b]; });
+        double ws = pr[(size_t)cand[0]] + pr[(size_t)cand[1]];
+        for (int k = 0; k < Ktop; ++k) {
+            int e = cand[(size_t)k];
+            double w = (pr[(size_t)e] / ws) * 2.5;
+            std::vector<float> gmat(eg.begin() + (long)e * Ie * D, eg.begin() + (long)(e + 1) * Ie * D);
+            std::vector<float> umat(eu.begin() + (long)e * Ie * D, eu.begin() + (long)(e + 1) * Ie * D);
+            std::vector<float> dmat(ed.begin() + (long)e * D * Ie, ed.begin() + (long)(e + 1) * D * Ie);
+            auto gv = e7::ref_matvec(gmat, xn, Ie), uv = e7::ref_matvec(umat, xn, Ie);
+            for (int i = 0; i < Ie; ++i) gv[(size_t)i] = gv[(size_t)i] / (1.0 + std::exp(-gv[(size_t)i])) * uv[(size_t)i];
+            auto dv = e7::ref_matvec(dmat, gv, D);
+            for (int d = 0; d < D; ++d) x[(size_t)t][(size_t)d] += w * dv[(size_t)d];
+        }
+    }
+    std::vector<double> ref_logits((size_t)T * V);
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> hn;
+        e7::ref_rms(x[(size_t)t], onorm, hn, eps);
+        auto lgt = e7::ref_matvec(out_w, hn, V);
+        std::copy(lgt.begin(), lgt.end(), ref_logits.begin() + (long)t * V);
+    }
+
+    ink::GenericTransformerModel m;
+    m.quiet = true;
+    m.n_threads = 2;
+    m.q8_activations = false;
+    m.load(path, 256, 64, 2);
+    EXPECT_EQ(m.cfg.expert_group_count, G);
+    EXPECT_EQ(m.cfg.expert_group_used_count, Gused);
+    std::vector<float> got;
+    m.forward_all_logits(seq.data(), T, 0, got, 0);
+    double maxd = 0.0;
+    const double scale = e7::max_abs(ref_logits.data(), ref_logits.size());
+    for (size_t i = 0; i < ref_logits.size(); ++i) maxd = std::max(maxd, std::fabs((double)got[i] - ref_logits[i]));
+    printf("  [dsv3-group-moe] 8E (4 groups x 2, top-2 groups, sigmoid+bias): max|diff|=%.2e (scale=%.2f) vs FP64\n", maxd, scale);
+    EXPECT_TRUE(maxd < 2e-3 * scale + 1e-4);
+    std::remove(path.c_str());
+}
 
 // ---- Frente A (Marco A4b): DeepSeek-V2/V3 MLA (compressed c_KV||k_pe + weight absorption + MoE + SSD cache) vs FP64 ----
 static void test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64() {
@@ -9073,6 +9288,7 @@ int main() {
 #ifdef WARPGRID_VULKAN
     run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
 #endif
+    run_test("test_generic_deepseek_v3_group_limited_routing", test_generic_deepseek_v3_group_limited_routing);
     run_test("test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64", test_generic_mla_deepseek_v2_forward_and_latent_kv_vs_fp64);
     run_test("test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels", test_arm64_fp16_bf16_sve2_sme2_dispatch_and_kernels);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
