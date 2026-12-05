@@ -7832,6 +7832,54 @@ static void test_tokenizer_template_dispatch_decoupling() {
     EXPECT_TRUE(!itok.parse_tool_call("   \n\t  ", fname, fargs));
 }
 
+// ---- Codex R2 regression: strict host RAM / KV budget cap (never exceeds envelope) ----
+static void test_generic_ram_kv_budget_strict_cap() {
+    const std::string path = e7::tmp_path("tiny_budget.gguf");
+    e7::TinySpec spec;
+    spec.seed = 4242;
+    (void)e7::build_tiny_gguf(spec, path);
+    // Tiny model F16: 1024 B/token -> 64-token block = 65536 B (64 KiB).
+    // Request 1024 ctx (16 blocks) with a strict 256 KiB budget (4 blocks): must clamp max_seq_len to 256.
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.kv_type = ink::KvCacheType::F16;
+        m.kv_pool_max_bytes = 256 * 1024;
+        m.load(path, 1024, 64, 4);
+        EXPECT_EQ(m.num_kv_blocks, 4);
+        EXPECT_EQ(m.max_seq_len, 256);
+    }
+    // Tighter ram_budget_gb overrides a larger kv_budget_gb (kv_budget never exceeds host_env).
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.kv_type = ink::KvCacheType::F16;
+        m.ram_budget_gb = 192.0 * 1024.0 / 1e9; // 192 KiB -> 3 blocks
+        m.kv_budget_gb = 1.0;                   // 1 GB: must NOT override ram_budget_gb
+        m.load(path, 1024, 64, 4);
+        EXPECT_EQ(m.num_kv_blocks, 3);
+        EXPECT_EQ(m.max_seq_len, 192);
+    }
+    // Budget smaller than a single 64-token block must throw instead of exceeding the limit.
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.kv_type = ink::KvCacheType::F16;
+        m.kv_pool_max_bytes = 32 * 1024;
+        bool threw = false;
+        try {
+            m.load(path, 1024, 64, 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw);
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -7945,6 +7993,7 @@ int main() {
     run_test("test_prefill_scout_external_scorer_hook_and_probe", test_prefill_scout_external_scorer_hook_and_probe);
     run_test("test_prefill_mode_cli_resolution", test_prefill_mode_cli_resolution);
     run_test("test_tokenizer_template_dispatch_decoupling", test_tokenizer_template_dispatch_decoupling);
+    run_test("test_generic_ram_kv_budget_strict_cap", test_generic_ram_kv_budget_strict_cap);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -508,27 +508,41 @@ public:
         slots_.clear();
         slots_.resize((size_t)max_slots);
 
-        // Shared block pool: every slot at max_seq_len, capped by the coordinated host memory budget
+        // Shared block pool: strictly bounded by the coordinated host memory envelope
         // (subtracting unified-memory Vulkan weights + scratch reserve so iGPUs cannot OOM Linux).
         const int blocks_per_slot = (max_seq_len + kKvBlockSize - 1) / kKvBlockSize;
         const int64_t full_blocks = (int64_t)max_slots * blocks_per_slot;
-        size_t budget = kv_pool_max_bytes;
-        if (budget == 0) {
-            uint64_t vk_host_used = 0;
+        uint64_t vk_host_used = 0;
 #ifdef WARPGRID_VULKAN
-            if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
-                vk_host_used = vk_->resident_bytes() + (256ull << 20);
-            }
-#endif
-            uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
-            if (kv_budget_gb > 0.0) {
-                const uint64_t kv_cap = static_cast<uint64_t>(kv_budget_gb * 1e9);
-                rem = rem > 0 ? std::min(rem, kv_cap) : kv_cap;
-            }
-            budget = rem > 0 ? static_cast<size_t>(rem) : static_cast<size_t>(blocks_per_slot) * block_bytes();
+        if (vk_ && vk_->ready() && vk_->shares_host_ram()) {
+            vk_host_used = vk_->resident_bytes() + (256ull << 20);
         }
-        const int64_t cap_blocks = (int64_t)std::min<size_t>(budget / std::max<size_t>(1, block_bytes()), (size_t)INT32_MAX);
-        num_kv_blocks = (int)std::max<int64_t>(blocks_per_slot, std::min(full_blocks, cap_blocks));
+#endif
+        uint64_t rem = host_env > vk_host_used ? (host_env - vk_host_used) : 0;
+        if (kv_budget_gb > 0.0) {
+            rem = std::min(rem, static_cast<uint64_t>(kv_budget_gb * 1e9));
+        }
+        if (kv_pool_max_bytes > 0) {
+            rem = std::min<uint64_t>(rem, kv_pool_max_bytes);
+        }
+        const uint64_t sink_reserve = sink_tokens_ > 0 ? static_cast<uint64_t>(max_slots) * sink_bytes() : 0;
+        const uint64_t blk_budget = rem > sink_reserve ? (rem - sink_reserve) : 0;
+        const size_t blk_sz = std::max<size_t>(1, block_bytes());
+        const int64_t cap_blocks = (int64_t)std::min<uint64_t>(blk_budget / blk_sz, (uint64_t)INT32_MAX);
+        if (cap_blocks < 1) {
+            throw std::runtime_error("GenericTransformerModel: effective KV memory budget (" +
+                                     std::to_string(rem / (1024 * 1024)) + " MiB) cannot fit even one " +
+                                     std::to_string(kKvBlockSize) + "-token KV block; raise --ram-budget / --kv-budget-gb");
+        }
+        if (cap_blocks < blocks_per_slot) {
+            const int clamped_seq = (int)std::min<int64_t>((int64_t)max_seq_len, cap_blocks * kKvBlockSize);
+            if (!quiet) {
+                fprintf(stderr, "[generic] clamping max_seq_len %d -> %d to stay strictly within %.2f GB KV budget\n",
+                        max_seq_len, clamped_seq, (double)rem / 1e9);
+            }
+            max_seq_len = clamped_seq;
+        }
+        num_kv_blocks = (int)std::min(full_blocks, cap_blocks);
         num_snapshots = num_kv_blocks;
         pool_blocks_.clear();
         pool_blocks_.resize((size_t)num_kv_blocks);
