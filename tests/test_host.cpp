@@ -5209,6 +5209,7 @@ struct TinySpec {
     int meta_no_rope_step = -1;  // >= 0: write <arch>.rope.no_rope_layer_step
     int ref_no_rope_step = 0;    // NoPE period the f64 reference applies
     int sliding_window = 0;      // > 0: write <arch>.attention.sliding_window (the reference applies it too)
+    bool vk_all_quants = false;  // use Vulkan-offloadable quants for ffn_up (Q4_1) and output (Q6_K)
 };
 
 static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
@@ -5267,7 +5268,8 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
     R.onorm = gb.tensor("output_norm.weight", {R.D}, GGML_F32, ones_ish((size_t)R.D));
     if (sp.rope_freqs > 0.0f) gb.tensor("rope_freqs.weight", {R.hd / 2}, GGML_F32, std::vector<float>((size_t)R.hd / 2, sp.rope_freqs));
     if (sp.tied) R.out = R.emb;
-    else R.out = gb.tensor("output.weight", {R.D, R.V}, GGML_BF16, randn(rng, (size_t)R.V * R.D, 0.08f));
+    else R.out = gb.tensor("output.weight", {R.D, R.V}, sp.vk_all_quants ? GGML_Q6_K : GGML_BF16,
+                           randn(rng, (size_t)R.V * R.D, 0.08f));
     for (int l = 0; l < R.L; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         RefLayer Lr;
@@ -5288,7 +5290,8 @@ static RefModel build_tiny_gguf(const TinySpec& sp, const std::string& path) {
         }
         Lr.wg = gb.tensor(p + "ffn_gate.weight", {R.D, R.I}, sp.legacy_quants ? GGML_Q4_1 : GGML_Q4_0,
                           randn(rng, (size_t)R.I * R.D, 0.08f));
-        Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I}, sp.legacy_quants ? GGML_Q5_0 : GGML_F16,
+        Lr.wu = gb.tensor(p + "ffn_up.weight", {R.D, R.I},
+                          sp.legacy_quants ? GGML_Q5_0 : (sp.vk_all_quants ? GGML_Q4_1 : GGML_F16),
                           randn(rng, (size_t)R.I * R.D, 0.08f));
         Lr.wd = gb.tensor(p + "ffn_down.weight", {R.I, R.D}, sp.legacy_quants ? GGML_Q5_1 : GGML_Q5_K,
                           randn(rng, (size_t)R.D * R.I, 0.06f));
@@ -8351,6 +8354,88 @@ static void test_arm64_i8mm_and_4x8_neon_gemm_bit_exact() {
 #endif
 }
 
+#ifdef WARPGRID_VULKAN
+// ---- Frente A (Marco A1): Vulkan Full-Layer Resident + Q5_K end-to-end parity & 1-submit/token ----
+static void test_generic_vulkan_resident_parity_and_single_submit() {
+    for (int variant = 0; variant < 2; ++variant) {
+        e7::TinySpec s;
+        s.arch = (variant == 0) ? "llama" : "qwen2";
+        s.bias = (variant == 1);
+        s.sliding_window = (variant == 1) ? 4 : 0;
+        s.vk_all_quants = true;
+        s.seed = 9510 + variant;
+        // TinySpec mixes Q4_K / Q5_K / Q6_K / Q8_0 matrices across layers (exercises new SPIR-V Q5_K too).
+        const std::string path = e7::tmp_path(variant == 0 ? "vk_res_llama.gguf" : "vk_res_qwen2_sw.gguf");
+        const e7::RefModel R = e7::build_tiny_gguf(s, path);
+
+        ink::GenericTransformerModel cpu, vk;
+        cpu.quiet = vk.quiet = true;
+        cpu.n_threads = vk.n_threads = 2;
+        cpu.q8_activations = false; // compare FP32 CPU reference vs FP32 Vulkan activations
+        vk.use_vulkan = true;
+        vk.vulkan_device = "auto";
+        cpu.load(path, 64, 64, 2);
+        try {
+            vk.load(path, 64, 64, 2);
+        } catch (const std::exception& e) {
+            printf("  [vk-resident] skipping (%s)\n", e.what());
+            std::remove(path.c_str());
+            return;
+        }
+
+        EXPECT_EQ(vk.vulkan_resident_layers(), vk.cfg.num_layers);
+        EXPECT_TRUE(vk.vulkan_resident_has_head());
+        EXPECT_EQ(vk.vulkan_resident_submits(), (uint64_t)0);
+
+        auto toks = e7::test_tokens(11, R.nV, 9520 + variant);
+        std::vector<float> lc, lv;
+        // 1) 7-token prefill -> exactly 1 Vulkan submit (0 intermediate CPU round-trips).
+        cpu.forward_logits(toks.data(), 7, 0, lc, 0);
+        vk.forward_logits(toks.data(), 7, 0, lv, 0);
+        EXPECT_EQ(vk.vulkan_resident_submits(), (uint64_t)1);
+
+        auto check_parity = [&](const std::vector<float>& a, const std::vector<float>& b, const char* tag) {
+            double maxd = 0.0, scale = 0.0;
+            int ac = 0, av = 0;
+            for (int v = 0; v < R.nV; ++v) {
+                maxd = std::max(maxd, (double)std::fabs(a[(size_t)v] - b[(size_t)v]));
+                scale = std::max(scale, (double)std::fabs(a[(size_t)v]));
+                if (a[(size_t)v] > a[(size_t)ac]) ac = v;
+                if (b[(size_t)v] > b[(size_t)av]) av = v;
+            }
+            const double cos = e7::cosine(b.data(), a.data(), R.nV);
+            if (!(maxd <= 5e-3 * scale + 1e-4 && cos > 0.9999 && ac == av)) {
+                fprintf(stderr, "  [vk-resident] %s mismatch: maxd=%.3e scale=%.3f cos=%.6f argmax=%d vs %d\n",
+                        tag, maxd, scale, cos, av, ac);
+                EXPECT_TRUE(false);
+            }
+        };
+        check_parity(lc, lv, "prefill");
+
+        // 2) 4 decode steps -> each step executes in EXACTLY 1 Vulkan submit, matching CPU argmax & logits.
+        for (int step = 0; step < 4; ++step) {
+            const uint64_t before = vk.vulkan_resident_submits();
+            const int pos = 7 + step;
+            cpu.forward_logits(&toks[(size_t)pos], 1, pos, lc, 0);
+            vk.forward_logits(&toks[(size_t)pos], 1, pos, lv, 0);
+            EXPECT_EQ(vk.vulkan_resident_submits(), before + 1);
+            check_parity(lc, lv, "decode");
+        }
+
+        // 3) Reset cache and re-run to verify GPU KV state resets cleanly.
+        cpu.reset_cache(0);
+        vk.reset_cache(0);
+        cpu.forward_logits(toks.data(), 5, 0, lc, 0);
+        vk.forward_logits(toks.data(), 5, 0, lv, 0);
+        check_parity(lc, lv, "post-reset");
+
+        printf("  [vk-resident] %s (backend=%s, resident=%d/%d+head): prefill+4 decode+reset PASS, 1 submit/token\n",
+               s.arch.c_str(), vk.backend_name(), vk.vulkan_resident_layers(), vk.cfg.num_layers);
+        std::remove(path.c_str());
+    }
+}
+#endif
+
 int main() {
     run_test("test_json_roundtrip_and_escaping", test_json_roundtrip_and_escaping);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
@@ -8469,6 +8554,9 @@ int main() {
     run_test("test_generic_speculative_decoding_ngram_and_draft_gguf", test_generic_speculative_decoding_ngram_and_draft_gguf);
     run_test("test_generic_moe_gguf_forward_vs_fp64", test_generic_moe_gguf_forward_vs_fp64);
     run_test("test_arm64_i8mm_and_4x8_neon_gemm_bit_exact", test_arm64_i8mm_and_4x8_neon_gemm_bit_exact);
+#ifdef WARPGRID_VULKAN
+    run_test("test_generic_vulkan_resident_parity_and_single_submit", test_generic_vulkan_resident_parity_and_single_submit);
+#endif
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
