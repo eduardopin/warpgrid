@@ -254,6 +254,7 @@ int main(int argc, char** argv) {
     bool use_vulkan = false;
     std::string vulkan_device;
     int cpu_threads = 0;
+    std::string cpu_isa = "auto";
     int cpu_moe_max_m = -1;
     std::string ssd_cache_dir;
     double ssd_cache_gb = 8.0;
@@ -352,6 +353,7 @@ int main(int argc, char** argv) {
         else if (a == "--vulkan-device" && i + 1 < argc) { vulkan_device = argv[++i]; use_vulkan = true; }
         else if (a == "--ram-budget" && i + 1 < argc) ram_budget_gb = std::stod(argv[++i]);
         else if (a == "--cpu-threads" && i + 1 < argc) cpu_threads = std::stoi(argv[++i]);
+        else if (a == "--cpu-isa" && i + 1 < argc) cpu_isa = argv[++i];
         else if (a == "--cpu-moe-max-m" && i + 1 < argc) cpu_moe_max_m = std::stoi(argv[++i]);
         else if (a == "--ssd-cache" && i + 1 < argc) ssd_cache_dir = argv[++i];
         else if (a == "--ssd-cache-gb" && i + 1 < argc) ssd_cache_gb = std::stod(argv[++i]);
@@ -378,7 +380,8 @@ int main(int argc, char** argv) {
                     "                         default: discrete > integrated GPU. --vram-budget <GB> caps the weights\n"
                     "  --ssd-cache <dir>      Persistent NVMe prefix cache directory (--ssd-cache-gb N sets quota)\n"
                     "  --spec-ngram           GGUF engine: zero-RAM lossless prompt-lookup N-gram speculative decoding\n"
-                    "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n",
+                    "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
+                    "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n",
                     argv[0]);
             return 0;
         }
@@ -431,6 +434,13 @@ int main(int argc, char** argv) {
     (void)prefill_exact_tail;
     const ink::PrefillScoutConfig scout_cfg = pm.scout;
     ink::PrefillScout prefill_scout(scout_cfg);
+
+    try {
+        ink::gguf::q8_isa_override() = ink::gguf::parse_cpu_isa(cpu_isa);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "Error: %s\n", e.what());
+        return 1;
+    }
 
     if (model_dir.empty()) {
         fprintf(stderr, "Usage: %s --model <snapshot_dir|model.gguf> [--port 8888] [--api-key <key>] [--max-seq-len 32768] [--bench]\n"
