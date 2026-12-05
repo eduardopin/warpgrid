@@ -7862,6 +7862,27 @@ static void test_generic_ram_kv_budget_strict_cap() {
         EXPECT_EQ(m.num_kv_blocks, 3);
         EXPECT_EQ(m.max_seq_len, 192);
     }
+    // Q4 KV: rotating every physical block as table[0] allocates a persistent sink on each block;
+    // strict cap must account for block_bytes() + sink_bytes() so kv_bytes_allocated() never exceeds budget.
+    {
+        ink::GenericTransformerModel m;
+        m.quiet = true;
+        m.n_threads = 2;
+        m.kv_type = ink::KvCacheType::Q4;
+        // Tiny model Q4: 432 B/tok -> block_bytes = 27648 B; 16 F16 sink tokens -> sink_bytes = 16384 B; total = 44032 B/block.
+        const size_t tight_budget = 3 * 44032 + 1000; // fits at most 3 blocks incl. persistent sinks
+        m.kv_pool_max_bytes = tight_budget;
+        m.load(path, 1024, 64, 2);
+        EXPECT_EQ(m.num_kv_blocks, 3);
+        EXPECT_EQ(m.max_seq_len, 192);
+        int32_t tok = 1;
+        for (int b = 0; b < m.num_kv_blocks; ++b) {
+            int32_t tbl[1] = {b};
+            m.set_slot_block_table(0, tbl, 1);
+            (void)m.forward_and_greedy(&tok, 1, 0, 0);
+        }
+        EXPECT_TRUE(m.kv_bytes_allocated() <= tight_budget);
+    }
     // Budget smaller than a single 64-token block must throw instead of exceeding the limit.
     {
         ink::GenericTransformerModel m;

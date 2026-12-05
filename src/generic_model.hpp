@@ -525,10 +525,8 @@ public:
         if (kv_pool_max_bytes > 0) {
             rem = std::min<uint64_t>(rem, kv_pool_max_bytes);
         }
-        const uint64_t sink_reserve = sink_tokens_ > 0 ? static_cast<uint64_t>(max_slots) * sink_bytes() : 0;
-        const uint64_t blk_budget = rem > sink_reserve ? (rem - sink_reserve) : 0;
-        const size_t blk_sz = std::max<size_t>(1, block_bytes());
-        const int64_t cap_blocks = (int64_t)std::min<uint64_t>(blk_budget / blk_sz, (uint64_t)INT32_MAX);
+        const size_t blk_sz = std::max<size_t>(1, block_bytes() + (sink_tokens_ > 0 ? sink_bytes() : 0));
+        const int64_t cap_blocks = (int64_t)std::min<uint64_t>(rem / blk_sz, (uint64_t)INT32_MAX);
         if (cap_blocks < 1) {
             throw std::runtime_error("GenericTransformerModel: effective KV memory budget (" +
                                      std::to_string(rem / (1024 * 1024)) + " MiB) cannot fit even one " +
