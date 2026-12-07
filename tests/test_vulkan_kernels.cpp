@@ -96,7 +96,7 @@ void host_tests() {
     }
     // SPIR-V table sanity + structural validation of every module
     const auto& shaders = spirv::shaders();
-    bool ok = static_cast<uint32_t>(Kernel::count) == 12 && shaders.size() == 12;
+    bool ok = static_cast<uint32_t>(Kernel::count) == 17 && shaders.size() == 17;
     std::string why;
     for (const auto& s : shaders) {
         ok = ok && s.code.size() > 5 && s.code[0] == 0x07230203u && s.code[1] == 0x00010000u && s.code[4] == 0 &&
@@ -105,7 +105,7 @@ void host_tests() {
         const std::string v = spirv::validate(s.code);
         if (!v.empty()) why += std::string(" ") + s.name + ": " + v;
     }
-    report(ok && why.empty(), "12 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
+    report(ok && why.empty(), "17 SPIR-V 1.0 modules: magic, version, schema, ids, layout, bindings, push <= 128 B" + why);
     // 6 of the 7 Loop-3A kernels are bit-identical to the SPIR-V that shipped before the C++ builder
     // (FNV-1a 64 of the words of the former generated header). gemv_f32 (was 999 words,
     // 0xad743f6d5a3229e6) changed on purpose in M2B: it gained the batched token dimension (WorkgroupId.z).
@@ -321,20 +321,18 @@ uint32_t ggml_type_of(GgufFmt f) {
         case GgufFmt::Q4_1: return ink::gguf::GGML_Q4_1;
         case GgufFmt::Q8_0: return ink::gguf::GGML_Q8_0;
         case GgufFmt::Q4_K: return ink::gguf::GGML_Q4_K;
+        case GgufFmt::Q5_K: return ink::gguf::GGML_Q5_K;
         default: return ink::gguf::GGML_Q6_K;
     }
 }
 
-// Native GGUF Q8_0 (34 B) / Q4_K (144 B) / Q6_K (210 B) GEMV (T = 1) and batched GEMM (T = 4) straight
-// from raw ggml bytes (src/gguf_loader.hpp quantize_row), against a double golden over the CPU engine's
-// own dequant_row floats; batched T = 4 for gemv_f32 / Q4_0 / Q4_1 too. Odd block counts give Q8_0 /
-// Q6_K rows of 2 mod 4 bytes (half-word aligned blocks and a padded tail); M % 8 != 0 hits tail rows.
+// Native GGUF Q8_0 (34 B) / Q4_K (144 B) / Q5_K (176 B) / Q6_K (210 B) GEMV (T = 1) and batched GEMM (T = 4)
 void gguf_kquant_parity(VkContext& ctx, const VkKernels& k, Rng& rng) {
     using Shape = std::pair<uint32_t, uint32_t>;
     const std::vector<Shape> s32 = {{513, 2048}, {77, 4128}, {1, 32}, {3, 96}, {9, 352}};
     const std::vector<Shape> s256 = {{513, 2048}, {77, 768}, {1, 256}, {9, 1280}, {130, 4352}};
-    for (GgufFmt f : {GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q6_K, GgufFmt::Q4_0, GgufFmt::Q4_1}) {
-        const bool fresh = f == GgufFmt::Q8_0 || f == GgufFmt::Q4_K || f == GgufFmt::Q6_K;
+    for (GgufFmt f : {GgufFmt::Q8_0, GgufFmt::Q4_K, GgufFmt::Q5_K, GgufFmt::Q6_K, GgufFmt::Q4_0, GgufFmt::Q4_1}) {
+        const bool fresh = f == GgufFmt::Q8_0 || f == GgufFmt::Q4_K || f == GgufFmt::Q5_K || f == GgufFmt::Q6_K;
         const auto& shapes = gguf_fmt_block_elems(f) == 32 ? s32 : s256;
         const uint32_t type = ggml_type_of(f);
         char fname[48];
@@ -761,8 +759,94 @@ DeviceSummary run_device(const Instance& inst, const DeviceInfo& di, const Optio
     try {
         VkContext ctx(inst, di);
         VkKernels k(ctx);
-        report(true, "9 compute pipelines created from runtime-built SPIR-V");
+        report(true, "17 compute pipelines created from runtime-built SPIR-V");
         kernel_parity(ctx, k);
+        // Marco A1 full-layer resident kernels parity: rope_batch (NeoX + Llama norm), add_bias, kv_write, attn_causal.
+        {
+            Rng rrng(7711);
+            const uint32_t T = 4, Hq = 8, Hkv = 2, D = 64, pos0 = 137;
+            const float theta = 500000.0f, mscale = 1.05f;
+            auto fr = VkKernels::rope_freq_table(D, theta);
+            VkBuf bfr(ctx, fr.size() * 4);
+            bfr.upload(fr);
+            for (bool neox : {true, false}) {
+                auto x = rand_vec(rrng, size_t(T) * Hq * D, -2.0f, 2.0f);
+                auto want = x;
+                for (uint32_t t = 0; t < T; ++t) {
+                    for (uint32_t h = 0; h < Hq; ++h) {
+                        float* p = want.data() + (size_t(t) * Hq + h) * D;
+                        for (uint32_t i = 0; i < D / 2; ++i) {
+                            const double ang = double(pos0 + t) * std::pow(double(theta), -2.0 * i / double(D));
+                            const double c = std::cos(ang) * mscale, s = std::sin(ang) * mscale;
+                            const uint32_t i0 = neox ? i : 2 * i, i1 = neox ? (i + D / 2) : (2 * i + 1);
+                            const double v0 = p[i0], v1 = p[i1];
+                            p[i0] = static_cast<float>(v0 * c - v1 * s);
+                            p[i1] = static_cast<float>(v0 * s + v1 * c);
+                        }
+                    }
+                }
+                VkBuf bx(ctx, x.size() * 4);
+                bx.upload(x);
+                VkBatch b(ctx, 8);
+                b.begin();
+                k.rope_batch(b, bx, bfr, pos0, D, Hq, D, neox, mscale, T);
+                b.end();
+                b.submit_wait();
+                auto got = bx.download_vec<float>(x.size());
+                parity(neox ? "rope_batch_f32 (NeoX T=4 + mscale)" : "rope_batch_f32 (Llama-norm T=4 + mscale)", got, want);
+            }
+            // add_bias_f32 (T=4)
+            {
+                const uint32_t N = 513;
+                auto y = rand_vec(rrng, size_t(T) * N, -1.0f, 1.0f), bs = rand_vec(rrng, N, -0.5f, 0.5f);
+                auto want = y;
+                for (uint32_t t = 0; t < T; ++t)
+                    for (uint32_t i = 0; i < N; ++i) want[size_t(t) * N + i] += bs[i];
+                VkBuf by(ctx, y.size() * 4), bb(ctx, bs.size() * 4);
+                by.upload(y); bb.upload(bs);
+                VkBatch b(ctx, 8);
+                b.begin();
+                k.add_bias(b, by, bb, N, T);
+                b.end();
+                b.submit_wait();
+                parity("add_bias_f32 (T=4 N=513)", by.download_vec<float>(y.size()), want);
+            }
+            // kv_write_f32 + attn_causal_f32 (full causal + sliding window)
+            {
+                const uint32_t S0 = 12, kvd = Hkv * D, qd = Hq * D;
+                auto Kfull = rand_vec(rrng, size_t(S0 + T) * kvd, -1.0f, 1.0f);
+                auto Vfull = rand_vec(rrng, size_t(S0 + T) * kvd, -1.0f, 1.0f);
+                auto Q = rand_vec(rrng, size_t(T) * qd, -1.0f, 1.0f);
+                std::vector<float> Knew(Kfull.begin() + S0 * kvd, Kfull.end());
+                std::vector<float> Vnew(Vfull.begin() + S0 * kvd, Vfull.end());
+                std::vector<float> Kinit = Kfull, Vinit = Vfull;
+                for (size_t i = size_t(S0) * kvd; i < Kinit.size(); ++i) { Kinit[i] = 0.0f; Vinit[i] = 0.0f; }
+                VkBuf bK(ctx, Kinit.size() * 4), bV(ctx, Vinit.size() * 4), bKn(ctx, Knew.size() * 4),
+                      bVn(ctx, Vnew.size() * 4), bQ(ctx, Q.size() * 4), bO(ctx, Q.size() * 4);
+                bK.upload(Kinit); bV.upload(Vinit); bKn.upload(Knew); bVn.upload(Vnew); bQ.upload(Q);
+                const float scale = 1.0f / std::sqrt(float(D));
+                for (uint32_t win : {0u, 6u}) {
+                    VkBatch b(ctx, 8);
+                    b.begin();
+                    k.kv_write(b, bKn, bVn, bK, bV, S0, kvd, T);
+                    b.barrier();
+                    k.attn_causal(b, bQ, bK, bV, bO, S0, Hq, Hkv, D, win, scale, T);
+                    b.end();
+                    b.submit_wait();
+                    std::vector<float> want(size_t(T) * qd);
+                    for (uint32_t t = 0; t < T; ++t) {
+                        const uint32_t end_p = S0 + t + 1;
+                        const uint32_t lo = (win > 0 && end_p > win) ? (end_p - win) : 0;
+                        ref::attn_decode(Q.data() + size_t(t) * qd, Kfull.data() + size_t(lo) * kvd,
+                                         Vfull.data() + size_t(lo) * kvd, want.data() + size_t(t) * qd,
+                                         end_p - lo, Hq, Hkv, D, scale);
+                    }
+                    parity(win == 0 ? "kv_write + attn_causal_f32 (full causal T=4)"
+                                    : "kv_write + attn_causal_f32 (sliding window=6 T=4)",
+                           bO.download_vec<float>(want.size()), want);
+                }
+            }
+        }
         concurrency_test(ctx, k);
 
         if (opt.bench) {
