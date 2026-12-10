@@ -134,9 +134,10 @@ LDFLAGS := $(CUDA_LIB_FLAGS) -lcublas -lcublasLt -lpthread -ldl
 INKLING_CUDA_SRCS := src/models/inkling/cuda/model.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/vision.cu src/sealkv.cu
 QWEN4_CUDA_SRCS := src/models/qwen4/cuda/model.cu src/models/qwen4/cuda/kernels.cu src/models/qwen4/cuda/dflash2.cu
 ERGO_CUDA_SRCS := src/models/ergo/cuda/model.cu src/models/ergo/cuda/kernels.cu
-SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS)
+DEEPSEEK_V4_CUDA_SRCS := src/models/deepseek_v4/cuda/model.cu src/models/deepseek_v4/cuda/kernels.cu
+SRCS := src/main.cpp $(INKLING_CUDA_SRCS) $(QWEN4_CUDA_SRCS) $(ERGO_CUDA_SRCS) $(DEEPSEEK_V4_CUDA_SRCS)
 
-CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp
+CUDA_HDRS := src/models/inkling/cuda/kernels.cuh src/models/inkling/cuda/quant_q3_q2.cuh src/sealkv.cuh src/cpu_moe.hpp src/tier_manager.hpp src/models/inkling/cuda/dspark.hpp src/models/inkling/cuda/vision.hpp src/models/qwen4/cuda/model.hpp src/models/qwen4/cuda/kernels.cuh src/models/qwen4/cuda/dflash2.hpp src/models/ergo/cuda/model.hpp src/models/ergo/cuda/kernels.cuh src/models/ergo/cuda/tier_pool.hpp src/models/deepseek_v4/cuda/model.hpp src/models/deepseek_v4/cuda/kernels.cuh src/models/deepseek_v4/cuda/tier_manager.hpp
 
 all: $(TARGET)
 
@@ -149,12 +150,16 @@ tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc $(COMMON_HDRS)
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu $(CUDA_HDRS) $(COMMON_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu -o tests/test_dflash2_cuda $(LDFLAGS)
 
-test: tests/test_host tests/test_dflash2_cuda
+tests/test_deepseek_v4_cuda: tests/test_deepseek_v4_cuda.cu $(DEEPSEEK_V4_CUDA_SRCS) src/models/deepseek_v4/config.hpp src/models/deepseek_v4/cpu_model.hpp src/models/deepseek_v4/cuda/model.hpp src/models/deepseek_v4/cuda/kernels.cuh src/models/deepseek_v4/cuda/tier_manager.hpp src/tier_manager.hpp src/safetensors.hpp src/json.hpp
+	$(NVCC) $(CXXFLAGS) $(GENCODE) tests/test_deepseek_v4_cuda.cu $(DEEPSEEK_V4_CUDA_SRCS) -o tests/test_deepseek_v4_cuda $(LDFLAGS)
+
+test: tests/test_host tests/test_dflash2_cuda tests/test_deepseek_v4_cuda
 	./tests/test_host
 	./tests/test_dflash2_cuda
+	./tests/test_deepseek_v4_cuda
 
 clean:
-	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda
+	rm -f $(TARGET) tests/test_host tests/test_dflash2_cuda tests/test_deepseek_v4_cuda tests/test_deepseek_v4
 endif
 endif
 
