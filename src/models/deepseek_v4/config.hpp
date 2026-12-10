@@ -161,6 +161,12 @@ struct DeepSeekV4Config {
     std::vector<int> dspark_target_layer_ids = {40, 41, 42};
     int dspark_markov_rank = 256;
 
+    // Compatibility fields for OpenAIServer<ModelT>
+    int unpadded_vocab_size = 129280;
+    int sliding_window_size = 512;
+    int rel_extent = 0;
+    float final_logit_softcapping = 0.0f;
+
     int nope_head_dim() const { return head_dim - qk_rope_head_dim; }
 
     int compress_ratio_for(int layer_id) const {
@@ -415,6 +421,8 @@ struct DeepSeekV4Config {
             c.head_dim <= 0 || c.o_groups <= 0 || (c.num_attention_heads % c.o_groups) != 0) {
             throw std::runtime_error("Invalid DeepSeekV4Config dimensions");
         }
+        c.unpadded_vocab_size = c.vocab_size;
+        c.sliding_window_size = c.sliding_window;
         return c;
     }
 
@@ -424,6 +432,28 @@ struct DeepSeekV4Config {
         std::ostringstream ss;
         ss << f.rdbuf();
         return from_json(json::parse(ss.str()));
+    }
+
+    static bool is_deepseek_v4_model_dir(const std::string& model_dir) {
+        std::ifstream f(model_dir + "/config.json");
+        if (!f) return false;
+        std::stringstream ss;
+        ss << f.rdbuf();
+        try {
+            auto root = json::parse(ss.str());
+            if (root.contains("model_type") && root["model_type"].is_string()) {
+                const auto& mt = root["model_type"].as_str();
+                if (mt == "deepseek_v4" || mt == "deepseek4") return true;
+            }
+            if (root.contains("architectures") && root["architectures"].is_array()) {
+                for (const auto& a : root["architectures"].arr) {
+                    if (a.is_string() && a.as_str().find("DeepseekV4ForCausalLM") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+        } catch (...) {}
+        return false;
     }
 };
 

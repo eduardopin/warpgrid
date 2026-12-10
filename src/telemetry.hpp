@@ -709,6 +709,7 @@ public:
             auto n = [](double v) { return json::Value{json::Value::Number, false, std::isfinite(v) ? v : 0.0}; };
             auto b = [](bool v) { return json::Value{json::Value::Bool, v, 0}; };
             rp["available"] = b(s.profile_set);
+            rp["precision_tier"] = str(p.precision_tier);
             rp["kv_format"] = str(p.kv_format);
             rp["kv_compression_ratio"] = n(p.kv_compression_ratio);
             rp["kv_bytes_per_token"] = n(p.kv_bytes_per_token);
@@ -720,6 +721,7 @@ public:
             rp["low_mem"] = b(p.low_mem);
             rp["hybrid_moe"] = b(p.hybrid_moe);
             rp["vram_expert_slots"] = n(p.vram_expert_slots);
+            rp["ram_expert_slots"] = n(p.ram_expert_slots);
             rp["total_experts"] = n(p.total_experts);
             rp["cal_h2d_ms"] = n(p.cal_h2d_ms);
             rp["cal_cpu_m1_ms"] = n(p.cal_cpu_m1_ms);

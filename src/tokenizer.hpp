@@ -1,6 +1,7 @@
 #pragma once
 #include "json.hpp"
 #include "unicode_tables.hpp"
+#include "models/deepseek_v4/encoding.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
@@ -808,7 +809,7 @@ private:
 public:
     // ChatML: Qwen2/2.5/3/3.5 (<|im_start|>...); DeepSeekR1: R1 / R1-Distill (<｜User｜>/<｜Assistant｜>);
     // Llama3: <|start_header_id|>...<|eot_id|>.
-    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3 };
+    enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, DeepSeekV4 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
     // ChatML thinking style: 0 = none (Qwen2/2.5), 1 = Qwen3 (model opens <think>), 2 = Qwen3.5 (prompt opens <think>)
     int chatml_think_mode = 0;
@@ -833,7 +834,7 @@ public:
     // Templates whose assistant turns use <think>...</think> and <tool_call> tags (stream parser mode).
     bool uses_think_tags() const {
         return chat_template == ChatTemplate::Qwen4 || chat_template == ChatTemplate::ChatML ||
-               chat_template == ChatTemplate::DeepSeekR1;
+               chat_template == ChatTemplate::DeepSeekR1 || chat_template == ChatTemplate::DeepSeekV4;
     }
 
     // True when the rendered prompt leaves a <think> block open (generation starts inside reasoning).
@@ -909,6 +910,23 @@ public:
             content_text_id = -1;
             invoke_tool_id = find_sp("<tool_call>", -1);
             tool_call_end_id = find_sp("</tool_call>", -1);
+            message_model_id = -1;
+            return;
+        }
+        if (tpl == ChatTemplate::DeepSeekV4) {
+            auto find_sp = [&](const std::string& s, int32_t fallback) -> int32_t {
+                return find_special_or_vocab(s, fallback);
+            };
+            bos_text = dsv4_encoding::kBosToken;
+            bos_id = find_sp(bos_text, 0);
+            eos_id = find_sp(dsv4_encoding::kEosToken, 1);
+            eos_alt_id = find_sp("<\xEF\xBD\x9C" "End\xE2\x96\x81" "of\xE2\x96\x81" "Sentence\xEF\xBD\x9C>", eos_id);
+            end_message_id = eos_id;
+            thinking_id = find_sp(dsv4_encoding::kThinkingStartToken, -1);
+            thinking_end_id = find_sp(dsv4_encoding::kThinkingEndToken, -1);
+            content_text_id = -1;
+            invoke_tool_id = find_sp("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
+            tool_call_end_id = find_sp("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
             message_model_id = -1;
             return;
         }
@@ -1636,10 +1654,103 @@ public:
         return segs;
     }
 
+    std::vector<ChatSegment> render_deepseek_v4_segments(const json::Value& req) const {
+        std::string thinking_mode = "thinking";
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("thinking")) {
+                if (ctk["thinking"].is_bool() && !ctk["thinking"].b) thinking_mode = "chat";
+                else if (ctk["thinking"].is_string() && ctk["thinking"].as_str() == "chat") thinking_mode = "chat";
+            }
+        }
+
+        std::string reasoning_effort = "high";
+        if (req.contains("reasoning_effort") && req["reasoning_effort"].is_string()) {
+            reasoning_effort = req["reasoning_effort"].as_str();
+        }
+        if (req.contains("chat_template_kwargs") && req["chat_template_kwargs"].is_object()) {
+            const auto& ctk = req["chat_template_kwargs"];
+            if (ctk.contains("reasoning_effort") && ctk["reasoning_effort"].is_string()) {
+                reasoning_effort = ctk["reasoning_effort"].as_str();
+            }
+        }
+        if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "max") {
+            if (reasoning_effort == "medium") reasoning_effort = "high";
+            else if (reasoning_effort == "none" || reasoning_effort == "off" || reasoning_effort == "minimal") reasoning_effort = "low";
+            else if (reasoning_effort == "xhigh") reasoning_effort = "max";
+            else reasoning_effort = "high";
+        }
+
+        std::vector<dsv4_encoding::Message> raw_msgs;
+        if (req.contains("messages") && req["messages"].is_array()) {
+            for (const auto& m : req["messages"].arr) {
+                dsv4_encoding::Message msg;
+                msg.role = m.contains("role") && m["role"].is_string() ? m["role"].as_str() : "user";
+                if (m.contains("content")) {
+                    msg.content = chat_extract_text(m["content"]);
+                }
+                if (m.contains("reasoning_content")) {
+                    msg.reasoning_content = chat_extract_text(m["reasoning_content"]);
+                }
+                if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
+                    msg.tool_call_id = m["tool_call_id"].as_str();
+                }
+                if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
+                    for (const auto& tc : m["tool_calls"].arr) {
+                        dsv4_encoding::ToolCall call;
+                        if (tc.contains("id") && tc["id"].is_string()) {
+                            call.id = tc["id"].as_str();
+                        }
+                        const auto& fn = (tc.contains("function") && tc["function"].is_object()) ? tc["function"] : tc;
+                        if (fn.contains("name") && fn["name"].is_string()) {
+                            call.name = fn["name"].as_str();
+                        }
+                        if (fn.contains("arguments")) {
+                            call.arguments = fn["arguments"].is_string() ? fn["arguments"].as_str() : json::dump(fn["arguments"]);
+                        }
+                        msg.tool_calls.push_back(std::move(call));
+                    }
+                }
+                raw_msgs.push_back(std::move(msg));
+            }
+        }
+
+        std::vector<std::string> tool_schemas;
+        if (req.contains("tools") && req["tools"].is_array() && !req["tools"].arr.empty()) {
+            for (const auto& t : req["tools"].arr) {
+                if (t.contains("function") && t["function"].is_object()) {
+                    tool_schemas.push_back(dsv4_encoding::json_dump(t["function"]));
+                } else {
+                    tool_schemas.push_back(dsv4_encoding::json_dump(t));
+                }
+            }
+        }
+        if (!tool_schemas.empty()) {
+            bool attached = false;
+            for (auto& m : raw_msgs) {
+                if (m.role == "system" || m.role == "developer") {
+                    m.tool_schemas_json = tool_schemas;
+                    attached = true;
+                    break;
+                }
+            }
+            if (!attached) {
+                dsv4_encoding::Message sys;
+                sys.role = "system";
+                sys.tool_schemas_json = tool_schemas;
+                raw_msgs.insert(raw_msgs.begin(), std::move(sys));
+            }
+        }
+
+        std::string rendered = dsv4_encoding::encode_messages(raw_msgs, thinking_mode, true, true, reasoning_effort);
+        return {{std::move(rendered), true}};
+    }
+
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
+            : (chat_template == ChatTemplate::DeepSeekV4) ? render_deepseek_v4_segments(req)
             : (chat_template == ChatTemplate::ChatML) ? render_chatml_segments(req, chatml_think_mode)
             : (chat_template == ChatTemplate::DeepSeekR1) ? render_deepseek_r1_segments(req)
             : (chat_template == ChatTemplate::Llama3) ? render_llama3_segments(req)

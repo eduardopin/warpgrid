@@ -1,5 +1,6 @@
 #include "models/deepseek_v4/cuda/model.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -100,9 +101,15 @@ void DeepSeekV4CudaModel::load(
     size_t vram_budget_bytes,
     size_t ram_budget_bytes)
 {
+    auto t0 = std::chrono::steady_clock::now();
     destroy();
 
+    max_seq_len = max_seq;
+    vram_expert_budget_bytes = vram_budget_bytes;
+    ram_expert_budget_bytes = ram_budget_bytes;
+
     cfg_ = DeepSeekV4Config::load_file(model_dir + "/config.json");
+    cfg = cfg_;
     sf_.open_dir(model_dir);
     max_seq_ = max_seq;
 
@@ -361,6 +368,16 @@ void DeepSeekV4CudaModel::load(
 
     reset_cache();
     loaded_ = true;
+
+    auto t1 = std::chrono::steady_clock::now();
+    model_load_s = std::chrono::duration<double>(t1 - t0).count();
+}
+
+void DeepSeekV4CudaModel::load_for_server(const std::string& model_dir, int max_seq, int chunk, int /*n_slots*/) {
+    max_slots = 1;
+    max_chunk = chunk;
+    max_batch_tokens = chunk;
+    load(model_dir, max_seq, vram_expert_budget_bytes, ram_expert_budget_bytes);
 }
 
 void DeepSeekV4CudaModel::reset_cache() {
@@ -568,6 +585,92 @@ int32_t DeepSeekV4CudaModel::forward_and_greedy(const std::vector<int32_t>& toke
     if (logits.empty()) return 0;
     auto max_it = std::max_element(logits.begin(), logits.end());
     return (int32_t)std::distance(logits.begin(), max_it);
+}
+
+void DeepSeekV4CudaModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int /*slot_id*/) {
+    if (T <= 0) return;
+    for (int i = 0; i < T; ++i) {
+        bool is_last = (i + 1 == T);
+        auto logits = step_token(h_tokens[i], start_pos + i, is_last);
+        if (is_last) {
+            h_logits = std::move(logits);
+        }
+    }
+}
+
+int32_t DeepSeekV4CudaModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    std::vector<float> logits;
+    forward_logits(h_tokens, T, start_pos, logits, slot_id);
+    if (logits.empty()) return 0;
+    auto max_it = std::max_element(logits.begin(), logits.end());
+    return (int32_t)std::distance(logits.begin(), max_it);
+}
+
+void DeepSeekV4CudaModel::forward_batch_decode_greedy(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens)
+{
+    for (int b = 0; b < B; ++b) {
+        h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots ? h_slots[b] : 0);
+    }
+}
+
+void DeepSeekV4CudaModel::forward_batch_decode_logits(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat)
+{
+    h_logits_flat.resize((size_t)B * cfg_.vocab_size);
+    std::vector<float> row;
+    for (int b = 0; b < B; ++b) {
+        forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);
+        std::memcpy(h_logits_flat.data() + (size_t)b * cfg_.vocab_size, row.data(), (size_t)cfg_.vocab_size * sizeof(float));
+    }
+}
+
+void DeepSeekV4CudaModel::forward_batch_decode_sampled(
+    const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+    const float* temps, const float* top_ps, std::mt19937* const* rngs,
+    const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+    const int* top_ks, const float* min_ps, const DryRepetitionTracker* const* dry_trackers)
+{
+    std::vector<float> row;
+    for (int b = 0; b < B; ++b) {
+        forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);
+        int32_t bias_tok = -1;
+        float bias_val = 0.0f;
+        if (think_trackers && think_trackers[b]) {
+            bias_tok = think_trackers[b]->end_message_id;
+            bias_val = think_trackers[b]->end_message_bias();
+        }
+        std::vector<std::pair<int32_t, float>> dry_pen;
+        const std::vector<std::pair<int32_t, float>>* dry_ptr = nullptr;
+        if (dry_trackers && dry_trackers[b] && dry_trackers[b]->enabled()) {
+            dry_trackers[b]->compute_penalties(nullptr, 0, dry_pen);
+            if (!dry_pen.empty()) dry_ptr = &dry_pen;
+        }
+        int tk = top_ks ? top_ks[b] : 0;
+        float mp = min_ps ? min_ps[b] : 0.0f;
+        h_out_tokens[b] = sample_token(
+            row, temps[b], top_ps[b], *rngs[b], 0.0f, bias_tok, bias_val, tk, mp, dry_ptr);
+    }
+}
+
+void DeepSeekV4CudaModel::fill_runtime_profile(RuntimeProfile& p) const {
+    p.precision_tier = "OFFICIAL_LOSSLESS";
+    p.kv_format = "BF16 (SWA-512 + Comp-4/128)";
+    size_t kv_bytes = cfg.kv_cache_bytes_bf16(max_seq_len, max_slots);
+    p.kv_total_mib = (double)kv_bytes / (1024.0 * 1024.0);
+    p.kv_bytes_per_token = max_seq_len > 0 ? (double)kv_bytes / (double)max_seq_len : 0.0;
+    p.weight_format = "FP8-E4M3/E8M0 dense + MXFP4 routed + BF16 head";
+    p.model_load_s = model_load_s;
+    p.hybrid_moe = true;
+    auto st = tier_manager_.stats();
+    p.vram_expert_slots = st.vram_slots > 0 ? st.vram_slots : tier_plan_.vram_expert_slots;
+    p.ram_expert_slots = st.ram_slots > 0 ? st.ram_slots : tier_plan_.ram_expert_slots;
+    p.total_experts = cfg.num_hidden_layers * cfg.n_routed_experts;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        p.gpu_name = prop.name;
+        p.vram_total_mib = (double)prop.totalGlobalMem / (1024.0 * 1024.0);
+    }
 }
 
 } // namespace ink

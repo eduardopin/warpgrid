@@ -11,12 +11,16 @@
 #include "models/deepseek_v4/config.hpp"
 #include "models/deepseek_v4/cuda/kernels.cuh"
 #include "models/deepseek_v4/cuda/tier_manager.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
+#include "sampling.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -171,6 +175,20 @@ class DeepSeekV4CudaModel {
     void* track_alloc(size_t bytes);
 
 public:
+    DeepSeekV4Config cfg;
+    int max_seq_len = 4096;
+    int max_chunk = 512;
+    int max_batch_tokens = 512;
+    int max_slots = 1;
+    int num_snapshots = 0;
+    int num_kv_blocks = 0;
+    int draft_k = 0;
+    int tp_size = 1;
+    std::string dflash2_dir;
+    size_t vram_expert_budget_bytes = 0;
+    size_t ram_expert_budget_bytes = 0;
+    double model_load_s = 0.0;
+
     DeepSeekV4CudaModel();
     ~DeepSeekV4CudaModel();
 
@@ -178,12 +196,54 @@ public:
     DeepSeekV4CudaModel& operator=(const DeepSeekV4CudaModel&) = delete;
 
     void load(const std::string& model_dir, int max_seq = 4096, size_t vram_budget_bytes = 0, size_t ram_budget_bytes = 0);
+    void load_for_server(const std::string& model_dir, int max_seq, int chunk, int n_slots);
     void reset_cache();
+    void reset_cache(int /*slot_id*/) { reset_cache(); }
     std::vector<float> step_token(int32_t token_id, int pos, bool compute_logits = true);
     std::vector<float> forward_logits(const std::vector<int32_t>& tokens, int start_pos = 0);
     int32_t forward_and_greedy(const std::vector<int32_t>& tokens, int start_pos = 0);
 
-    const DeepSeekV4Config& config() const { return cfg_; }
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
+    void forward_batch_decode_greedy(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens);
+    void forward_batch_decode_logits(const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat);
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr);
+
+    bool has_vision() const { return false; }
+    bool ssd_cache_enabled() const { return false; }
+    bool supports_ragged_prefill() const { return false; }
+    int max_dspark_slots() const { return 0; }
+    int dspark_swa_window() const { return 0; }
+    int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+    const char* backend_name() const { return "cuda-dsv4"; }
+    void fill_runtime_profile(RuntimeProfile& p) const;
+
+    template <typename... Args> void clear_slot_vision(Args&&...) {}
+    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    template <typename... Args> void set_slot_block_table(Args&&...) {}
+    void set_common_prefix_pages(int) {}
+    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
+    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
+    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
+    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    template <typename... Args> void commit_dspark_context(Args&&...) {}
+    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
+    template <typename... Args> void draft_tokens(Args&&...) {}
+    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    template <typename... Args> void forward_verify_greedy(Args&&...) {}
+    template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
+    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) { return {}; }
+    template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
+    template <typename... Args> void rollback_conv_states(Args&&...) {}
+    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
+
+    const DeepSeekV4Config& config() const { return cfg; }
     const DeepSeekV4TierPlan& tier_plan() const { return tier_plan_; }
     DeepSeekV4TierStats tier_stats() const { return tier_manager_.stats(); }
     const char* precision_tier() const { return "OFFICIAL_LOSSLESS"; }

@@ -13,6 +13,7 @@
 
 namespace ink {
 
+#ifdef __CUDACC__
 // ============================================================================
 // 1. Device Math Helpers (In-Register / Arithmetic, Zero Global Memory LUT)
 // ============================================================================
@@ -64,6 +65,7 @@ __device__ __forceinline__ float dsv4_silu_f32(float x) {
 __device__ __forceinline__ float dsv4_softplus_f32(float x) {
     return (x > 20.0f) ? x : log1pf(__expf(x));
 }
+#endif // __CUDACC__
 
 // ============================================================================
 // 2. Embedding Lookup & Hyper-Connections (mHC) Expansion

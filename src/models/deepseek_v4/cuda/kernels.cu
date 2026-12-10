@@ -19,14 +19,6 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
-    }
-    return v;
-}
-
 __device__ __forceinline__ float block_reduce_sum(float v) {
     __shared__ float smem[32];
     int lane = threadIdx.x & 31;

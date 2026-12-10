@@ -9,7 +9,9 @@
 #include "models/deepseek_v4/config.hpp"
 #include "models/deepseek_v4/cpu_model.hpp"
 #include "models/deepseek_v4/encoding.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
+#include "tokenizer.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -221,6 +223,102 @@ static void test_oracle_parity(const std::string& oracle_dir) {
     CHECK(m_lru.stat_expert_misses_ > 0, "streaming LRU exercised on-demand safetensors reads");
 }
 
+static void test_milestone3_integration(const std::string& oracle_dir) {
+    // 1. is_deepseek_v4_model_dir
+    CHECK(!ink::DeepSeekV4Config::is_deepseek_v4_model_dir("/nonexistent/path"), "nonexistent dir returns false");
+    CHECK(!ink::DeepSeekV4Config::is_deepseek_v4_model_dir("/tmp"), "tmp dir without config returns false");
+    if (!oracle_dir.empty() && std::filesystem::exists(oracle_dir + "/config.json")) {
+        CHECK(ink::DeepSeekV4Config::is_deepseek_v4_model_dir(oracle_dir), "oracle_dir returns true for is_deepseek_v4_model_dir");
+    }
+
+    // Synthetic deepseek_v4 model directory
+    {
+        std::string tmp_dir = "/tmp/test_dsv4_cfg_" + std::to_string(std::rand());
+        std::filesystem::create_directories(tmp_dir);
+        {
+            std::ofstream f(tmp_dir + "/config.json");
+            f << "{\"model_type\": \"deepseek_v4\", \"architectures\": [\"DeepseekV4ForCausalLM\"]}";
+        }
+        CHECK(ink::DeepSeekV4Config::is_deepseek_v4_model_dir(tmp_dir), "synthetic deepseek_v4 model_type detected");
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // 2. DeepSeekV4CpuModel::fill_runtime_profile
+    {
+        ink::DeepSeekV4CpuModel cpu_model;
+        cpu_model.cfg.hidden_size = 2048;
+        cpu_model.cfg.num_hidden_layers = 4;
+        cpu_model.cfg.n_routed_experts = 16;
+        cpu_model.cfg.sliding_window = 512;
+        cpu_model.cfg.head_dim = 128;
+        cpu_model.cfg.compress_ratios = {0, 4, 0, 128};
+        cpu_model.max_seq_len = 2048;
+        cpu_model.max_slots = 1;
+        cpu_model.model_load_s = 1.23;
+
+        ink::RuntimeProfile p;
+        cpu_model.fill_runtime_profile(p);
+
+        CHECK(p.precision_tier == "OFFICIAL_LOSSLESS", "precision_tier == OFFICIAL_LOSSLESS");
+        CHECK(p.kv_format == "BF16 (SWA-512 + Comp-4/128)", "kv_format == BF16 (SWA-512 + Comp-4/128)");
+        CHECK(p.weight_format == "FP8-E4M3/E8M0 dense + MXFP4 routed + BF16 head", "weight_format matches spec");
+        CHECK(p.total_experts == 4 * 16, "total_experts == 64");
+        CHECK(p.model_load_s == 1.23, "model_load_s captured");
+        CHECK(p.ram_expert_slots == 64, "resident ram_expert_slots == total_experts");
+        CHECK_NEAR(p.vram_total_mib, 0.0, 1e-5, "CPU vram_total_mib is 0");
+    }
+
+    // 3. Tokenizer::ChatTemplate::DeepSeekV4 segment rendering
+    {
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::DeepSeekV4);
+        CHECK(tok.chat_template == ink::Tokenizer::ChatTemplate::DeepSeekV4, "template set to DeepSeekV4");
+        CHECK(tok.uses_think_tags(), "DeepSeekV4 uses_think_tags");
+
+        // Test render_deepseek_v4_segments with system, user, thinking, and tools
+        json::Value req;
+        req["messages"] = json::Value{json::Value::Array};
+        json::Value sys;
+        sys["role"] = json::Value{json::Value::String, false, 0, "system"};
+        sys["content"] = json::Value{json::Value::String, false, 0, "You are a helpful assistant."};
+        req["messages"].arr.push_back(sys);
+
+        json::Value user;
+        user["role"] = json::Value{json::Value::String, false, 0, "user"};
+        user["content"] = json::Value{json::Value::String, false, 0, "What is the weather?"};
+        req["messages"].arr.push_back(user);
+
+        // Tool schema
+        req["tools"] = json::Value{json::Value::Array};
+        json::Value tool;
+        tool["type"] = json::Value{json::Value::String, false, 0, "function"};
+        tool["function"]["name"] = json::Value{json::Value::String, false, 0, "get_weather"};
+        tool["function"]["description"] = json::Value{json::Value::String, false, 0, "Get weather in city"};
+        req["tools"].arr.push_back(tool);
+
+        // Chat template kwargs
+        req["chat_template_kwargs"]["thinking"] = json::Value{json::Value::Bool, true, 0};
+        req["chat_template_kwargs"]["reasoning_effort"] = json::Value{json::Value::String, false, 0, "high"};
+
+        auto segs = tok.render_deepseek_v4_segments(req);
+        CHECK(segs.size() == 1, "render_deepseek_v4_segments returns 1 segment");
+        CHECK(segs[0].allow_special, "segment has allow_special = true");
+        const auto& text = segs[0].text;
+        CHECK(text.find("You are a helpful assistant.") != std::string::npos, "rendered text has system content");
+        CHECK(text.find("What is the weather?") != std::string::npos, "rendered text has user content");
+        CHECK(text.find("## Tools") != std::string::npos, "rendered text has DSML tools section");
+        CHECK(text.find("get_weather") != std::string::npos, "rendered text has tool name");
+        CHECK(text.find("Reasoning Effort: Absolute maximum") != std::string::npos, "rendered text has reasoning effort prompt");
+        CHECK(text.find("<think>") != std::string::npos, "rendered text opens <think>");
+
+        // Test chat mode (no thinking)
+        req["chat_template_kwargs"]["thinking"] = json::Value{json::Value::Bool, false, 0};
+        auto segs_chat = tok.render_deepseek_v4_segments(req);
+        CHECK(segs_chat.size() == 1, "chat mode returns 1 segment");
+        CHECK(segs_chat[0].text.find("</think>") != std::string::npos, "chat mode appends </think>");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string oracle_dir;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -229,6 +327,7 @@ int main(int argc, char** argv) {
     test_math_primitives();
     test_family_and_tier_plan();
     test_chat_encoding();
+    test_milestone3_integration(oracle_dir);
     test_oracle_parity(oracle_dir);
     std::cout << "test_deepseek_v4: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;

@@ -2,7 +2,7 @@
 #include "json.hpp"
 #if defined(WARPGRID_ROCM)
 #include <hip/hip_runtime.h>
-#elif !defined(WARPGRID_METAL)
+#elif !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
 #include <cuda_runtime.h>
 #endif
 #include <fcntl.h>
@@ -43,7 +43,7 @@ class SafetensorsFile {
 
     std::vector<Shard> shards_;
     std::unordered_map<std::string, TensorMeta> meta_;
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
     std::vector<void*> gpu_allocs_;
     std::unordered_map<std::string, void*> gpu_ptrs_;
 #endif
@@ -236,7 +236,7 @@ public:
     SafetensorsFile(SafetensorsFile&& other) noexcept
         : shards_(std::move(other.shards_)),
           meta_(std::move(other.meta_))
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
           ,
           gpu_allocs_(std::move(other.gpu_allocs_)),
           gpu_ptrs_(std::move(other.gpu_ptrs_))
@@ -244,7 +244,7 @@ public:
     {
         other.shards_.clear();
         other.meta_.clear();
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
         other.gpu_allocs_.clear();
         other.gpu_ptrs_.clear();
 #endif
@@ -255,7 +255,7 @@ public:
             close_all();
             shards_ = std::move(other.shards_);
             meta_ = std::move(other.meta_);
-#ifndef WARPGRID_METAL
+#if !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
             gpu_allocs_ = std::move(other.gpu_allocs_);
             gpu_ptrs_ = std::move(other.gpu_ptrs_);
             other.gpu_allocs_.clear();
@@ -272,7 +272,7 @@ public:
         for (void* p : gpu_allocs_) (void)hipFree(p);
         gpu_allocs_.clear();
         gpu_ptrs_.clear();
-#elif !defined(WARPGRID_METAL)
+#elif !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
         for (void* p : gpu_allocs_) cudaFree(p);
         gpu_allocs_.clear();
         gpu_ptrs_.clear();
@@ -439,7 +439,7 @@ public:
         }
         return d_ptr;
     }
-#elif !defined(WARPGRID_METAL)
+#elif !defined(WARPGRID_METAL) && !defined(WARPGRID_NO_CUDA)
     void* load_to_gpu(const std::string& name, std::vector<uint8_t>& host_scratch) {
         auto it = gpu_ptrs_.find(name);
         if (it != gpu_ptrs_.end()) return it->second;

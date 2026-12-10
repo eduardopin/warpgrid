@@ -13,14 +13,18 @@
 //   - Bounded RAM LRU + Safetensors pread streaming for routed experts (3-Tier ready)
 //   - Exact prefill (start_pos == 0) + incremental decode (start_pos > 0) state machine
 #include "models/deepseek_v4/config.hpp"
+#include "runtime_profile.hpp"
 #include "safetensors.hpp"
+#include "sampling.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -651,6 +655,19 @@ struct DsV4Layer {
 class DeepSeekV4CpuModel {
 public:
     DeepSeekV4Config cfg;
+    int max_seq_len = 4096;
+    int max_chunk = 512;
+    int max_batch_tokens = 512;
+    int max_slots = 1;
+    int num_snapshots = 0;
+    int num_kv_blocks = 0;
+    int draft_k = 0;
+    int tp_size = 1;
+    std::string dflash2_dir;
+    size_t vram_expert_budget_bytes = 0;
+    size_t ram_expert_budget_bytes = 0;
+    double model_load_s = 0.0;
+
     bool simulate_act_fp8 = false; // Precision-First default: FP32 activations; true matches model.py FP8 act_quant
     bool apply_qat_kv = true;      // Matches QAT act_quant/fp4_act_quant on KV & Indexer
 
@@ -790,6 +807,8 @@ private:
 
 public:
     void load(const std::string& model_dir, int max_seq = 4096, size_t max_ram_experts = 0) {
+        auto t0 = std::chrono::steady_clock::now();
+        max_seq_len = max_seq;
         cfg = DeepSeekV4Config::load_file(model_dir + "/config.json");
         sf.open_dir(model_dir);
 
@@ -915,18 +934,27 @@ public:
                 }
             }
         }
-        reset_cache(max_seq);
+        reset_cache();
+        auto t1 = std::chrono::steady_clock::now();
+        model_load_s = std::chrono::duration<double>(t1 - t0).count();
     }
 
-    void reset_cache(int max_seq) {
+    void load_for_server(const std::string& model_dir, int max_seq, int max_ram_experts) {
+        max_slots = 1;
+        load(model_dir, max_seq, (size_t)max_ram_experts);
+    }
+
+    void reset_cache() {
         for (auto& L : layers) {
-            size_t comp_slots = (L.compress_ratio > 0) ? (size_t)(max_seq / L.compress_ratio + 1) : 0u;
+            size_t comp_slots = (L.compress_ratio > 0) ? (size_t)(max_seq_len / L.compress_ratio + 1) : 0u;
             size_t total_slots = (size_t)cfg.sliding_window + comp_slots;
             L.kv_cache.assign(total_slots * (size_t)cfg.head_dim, 0u);
             if (L.has_compressor) L.compressor.reset();
-            if (L.has_indexer) L.indexer.reset(max_seq);
+            if (L.has_indexer) L.indexer.reset(max_seq_len);
         }
     }
+
+    void reset_cache(int /*slot_id*/) { reset_cache(); }
 
     // Processes one token at `pos` through all layers and returns logits [vocab_size] if `compute_logits`.
     std::vector<float> step_token(int32_t token_id, int pos, bool compute_logits = true) {
@@ -1232,6 +1260,124 @@ public:
         }
         return last_logits;
     }
+
+    int32_t forward_and_greedy(const std::vector<int32_t>& tokens, int start_pos = 0) {
+        auto logits = forward_logits(tokens, start_pos);
+        if (logits.empty()) return 0;
+        auto max_it = std::max_element(logits.begin(), logits.end());
+        return (int32_t)std::distance(logits.begin(), max_it);
+    }
+
+    void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int /*slot_id*/ = 0) {
+        if (T <= 0) return;
+        for (int i = 0; i < T; ++i) {
+            bool is_last = (i + 1 == T);
+            auto logits = step_token(h_tokens[i], start_pos + i, is_last);
+            if (is_last) {
+                h_logits = std::move(logits);
+            }
+        }
+    }
+
+    int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0) {
+        std::vector<float> logits;
+        forward_logits(h_tokens, T, start_pos, logits, slot_id);
+        if (logits.empty()) return 0;
+        auto max_it = std::max_element(logits.begin(), logits.end());
+        return (int32_t)std::distance(logits.begin(), max_it);
+    }
+
+    void forward_batch_decode_greedy(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens)
+    {
+        for (int b = 0; b < B; ++b) {
+            h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots ? h_slots[b] : 0);
+        }
+    }
+
+    void forward_batch_decode_logits(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat)
+    {
+        h_logits_flat.resize((size_t)B * cfg.vocab_size);
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);
+            std::memcpy(h_logits_flat.data() + (size_t)b * cfg.vocab_size, row.data(), (size_t)cfg.vocab_size * sizeof(float));
+        }
+    }
+
+    void forward_batch_decode_sampled(
+        const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B,
+        const float* temps, const float* top_ps, std::mt19937* const* rngs,
+        const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
+        const int* top_ks = nullptr, const float* min_ps = nullptr,
+        const DryRepetitionTracker* const* dry_trackers = nullptr)
+    {
+        std::vector<float> row;
+        for (int b = 0; b < B; ++b) {
+            forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);
+            int32_t bias_tok = -1;
+            float bias_val = 0.0f;
+            if (think_trackers && think_trackers[b]) {
+                bias_tok = think_trackers[b]->end_message_id;
+                bias_val = think_trackers[b]->end_message_bias();
+            }
+            std::vector<std::pair<int32_t, float>> dry_pen;
+            const std::vector<std::pair<int32_t, float>>* dry_ptr = nullptr;
+            if (dry_trackers && dry_trackers[b] && dry_trackers[b]->enabled()) {
+                dry_trackers[b]->compute_penalties(nullptr, 0, dry_pen);
+                if (!dry_pen.empty()) dry_ptr = &dry_pen;
+            }
+            int tk = top_ks ? top_ks[b] : 0;
+            float mp = min_ps ? min_ps[b] : 0.0f;
+            h_out_tokens[b] = sample_token(
+                row, temps[b], top_ps[b], *rngs[b], 0.0f, bias_tok, bias_val, tk, mp, dry_ptr);
+        }
+    }
+
+    bool has_vision() const { return false; }
+    bool ssd_cache_enabled() const { return false; }
+    bool supports_ragged_prefill() const { return false; }
+    int max_dspark_slots() const { return 0; }
+    int dspark_swa_window() const { return 0; }
+    int effective_batch_draft_k(int, int, bool = false) const { return 0; }
+    const char* backend_name() const { return "cpu-dsv4"; }
+
+    void fill_runtime_profile(RuntimeProfile& p) const {
+        p.precision_tier = "OFFICIAL_LOSSLESS";
+        p.kv_format = "BF16 (SWA-512 + Comp-4/128)";
+        size_t kv_bytes = cfg.kv_cache_bytes_bf16(max_seq_len, max_slots);
+        p.kv_total_mib = (double)kv_bytes / (1024.0 * 1024.0);
+        p.kv_bytes_per_token = max_seq_len > 0 ? (double)kv_bytes / (double)max_seq_len : 0.0;
+        p.weight_format = "FP8-E4M3/E8M0 dense + MXFP4 routed + BF16 head";
+        p.model_load_s = model_load_s;
+        p.hybrid_moe = stream_experts;
+        p.vram_expert_slots = 0;
+        p.ram_expert_slots = (int)(stream_experts ? ram_expert_limit : (cfg.num_hidden_layers * cfg.n_routed_experts));
+        p.total_experts = cfg.num_hidden_layers * cfg.n_routed_experts;
+        p.gpu_name = "CPU (Reference Portable)";
+        p.vram_total_mib = 0.0;
+    }
+
+    template <typename... Args> void clear_slot_vision(Args&&...) {}
+    template <typename... Args> void prepare_slot_vision(Args&&...) {}
+    template <typename... Args> void set_slot_block_table(Args&&...) {}
+    void set_common_prefix_pages(int) {}
+    template <typename... Args> void save_boundary_snapshot(Args&&...) {}
+    template <typename... Args> void restore_boundary_snapshot(Args&&...) {}
+    template <typename... Args> bool export_prefix_to_ssd(Args&&...) { return false; }
+    template <typename... Args> bool import_prefix_from_ssd(Args&&...) { return false; }
+    template <typename... Args> void commit_dspark_context(Args&&...) {}
+    template <typename... Args> void commit_dspark_context_batch(Args&&...) {}
+    template <typename... Args> void draft_tokens(Args&&...) {}
+    template <typename... Args> void draft_tokens_batch(Args&&...) {}
+    template <typename... Args> void forward_verify_greedy(Args&&...) {}
+    template <typename... Args> void forward_batch_verify_greedy(Args&&...) {}
+    template <typename... Args> SpecVerifyResult forward_verify_sampled(Args&&...) { return {}; }
+    template <typename... Args> void forward_batch_verify_sampled(Args&&...) {}
+    template <typename... Args> void rollback_conv_states(Args&&...) {}
+    template <typename... Args> void rollback_conv_states_batch(Args&&...) {}
+    template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
 };
 
 } // namespace ink
