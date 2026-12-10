@@ -20,6 +20,7 @@ enum class ModelFamily {
     Inkling2,        // inkling2 / inkling2_loop (first-class CUDA/Metal/ROCm Inkling2Model)
     Qwen4,           // qwen4_moe NVFP4 MoE + Gated DeltaNet (first-class CUDA/Metal/ROCm Qwen4Model)
     Ergo,            // Amazon-FMR/Ergo 1.1T/55B active MoE (first-class CUDA ErgoModel)
+    DeepSeekV4,      // deepseek_v4 (DeepSeek-V4-Flash-0731: mHC + compressed MLA + MXFP4 MoE + DSpark)
     QwenDense,       // Qwen 3.7+ (qwen3_7 / qwen3_7_moe; Qwen < 3.7 retired)
     DeepSeekDistill, // (retired: DeepSeek < 4.1 Flash blocked at detection time)
     DeepSeekV2MLA,   // DeepSeek 4.1 Flash+ / Kimi-K2 MLA + MoE (DeepSeek < 4.1 Flash retired)
@@ -33,6 +34,7 @@ inline const char* model_family_name(ModelFamily f) {
         case ModelFamily::Inkling2: return "Inkling2";
         case ModelFamily::Qwen4: return "Qwen4";
         case ModelFamily::Ergo: return "Ergo";
+        case ModelFamily::DeepSeekV4: return "DeepSeekV4";
         case ModelFamily::QwenDense: return "QwenDense";
         case ModelFamily::DeepSeekDistill: return "DeepSeekDistill";
         case ModelFamily::DeepSeekV2MLA: return "DeepSeekV2MLA";
@@ -191,6 +193,7 @@ inline ModelFamily classify_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling") return ModelFamily::Inkling2;
     if (arch == "qwen4_moe" || arch == "qwen4_moe_text" || arch == "qwen4") return ModelFamily::Qwen4;
     if (arch == "ergo") return ModelFamily::Ergo;
+    if (arch == "deepseek_v4" || arch == "deepseek4") return ModelFamily::DeepSeekV4;
     if (arch == "qwen3_7" || arch == "qwen37" || arch == "qwen3_7_moe" || arch == "qwen37moe")
         return ModelFamily::QwenDense;
     if (arch == "deepseek4_flash" || arch == "deepseek41_flash" ||
@@ -269,6 +272,20 @@ inline ModelFamilyInfo detect_from_config_json(const json::Value& root, const st
             ? r["original_max_position_embeddings"].as_i64(0) : 0;
     }
 
+    if (info.family == ModelFamily::DeepSeekV4) {
+        auto& m = info.mla;
+        m.q_lora_rank = tc.contains("q_lora_rank") && !tc["q_lora_rank"].is_null() ? tc["q_lora_rank"].as_int(0) : 0;
+        m.qk_rope_head_dim = tc["qk_rope_head_dim"].as_int(0);
+        m.n_routed_experts = tc["n_routed_experts"].as_int(0);
+        m.n_shared_experts = tc["n_shared_experts"].as_int(0);
+        m.num_experts_per_tok = tc["num_experts_per_tok"].as_int(0);
+        m.moe_intermediate_size = tc["moe_intermediate_size"].as_int(0);
+        m.routed_scaling_factor = tc["routed_scaling_factor"].as_double(1.0);
+        if (tc.contains("topk_method") && tc["topk_method"].is_string()) m.topk_method = tc["topk_method"].as_str();
+        info.is_moe = m.n_routed_experts > 0;
+        info.note = "DeepSeek-V4 (mHC + compressed MLA + MXFP4 MoE)";
+    }
+
     if (info.family == ModelFamily::DeepSeekV2MLA) {
         auto& m = info.mla;
         m.kv_lora_rank = tc["kv_lora_rank"].as_int(0);
@@ -318,6 +335,19 @@ inline ModelFamilyInfo detect_from_gguf(const gguf::GgufFile& g) {
     info.rope_scaling_type = g.get_str(info.arch + ".rope.scaling.type");
     info.rope_scaling_factor = g.arch_f("rope.scaling.factor", 0.0);
     info.rope_original_context = g.arch_int("rope.scaling.original_context_length", 0);
+
+    if (info.family == ModelFamily::DeepSeekV4) {
+        auto& m = info.mla;
+        m.q_lora_rank = (int)g.arch_int("attention.q_lora_rank", 0);
+        m.qk_rope_head_dim = (int)g.arch_int("rope.dimension_count", 0);
+        m.n_routed_experts = (int)g.arch_int("expert_count", 0);
+        m.n_shared_experts = (int)g.arch_int("expert_shared_count", 0);
+        m.num_experts_per_tok = (int)g.arch_int("expert_used_count", 0);
+        m.moe_intermediate_size = (int)g.arch_int("expert_feed_forward_length", 0);
+        m.routed_scaling_factor = g.arch_f("expert_weights_scale", 1.0);
+        info.is_moe = m.n_routed_experts > 0;
+        info.note = "DeepSeek-V4 (mHC + compressed MLA + MXFP4 MoE)";
+    }
 
     if (info.family == ModelFamily::DeepSeekV2MLA) {
         auto& m = info.mla;

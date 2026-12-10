@@ -3,7 +3,7 @@ TARGET := warpgrid
 WARPGRID_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
-COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
+COMMON_HDRS := src/auth.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/deepseek_v4/config.hpp src/dashboard_html.hpp src/hw_affinity.hpp src/json.hpp src/loop_guard.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/lifecycle.hpp src/version_stamp.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -219,6 +219,9 @@ clean-nocuda:
 endif
 
 .PHONY: all test clean
+
+tests/test_deepseek_v4: tests/test_deepseek_v4.cpp src/models/deepseek_v4/config.hpp src/models/deepseek_v4/encoding.hpp src/models/deepseek_v4/cpu_model.hpp src/safetensors.hpp src/model_family.hpp src/json.hpp
+	g++ -O2 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_METAL tests/test_deepseek_v4.cpp -o tests/test_deepseek_v4
 
 bench-test:
 	python3 -m unittest discover -s bench/tests -t .
