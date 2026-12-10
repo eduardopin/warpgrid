@@ -90,6 +90,70 @@ __global__ void k_rmsnorm_bf16(
     }
 }
 
+__global__ void k_rmsnorm_f32_to_bf16(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    __hip_bfloat16* __restrict__ out,
+    int D, float eps)
+{
+    int row = blockIdx.x;
+    const float* xr = x + (int64_t)row * D;
+    __hip_bfloat16* yr = out + (int64_t)row * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d];
+        ss += v * v;
+    }
+    float inv = rsqrtf(block_reduce_sum(ss) / (float)D + eps);
+    if (w != nullptr) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            yr[d] = __float2bfloat16(xr[d] * inv * w[d]);
+        }
+    } else {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            yr[d] = __float2bfloat16(xr[d] * inv);
+        }
+    }
+}
+
+__global__ void k_rmsnorm_rope_f32_to_bf16(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    __hip_bfloat16* __restrict__ out,
+    int D, int rope_dim, int pos, float eps)
+{
+    int row = blockIdx.x;
+    const float* xr = x + (int64_t)row * D;
+    __hip_bfloat16* yr = out + (int64_t)row * D;
+
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float v = xr[d];
+        ss += v * v;
+    }
+    float inv = rsqrtf(block_reduce_sum(ss) / (float)D + eps);
+
+    int nope = D - rope_dim;
+    for (int d = threadIdx.x; d < nope; d += blockDim.x) {
+        float v = xr[d] * inv * (w != nullptr ? w[d] : 1.0f);
+        yr[d] = __float2bfloat16(v);
+    }
+
+    int half = rope_dim >> 1;
+    for (int k = threadIdx.x; k < half; k += blockDim.x) {
+        int i0 = nope + 2 * k;
+        int i1 = i0 + 1;
+        float a = xr[i0] * inv * (w != nullptr ? w[i0] : 1.0f);
+        float b = xr[i1] * inv * (w != nullptr ? w[i1] : 1.0f);
+        float c = cos_tab[(int64_t)pos * half + k];
+        float s = sin_tab[(int64_t)pos * half + k];
+        yr[i0] = __float2bfloat16(a * c - b * s);
+        yr[i1] = __float2bfloat16(a * s + b * c);
+    }
+}
+
 __global__ void k_hc_rsqrt(
     const __hip_bfloat16* __restrict__ h,
     float* __restrict__ rsqrt_dst,
@@ -158,7 +222,7 @@ __global__ void k_hc_sinkhorn_and_pre(
             for (int k = 1; k < hc; ++k) rmax = fmaxf(rmax, comb_out[j * hc + k]);
             float rsum = 0.0f;
             for (int k = 0; k < hc; ++k) {
-                float e = __expf(comb_out[j * hc + k] - rmax);
+                float e = expf(comb_out[j * hc + k] - rmax);
                 comb_out[j * hc + k] = e;
                 rsum += e;
             }
@@ -358,6 +422,46 @@ __global__ void k_fp8_block128_gemv(
 
     if (lane == 0) {
         y[r] = __float2bfloat16(acc);
+    }
+}
+
+__global__ void k_fp8_block128_gemv_f32out(
+    const __hip_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w_fp8,
+    const uint8_t* __restrict__ sc_e8m0,
+    float* __restrict__ y_f32,
+    int N, int K, int blk_m, int blk_k)
+{
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp_id >= N) return;
+
+    int r = warp_id;
+    int sk_cols = (K + blk_k - 1) / blk_k;
+    const uint8_t* wrow = w_fp8 + (int64_t)r * K;
+    const uint8_t* srow = sc_e8m0 + (int64_t)(r / blk_m) * sk_cols;
+
+    float acc = 0.0f;
+    for (int bk = 0; bk < sk_cols; ++bk) {
+        int c0 = bk * blk_k;
+        int c1 = c0 + blk_k;
+        if (c1 > K) c1 = K;
+
+        float blk_sum = 0.0f;
+        for (int c = c0 + lane; c < c1; c += 32) {
+            float w_val = dsv4_fp8_e4m3_to_f32(wrow[c]);
+            float x_val = __bfloat162float(x[c]);
+            blk_sum += w_val * x_val;
+        }
+        blk_sum = dsv4_sub32_reduce_sum(blk_sum);
+        if (lane == 0) {
+            float wsc = dsv4_e8m0_to_f32(srow[bk]);
+            acc += blk_sum * wsc;
+        }
+    }
+
+    if (lane == 0) {
+        y_f32[r] = acc;
     }
 }
 
@@ -859,7 +963,7 @@ __global__ void k_sparse_mla_attn_sink(
         __shared__ float sh_weight;
         if (threadIdx.x == 0) {
             float sc = dot * sm_scale;
-            float e = __expf(sc - smax);
+            float e = expf(sc - smax);
             sum_e += e;
             sh_weight = e;
         }
@@ -875,7 +979,7 @@ __global__ void k_sparse_mla_attn_sink(
     // Add attention sink exponent to denominator
     __shared__ float sh_inv_sum;
     if (threadIdx.x == 0) {
-        sum_e += __expf(attn_sink[h] - smax);
+        sum_e += expf(attn_sink[h] - smax);
         sh_inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
     }
     __syncthreads();
@@ -1048,6 +1152,31 @@ void dsv4_rmsnorm_bf16(
     k_rmsnorm_bf16<<<n_rows, threads, 0, stream>>>(x, w, out, D, eps);
 }
 
+void dsv4_rmsnorm_f32_to_bf16(
+    const float* x_f32,
+    const float* w,
+    __hip_bfloat16* out_bf16,
+    int n_rows, int D, float eps,
+    hipStream_t stream)
+{
+    int threads = 256;
+    k_rmsnorm_f32_to_bf16<<<n_rows, threads, 0, stream>>>(x_f32, w, out_bf16, D, eps);
+}
+
+void dsv4_rmsnorm_rope_f32_to_bf16(
+    const float* x_f32,
+    const float* w,
+    const float* d_cos,
+    const float* d_sin,
+    __hip_bfloat16* out_bf16,
+    int n_rows, int D, int rope_dim, int pos, float eps,
+    hipStream_t stream)
+{
+    int threads = 256;
+    k_rmsnorm_rope_f32_to_bf16<<<n_rows, threads, 0, stream>>>(
+        x_f32, w, d_cos, d_sin, out_bf16, D, rope_dim, pos, eps);
+}
+
 void dsv4_hc_pre_and_sinkhorn(
     const __hip_bfloat16* d_h,
     const float* d_hc_fn,
@@ -1167,6 +1296,21 @@ void dsv4_fp8_block128_gemv(
     int blocks = (N + warps_per_block - 1) / warps_per_block;
     k_fp8_block128_gemv<<<blocks, threads_per_block, 0, stream>>>(
         x, w_fp8, sc_e8m0, y, N, K, blk_m, blk_k);
+}
+
+void dsv4_fp8_block128_gemv_f32out(
+    const __hip_bfloat16* x,
+    const uint8_t* w_fp8,
+    const uint8_t* sc_e8m0,
+    float* y_f32,
+    int N, int K, int blk_m, int blk_k,
+    hipStream_t stream)
+{
+    int threads_per_block = 128;
+    int warps_per_block = threads_per_block >> 5;
+    int blocks = (N + warps_per_block - 1) / warps_per_block;
+    k_fp8_block128_gemv_f32out<<<blocks, threads_per_block, 0, stream>>>(
+        x, w_fp8, sc_e8m0, y_f32, N, K, blk_m, blk_k);
 }
 
 void dsv4_fp8_block128_grouped_gemv(

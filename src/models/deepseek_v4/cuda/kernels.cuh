@@ -55,7 +55,7 @@ __device__ __forceinline__ float dsv4_e2m1_to_f32(uint32_t nib) {
 }
 
 __device__ __forceinline__ float dsv4_sigmoid_f32(float x) {
-    return 1.0f / (1.0f + __expf(-x));
+    return 1.0f / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float dsv4_silu_f32(float x) {
@@ -63,7 +63,7 @@ __device__ __forceinline__ float dsv4_silu_f32(float x) {
 }
 
 __device__ __forceinline__ float dsv4_softplus_f32(float x) {
-    return (x > 20.0f) ? x : log1pf(__expf(x));
+    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 #endif // __CUDACC__
 
@@ -85,6 +85,22 @@ void dsv4_rmsnorm_bf16(
     const float* w,
     __nv_bfloat16* out,
     int n_rows, int D, float eps,
+    cudaStream_t stream);
+
+void dsv4_rmsnorm_f32_to_bf16(
+    const float* x_f32,
+    const float* w,
+    __nv_bfloat16* out_bf16,
+    int n_rows, int D, float eps,
+    cudaStream_t stream);
+
+void dsv4_rmsnorm_rope_f32_to_bf16(
+    const float* x_f32,
+    const float* w,
+    const float* d_cos,
+    const float* d_sin,
+    __nv_bfloat16* out_bf16,
+    int n_rows, int D, int rope_dim, int pos, float eps,
     cudaStream_t stream);
 
 // ============================================================================
@@ -156,6 +172,14 @@ void dsv4_fp8_block128_gemv(
     const uint8_t* w_fp8,
     const uint8_t* sc_e8m0,
     __nv_bfloat16* y,
+    int N, int K, int blk_m, int blk_k,
+    cudaStream_t stream);
+
+void dsv4_fp8_block128_gemv_f32out(
+    const __nv_bfloat16* x,
+    const uint8_t* w_fp8,
+    const uint8_t* sc_e8m0,
+    float* y_f32,
     int N, int K, int blk_m, int blk_k,
     cudaStream_t stream);
 

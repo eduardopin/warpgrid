@@ -136,6 +136,7 @@ class DeepSeekV4CudaModel {
     __nv_bfloat16* d_qr_ = nullptr;        // [q_lora_rank]
     __nv_bfloat16* d_q_ = nullptr;         // [H * HD]
     __nv_bfloat16* d_kv_ = nullptr;        // [HD]
+    float* d_proj_f32_ = nullptr;          // FP32 scratch [max(q_lora_rank, H * HD, HD)] before RMSNorm/RoPE
     __nv_bfloat16* d_attn_o_ = nullptr;    // [H * HD]
     __nv_bfloat16* d_o_mid_ = nullptr;     // [o_groups * o_lora_rank]
     __nv_bfloat16* d_sub_out_ = nullptr;   // [D]

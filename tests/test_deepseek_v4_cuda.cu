@@ -204,6 +204,9 @@ static void test_oracle_gpu_parity(const std::string& oracle_dir) {
                 max_diff = std::max(max_diff, (float)std::fabs(a - b));
             }
             double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+            std::cout << "  [" << label << " step " << si << "] cos=" << cos_sim
+                      << " max_diff=" << max_diff << " argmax=" << best_idx
+                      << " (exp=" << steps[si]["argmax"].as_int() << ")\n";
             CHECK(cos_sim >= 0.9999, std::string(label) + " step " + std::to_string(si) + " cosine >= 0.9999");
             CHECK_NEAR(max_diff, 0.0f, 5e-2, std::string(label) + " step " + std::to_string(si) + " max logit diff < 0.05");
             CHECK(best_idx == steps[si]["argmax"].as_int(), std::string(label) + " step " + std::to_string(si) + " argmax 100%");

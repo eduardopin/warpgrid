@@ -74,6 +74,7 @@ void DeepSeekV4CudaModel::destroy() {
     d_qr_ = nullptr;
     d_q_ = nullptr;
     d_kv_ = nullptr;
+    d_proj_f32_ = nullptr;
     d_attn_o_ = nullptr;
     d_o_mid_ = nullptr;
     d_sub_out_ = nullptr;
@@ -373,6 +374,9 @@ void DeepSeekV4CudaModel::load(
     d_qr_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)cfg_.q_lora_rank * sizeof(__nv_bfloat16)));
     d_q_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)cfg_.num_attention_heads * (size_t)cfg_.head_dim * sizeof(__nv_bfloat16)));
     d_kv_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)cfg_.head_dim * sizeof(__nv_bfloat16)));
+    size_t max_proj_elems = std::max<size_t>((size_t)cfg_.q_lora_rank,
+                            std::max<size_t>((size_t)cfg_.num_attention_heads * (size_t)cfg_.head_dim, (size_t)cfg_.head_dim));
+    d_proj_f32_ = static_cast<float*>(track_alloc(max_proj_elems * sizeof(float)));
     d_attn_o_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)cfg_.num_attention_heads * (size_t)cfg_.head_dim * sizeof(__nv_bfloat16)));
     d_o_mid_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)(cfg_.o_groups * cfg_.o_lora_rank) * sizeof(__nv_bfloat16)));
     d_sub_out_ = static_cast<__nv_bfloat16*>(track_alloc((size_t)D * sizeof(__nv_bfloat16)));
@@ -491,17 +495,15 @@ std::vector<float> DeepSeekV4CudaModel::step_token(int32_t token_id, int pos, bo
                                  HC, D, cfg_.hc_sinkhorn_iters, eps, hc_eps, stream_);
         dsv4_rmsnorm_bf16(d_x_sub_, L.d_attn_norm_w, d_x_norm_, 1, D, eps, stream_);
 
-        // Q path
-        dsv4_fp8_block128_gemv(d_x_norm_, L.d_wq_a, L.d_wq_a_sc, d_qr_, QL, D, fp8_bm, fp8_bk, stream_);
-        dsv4_rmsnorm_bf16(d_qr_, L.d_q_norm_w, d_qr_, 1, QL, eps, stream_);
-        dsv4_fp8_block128_gemv(d_qr_, L.d_wq_b, L.d_wq_b_sc, d_q_, H * HD, QL, fp8_bm, fp8_bk, stream_);
-        dsv4_rmsnorm_bf16(d_q_, nullptr, d_q_, H, HD, eps, stream_);
-        dsv4_rope_inplace(d_q_, d_cos, d_sin, H, HD, RD, pos, false, stream_);
+        // Q path (FP32 GEMV -> fused RMSNorm+RoPE -> BF16, zero extra BF16 truncation!)
+        dsv4_fp8_block128_gemv_f32out(d_x_norm_, L.d_wq_a, L.d_wq_a_sc, d_proj_f32_, QL, D, fp8_bm, fp8_bk, stream_);
+        dsv4_rmsnorm_f32_to_bf16(d_proj_f32_, L.d_q_norm_w, d_qr_, 1, QL, eps, stream_);
+        dsv4_fp8_block128_gemv_f32out(d_qr_, L.d_wq_b, L.d_wq_b_sc, d_proj_f32_, H * HD, QL, fp8_bm, fp8_bk, stream_);
+        dsv4_rmsnorm_rope_f32_to_bf16(d_proj_f32_, nullptr, d_cos, d_sin, d_q_, H, HD, RD, pos, eps, stream_);
 
-        // KV path
-        dsv4_fp8_block128_gemv(d_x_norm_, L.d_wkv, L.d_wkv_sc, d_kv_, HD, D, fp8_bm, fp8_bk, stream_);
-        dsv4_rmsnorm_bf16(d_kv_, L.d_kv_norm_w, d_kv_, 1, HD, eps, stream_);
-        dsv4_rope_inplace(d_kv_, d_cos, d_sin, 1, HD, RD, pos, false, stream_);
+        // KV path (FP32 GEMV -> fused RMSNorm+RoPE -> BF16)
+        dsv4_fp8_block128_gemv_f32out(d_x_norm_, L.d_wkv, L.d_wkv_sc, d_proj_f32_, HD, D, fp8_bm, fp8_bk, stream_);
+        dsv4_rmsnorm_rope_f32_to_bf16(d_proj_f32_, L.d_kv_norm_w, d_cos, d_sin, d_kv_, 1, HD, RD, pos, eps, stream_);
 
         // Write to sliding window ring buffer
         int win_slot = pos % WIN;
