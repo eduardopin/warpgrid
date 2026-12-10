@@ -1876,3 +1876,31 @@ static void test_server_speculative_dflash2_and_ragged_prefill() {
     EXPECT_TRUE(m.verify_greedy_calls + m.verify_sampled_calls > 0);
     EXPECT_TRUE(m.batch_verify_greedy_calls + m.batch_verify_sampled_calls > 0);
 }
+
+static void test_cli_no_vision_flags_and_help_text() {
+    // 1. Verify flag alias logic for vision disable (--no-vision and --disable-vision)
+    auto is_no_vision_flag = [](const std::string& a) -> bool {
+        return a == "--no-vision" || a == "--disable-vision";
+    };
+    EXPECT_TRUE(is_no_vision_flag("--no-vision"));
+    EXPECT_TRUE(is_no_vision_flag("--disable-vision"));
+    EXPECT_TRUE(!is_no_vision_flag("--vision"));
+    EXPECT_TRUE(!is_no_vision_flag("--enable-vision"));
+    EXPECT_TRUE(!is_no_vision_flag(""));
+
+    // 2. Verify src/main.cpp accepts both flags and documents them in --help
+    std::ifstream main_in("../src/main.cpp");
+    if (!main_in.is_open()) main_in.open("src/main.cpp");
+    EXPECT_TRUE(main_in.is_open());
+    std::string main_src((std::istreambuf_iterator<char>(main_in)), std::istreambuf_iterator<char>());
+    EXPECT_TRUE(main_src.find("a == \"--no-vision\" || a == \"--disable-vision\"") != std::string::npos);
+    EXPECT_TRUE(main_src.find("--no-vision / --disable-vision") != std::string::npos);
+    EXPECT_TRUE(main_src.find("Skip loading vision encoder (~607 MiB VRAM saved for MoE Tier-1 pool on small GPUs)") != std::string::npos);
+
+    // 3. Verify src/models/inkling/cuda/model.cu logs both aliases when skipping vision
+    std::ifstream cu_in("../src/models/inkling/cuda/model.cu");
+    if (!cu_in.is_open()) cu_in.open("src/models/inkling/cuda/model.cu");
+    EXPECT_TRUE(cu_in.is_open());
+    std::string cu_src((std::istreambuf_iterator<char>(cu_in)), std::istreambuf_iterator<char>());
+    EXPECT_TRUE(cu_src.find("Vision encoder skipped (--no-vision / --disable-vision)") != std::string::npos);
+}

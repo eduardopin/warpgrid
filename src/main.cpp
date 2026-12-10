@@ -791,7 +791,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-int4") kv_int4 = true;
         else if (a == "--kv-q8") kv_q8 = true;
         else if (a == "--low-mem") low_mem = true;
-        else if (a == "--no-vision") disable_vision = true;
+        else if (a == "--no-vision" || a == "--disable-vision") disable_vision = true;
         else if (a == "--hybrid") hybrid_moe = true;
         else if (a == "--no-hybrid") no_hybrid_moe = true;
         else if (a == "--vram-budget" && i + 1 < argc) vram_budget_gb = std::stod(argv[++i]);
@@ -835,6 +835,7 @@ int main(int argc, char** argv) {
                     "  --draft-model <gguf>   GGUF engine: lossless speculative decoding using a smaller GGUF draft model\n"
                     "  --cpu-isa <isa>        GGUF CPU ISA override: auto|scalar|avx2|vnni|avx512|sdot|i8mm|sve2|sme2\n"
                     "  --cpu-pin / --no-cpu-pin Pin CPU workers to P-cores & NUMA-interleaved topology (default: on)\n"
+                    "  --no-vision / --disable-vision Skip loading vision encoder (~607 MiB VRAM saved for MoE Tier-1 pool on small GPUs)\n"
                     "  --version, -V          Print warpgrid version and exit\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"

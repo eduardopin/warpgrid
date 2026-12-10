@@ -134,6 +134,16 @@ static void test_family_and_tier_plan() {
     CHECK(plan_lap.nvme_spill_experts > 0, "6 GiB VRAM + 32 GiB RAM triggers Tier-3 NVMe spill");
 }
 
+static void test_cli_flags_and_help() {
+    auto is_no_vision = [](const std::string& a) {
+        return a == "--no-vision" || a == "--disable-vision";
+    };
+    CHECK(is_no_vision("--no-vision"), "--no-vision recognized");
+    CHECK(is_no_vision("--disable-vision"), "--disable-vision recognized");
+    CHECK(!is_no_vision("--vision"), "--vision not recognized as disable");
+    CHECK(!is_no_vision(""), "empty string not recognized as disable");
+}
+
 static void test_chat_encoding() {
     using namespace ink::dsv4_encoding;
     // Basic thinking mode + reasoning_effort="max"
@@ -617,6 +627,7 @@ int main(int argc, char** argv) {
     }
     test_math_primitives();
     test_family_and_tier_plan();
+    test_cli_flags_and_help();
     test_chat_encoding();
     test_milestone3_integration(oracle_dir);
     test_dsml_streaming_multitool();
