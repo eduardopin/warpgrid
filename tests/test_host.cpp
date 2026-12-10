@@ -10515,6 +10515,7 @@ int main() {
     run_test("test_ergo_config_detection_and_hybrid_schedule", test_ergo_config_detection_and_hybrid_schedule);
     run_test("test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000", test_ergo_tier_plan_1x_2x_4x_rtx_pro_6000);
     run_test("test_ergo_chat_template_rendering", test_ergo_chat_template_rendering);
+    run_test("test_cli_no_vision_flags_and_help_text", test_cli_no_vision_flags_and_help_text);
     printf("Host tests: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

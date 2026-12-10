@@ -6,6 +6,7 @@ namespace ink {
 // Static runtime profile, filled ONCE at server startup (never touched on the decode/prefill path).
 // Zero / empty values mean "not reported by this backend" and render as "—" on the dashboard.
 struct RuntimeProfile {
+    std::string precision_tier;
     // KV compression & memory (ratio and bytes/token describe the context-scaling KV cache vs a BF16 baseline)
     std::string kv_format;
     double kv_compression_ratio = 0.0;
@@ -19,6 +20,7 @@ struct RuntimeProfile {
     bool low_mem = false;
     bool hybrid_moe = false;
     int vram_expert_slots = 0;
+    int ram_expert_slots = 0;
     int total_experts = 0;
     double cal_h2d_ms = 0.0;
     double cal_cpu_m1_ms = 0.0;

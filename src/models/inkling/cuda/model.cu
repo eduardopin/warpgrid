@@ -1260,7 +1260,7 @@ void Inkling2Model::load(const std::string& model_dir, int max_seq, int max_chun
         std::vector<uint8_t> vis_scratch;
         vision.try_load(st, cfg, vis_scratch);
     } else {
-        fprintf(stderr, "[warpgrid] Vision encoder skipped (--no-vision)\n");
+        fprintf(stderr, "[warpgrid] Vision encoder skipped (--no-vision / --disable-vision)\n");
     }
     CHECK_CUDA(cudaStreamSynchronize(stream));
     auto t1 = std::chrono::steady_clock::now();
