@@ -853,6 +853,10 @@ public:
     bool parse_tool_call(const std::string& raw, std::string& fname, std::string& fargs,
                          const json::Value* req_tools = nullptr) const;
 
+    bool parse_tool_calls(const std::string& raw,
+                          std::vector<std::pair<std::string, std::string>>& out_calls,
+                          const json::Value* req_tools = nullptr) const;
+
     int32_t find_special_or_vocab(const std::string& s, int32_t fallback) const {
         for (const auto& sp : special_tokens_) {
             if (sp.first == s) return sp.second;
@@ -925,8 +929,14 @@ public:
             thinking_id = find_sp(dsv4_encoding::kThinkingStartToken, -1);
             thinking_end_id = find_sp(dsv4_encoding::kThinkingEndToken, -1);
             content_text_id = -1;
-            invoke_tool_id = find_sp("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
-            tool_call_end_id = find_sp("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
+            invoke_tool_id = find_sp("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "tool_calls>", -1);
+            if (invoke_tool_id < 0) {
+                invoke_tool_id = find_sp("<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
+            }
+            tool_call_end_id = find_sp("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "tool_calls>", -1);
+            if (tool_call_end_id < 0) {
+                tool_call_end_id = find_sp("</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>", -1);
+            }
             message_model_id = -1;
             return;
         }
@@ -1742,8 +1752,55 @@ public:
             }
         }
 
+        // Isolate untrusted user/tool content into allow_special=false segments so
+        // special DeepSeek control tokens in user/tool input cannot be injected.
+        std::string sentinel_pfx = "\x1E__WG_DSV4_LIT_";
+        auto msg_contains_pfx = [&](const std::string& pfx) {
+            for (const auto& m : raw_msgs) {
+                if (m.content.find(pfx) != std::string::npos ||
+                    m.reasoning_content.find(pfx) != std::string::npos) return true;
+            }
+            return false;
+        };
+        while (msg_contains_pfx(sentinel_pfx)) sentinel_pfx += "X";
+
+        std::vector<std::string> literal_payloads;
+        for (auto& m : raw_msgs) {
+            if ((m.role == "user" || m.role == "tool") && !m.content.empty()) {
+                size_t id = literal_payloads.size();
+                literal_payloads.push_back(m.content);
+                m.content = sentinel_pfx + std::to_string(id) + "\x1F";
+            }
+        }
+
         std::string rendered = dsv4_encoding::encode_messages(raw_msgs, thinking_mode, true, true, reasoning_effort);
-        return {{std::move(rendered), true}};
+        if (literal_payloads.empty()) {
+            return {{std::move(rendered), true}};
+        }
+
+        std::vector<ChatSegment> segs;
+        size_t cur = 0;
+        while (cur < rendered.size()) {
+            size_t pos = rendered.find(sentinel_pfx, cur);
+            if (pos == std::string::npos) {
+                segs.push_back({rendered.substr(cur), true});
+                break;
+            }
+            if (pos > cur) {
+                segs.push_back({rendered.substr(cur, pos - cur), true});
+            }
+            size_t end_mark = rendered.find('\x1F', pos + sentinel_pfx.size());
+            if (end_mark == std::string::npos) {
+                segs.push_back({rendered.substr(pos), true});
+                break;
+            }
+            size_t id = (size_t)std::stoull(rendered.substr(pos + sentinel_pfx.size(), end_mark - (pos + sentinel_pfx.size())));
+            if (id < literal_payloads.size()) {
+                segs.push_back({literal_payloads[id], false});
+            }
+            cur = end_mark + 1;
+        }
+        return segs;
     }
 
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
@@ -2026,6 +2083,34 @@ inline bool Tokenizer::parse_tool_call(const std::string& raw, std::string& fnam
     else if (obj.contains("arguments")) fargs = obj["arguments"].is_string() ? obj["arguments"].as_str() : json::dump(obj["arguments"]);
     else fargs = "{}";
     return true;
+}
+
+inline bool Tokenizer::parse_tool_calls(const std::string& raw,
+                                        std::vector<std::pair<std::string, std::string>>& out_calls,
+                                        const json::Value* req_tools) const {
+    out_calls.clear();
+    if (chat_template == ChatTemplate::DeepSeekV4) {
+        auto dsml_calls = dsv4_encoding::parse_dsml_tool_calls_block(raw);
+        if (!dsml_calls.empty()) {
+            for (auto& tc : dsml_calls) {
+                out_calls.emplace_back(std::move(tc.name), std::move(tc.arguments));
+            }
+            return true;
+        }
+        std::string fname, fargs;
+        if (parse_tool_call(raw, fname, fargs, req_tools)) {
+            out_calls.emplace_back(std::move(fname), std::move(fargs));
+            return true;
+        }
+        return false;
+    }
+
+    std::string fname, fargs;
+    if (parse_tool_call(raw, fname, fargs, req_tools)) {
+        out_calls.emplace_back(std::move(fname), std::move(fargs));
+        return true;
+    }
+    return false;
 }
 
 } // namespace ink

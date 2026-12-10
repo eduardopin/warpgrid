@@ -116,53 +116,77 @@ void DeepSeekV4CudaModel::load(
     tier_plan_ = cfg_.compute_tier_plan(vram_budget_bytes, ram_budget_bytes, max_seq);
     cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking);
 
-    // Helpers to load weights with precision preservation
+    // Helpers to load weights with strict Precision-First validation (zero silent precision downgrade)
     auto load_bf16 = [&](const std::string& name, size_t elems) -> __nv_bfloat16* {
-        if (!sf_.has(name)) return nullptr;
+        if (!sf_.has(name)) {
+            throw std::runtime_error("Missing required BF16 tensor: " + name);
+        }
         const auto& m = sf_.info(name);
-        __nv_bfloat16* d_ptr = static_cast<__nv_bfloat16*>(track_alloc(elems * sizeof(__nv_bfloat16)));
-        if (m.dtype == "BF16") {
-            std::vector<uint16_t> h(elems);
-            sf_.read_slice(name, 0, h.data(), elems * sizeof(uint16_t));
-            cudaMemcpy(d_ptr, h.data(), elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
-        } else if (m.dtype == "F32") {
-            std::vector<float> h(elems);
-            sf_.read_slice(name, 0, h.data(), elems * sizeof(float));
-            std::vector<uint16_t> bf(elems);
-            for (size_t i = 0; i < elems; ++i) bf[i] = dsv4_math::f32_to_bf16(h[i]);
-            cudaMemcpy(d_ptr, bf.data(), elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
-        } else {
-            throw std::runtime_error("Unsupported BF16/F32 weight dtype '" + m.dtype + "' for " + name);
+        if (m.dtype != "BF16") {
+            throw std::runtime_error("Precision-First violation: expected native BF16 for " + name + ", got " + m.dtype);
+        }
+        const size_t expected_bytes = elems * sizeof(__nv_bfloat16);
+        if (m.nbytes != expected_bytes) {
+            throw std::runtime_error("Byte size mismatch for BF16 tensor " + name);
+        }
+        __nv_bfloat16* d_ptr = static_cast<__nv_bfloat16*>(track_alloc(expected_bytes));
+        std::vector<uint16_t> h(elems);
+        sf_.read_slice(name, 0, h.data(), expected_bytes);
+        cudaError_t err = cudaMemcpy(d_ptr, h.data(), expected_bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
         }
         return d_ptr;
     };
 
     auto load_f32 = [&](const std::string& name, size_t elems) -> float* {
-        if (!sf_.has(name)) return nullptr;
+        if (!sf_.has(name)) {
+            throw std::runtime_error("Missing required F32 tensor: " + name);
+        }
         const auto& m = sf_.info(name);
         if (m.dtype != "F32") {
             throw std::runtime_error("Expected F32 dtype for " + name + ", got " + m.dtype);
         }
-        float* d_ptr = static_cast<float*>(track_alloc(elems * sizeof(float)));
+        const size_t expected_bytes = elems * sizeof(float);
+        if (m.nbytes != expected_bytes) {
+            throw std::runtime_error("Byte size mismatch for F32 tensor " + name);
+        }
+        float* d_ptr = static_cast<float*>(track_alloc(expected_bytes));
         std::vector<float> h(elems);
-        sf_.read_slice(name, 0, h.data(), elems * sizeof(float));
-        cudaMemcpy(d_ptr, h.data(), elems * sizeof(float), cudaMemcpyHostToDevice);
+        sf_.read_slice(name, 0, h.data(), expected_bytes);
+        cudaError_t err = cudaMemcpy(d_ptr, h.data(), expected_bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
+        }
         return d_ptr;
     };
 
     auto load_norm_f32 = [&](const std::string& name, size_t elems) -> float* {
-        if (!sf_.has(name)) return nullptr;
+        if (!sf_.has(name)) {
+            throw std::runtime_error("Missing required norm tensor: " + name);
+        }
         const auto& m = sf_.info(name);
         float* d_ptr = static_cast<float*>(track_alloc(elems * sizeof(float)));
         std::vector<float> f_data(elems);
         if (m.dtype == "BF16") {
+            if (m.nbytes != elems * sizeof(uint16_t)) {
+                throw std::runtime_error("Byte size mismatch for BF16 norm " + name);
+            }
             std::vector<uint16_t> bf(elems);
             sf_.read_slice(name, 0, bf.data(), elems * sizeof(uint16_t));
             for (size_t i = 0; i < elems; ++i) f_data[i] = dsv4_math::bf16_to_f32(bf[i]);
-        } else {
+        } else if (m.dtype == "F32") {
+            if (m.nbytes != elems * sizeof(float)) {
+                throw std::runtime_error("Byte size mismatch for F32 norm " + name);
+            }
             sf_.read_slice(name, 0, f_data.data(), elems * sizeof(float));
+        } else {
+            throw std::runtime_error("Unsupported norm dtype '" + m.dtype + "' for " + name);
         }
-        cudaMemcpy(d_ptr, f_data.data(), elems * sizeof(float), cudaMemcpyHostToDevice);
+        cudaError_t err = cudaMemcpy(d_ptr, f_data.data(), elems * sizeof(float), cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy failed for " + name + ": " + cudaGetErrorString(err));
+        }
         return d_ptr;
     };
 
@@ -170,21 +194,38 @@ void DeepSeekV4CudaModel::load(
                                uint8_t*& d_w, uint8_t*& d_sc) {
         std::string w_name = base_name + ".weight";
         std::string sc_name = base_name + ".scale";
+        const auto& wm = sf_.info(w_name);
+        const auto& sm = sf_.info(sc_name);
+        if (wm.dtype != "F8_E4M3") {
+            throw std::runtime_error("Expected F8_E4M3 for " + w_name + ", got " + wm.dtype);
+        }
+        if (sm.dtype != "F8_E8M0") {
+            throw std::runtime_error("Expected F8_E8M0 for " + sc_name + ", got " + sm.dtype);
+        }
         size_t w_bytes = (size_t)rows * (size_t)cols;
-        int sm = (rows + cfg_.fp8_block_m - 1) / cfg_.fp8_block_m;
-        int sk = (cols + cfg_.fp8_block_k - 1) / cfg_.fp8_block_k;
-        size_t sc_bytes = (size_t)sm * (size_t)sk;
+        int sm_r = (rows + cfg_.fp8_block_m - 1) / cfg_.fp8_block_m;
+        int sk_c = (cols + cfg_.fp8_block_k - 1) / cfg_.fp8_block_k;
+        size_t sc_bytes = (size_t)sm_r * (size_t)sk_c;
+        if (wm.nbytes != w_bytes || sm.nbytes != sc_bytes) {
+            throw std::runtime_error("Shape/byte size mismatch for FP8 linear " + base_name);
+        }
 
         d_w = static_cast<uint8_t*>(track_alloc(w_bytes));
         d_sc = static_cast<uint8_t*>(track_alloc(sc_bytes));
 
         std::vector<uint8_t> hw(w_bytes);
         sf_.read_slice(w_name, 0, hw.data(), w_bytes);
-        cudaMemcpy(d_w, hw.data(), w_bytes, cudaMemcpyHostToDevice);
+        cudaError_t err = cudaMemcpy(d_w, hw.data(), w_bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy failed for " + w_name + ": " + cudaGetErrorString(err));
+        }
 
         std::vector<uint8_t> hsc(sc_bytes);
         sf_.read_slice(sc_name, 0, hsc.data(), sc_bytes);
-        cudaMemcpy(d_sc, hsc.data(), sc_bytes, cudaMemcpyHostToDevice);
+        err = cudaMemcpy(d_sc, hsc.data(), sc_bytes, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy failed for " + sc_name + ": " + cudaGetErrorString(err));
+        }
     };
 
     auto load_tid2eid = [&](const std::string& name, size_t total_elems) -> int32_t* {
@@ -363,8 +404,13 @@ void DeepSeekV4CudaModel::load(
     h_ewts_.resize((size_t)cfg_.num_experts_per_tok);
     h_topk_idxs_.reserve((size_t)cfg_.sliding_window + (size_t)cfg_.index_topk);
 
-    // Initialize 3-Tier Expert Manager
+    // Initialize 3-Tier Expert Manager (auto-probes free VRAM & available RAM if budgets == 0)
     tier_manager_.init(sf_, cfg_, vram_budget_bytes, ram_budget_bytes);
+    {
+        auto st = tier_manager_.stats();
+        tier_plan_.vram_expert_slots = st.vram_slots;
+        tier_plan_.ram_expert_slots = st.ram_slots;
+    }
 
     reset_cache();
     loaded_ = true;
@@ -405,6 +451,13 @@ void DeepSeekV4CudaModel::reset_cache() {
 }
 
 std::vector<float> DeepSeekV4CudaModel::step_token(int32_t token_id, int pos, bool compute_logits) {
+    if (pos < 0 || pos >= max_seq_) {
+        throw std::out_of_range("DeepSeekV4CudaModel::step_token: pos=" + std::to_string(pos) +
+                                " out of bounds [0, " + std::to_string(max_seq_) + ")");
+    }
+    if (token_id < 0 || token_id >= cfg_.vocab_size) {
+        throw std::out_of_range("DeepSeekV4CudaModel::step_token: token_id out of bounds");
+    }
     const int D = cfg_.hidden_size;
     const int HC = cfg_.hc_mult;
     const int H = cfg_.num_attention_heads;
@@ -572,6 +625,9 @@ std::vector<float> DeepSeekV4CudaModel::step_token(int32_t token_id, int pos, bo
 
 std::vector<float> DeepSeekV4CudaModel::forward_logits(const std::vector<int32_t>& tokens, int start_pos) {
     if (tokens.empty()) throw std::runtime_error("DeepSeekV4CudaModel::forward_logits requires non-empty tokens");
+    if (start_pos < 0 || start_pos + (int)tokens.size() > max_seq_) {
+        throw std::out_of_range("DeepSeekV4CudaModel::forward_logits exceeds max_seq");
+    }
     std::vector<float> last_logits;
     for (size_t i = 0; i < tokens.size(); ++i) {
         bool is_last = (i + 1 == tokens.size());
@@ -589,6 +645,9 @@ int32_t DeepSeekV4CudaModel::forward_and_greedy(const std::vector<int32_t>& toke
 
 void DeepSeekV4CudaModel::forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int /*slot_id*/) {
     if (T <= 0) return;
+    if (start_pos < 0 || start_pos + T > max_seq_) {
+        throw std::out_of_range("DeepSeekV4CudaModel::forward_logits exceeds max_seq");
+    }
     for (int i = 0; i < T; ++i) {
         bool is_last = (i + 1 == T);
         auto logits = step_token(h_tokens[i], start_pos + i, is_last);
@@ -609,6 +668,7 @@ int32_t DeepSeekV4CudaModel::forward_and_greedy(const int32_t* h_tokens, int T, 
 void DeepSeekV4CudaModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens)
 {
+    if (B > max_slots) throw std::runtime_error("DeepSeekV4CudaModel supports single-slot decode (max_slots=1)");
     for (int b = 0; b < B; ++b) {
         h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots ? h_slots[b] : 0);
     }
@@ -617,6 +677,7 @@ void DeepSeekV4CudaModel::forward_batch_decode_greedy(
 void DeepSeekV4CudaModel::forward_batch_decode_logits(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat)
 {
+    if (B > max_slots) throw std::runtime_error("DeepSeekV4CudaModel supports single-slot decode (max_slots=1)");
     h_logits_flat.resize((size_t)B * cfg_.vocab_size);
     std::vector<float> row;
     for (int b = 0; b < B; ++b) {
@@ -631,6 +692,7 @@ void DeepSeekV4CudaModel::forward_batch_decode_sampled(
     const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
     const int* top_ks, const float* min_ps, const DryRepetitionTracker* const* dry_trackers)
 {
+    if (B > max_slots) throw std::runtime_error("DeepSeekV4CudaModel supports single-slot decode (max_slots=1)");
     std::vector<float> row;
     for (int b = 0; b < B; ++b) {
         forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);

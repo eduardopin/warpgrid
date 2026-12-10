@@ -106,6 +106,8 @@ inline void dsv4_cpu_mxfp4_expert_accum(
             u = std::clamp(u, -swiglu_limit, swiglu_limit);
             g = std::min(g, swiglu_limit);
         }
+        // Official DeepSeek-V4-Flash-0731 semantics (inference/model.py:609-611):
+        // route_weight is applied in FP32 before BF16 cast prior to w2 down-projection.
         float h = dsv4_math::silu_f32(g) * u * route_weight;
         act[(size_t)i] = dsv4_math::round_bf16(h);
     }
@@ -250,6 +252,30 @@ public:
         SafetensorsFile::pread_resolved(rs.w2_sc, 0, dst_blob + layout_.off_w2_sc, layout_.len_w2_sc, nocache);
     }
 
+    static size_t detect_available_host_ram_bytes() {
+#if defined(__linux__)
+        FILE* f = std::fopen("/proc/meminfo", "r");
+        if (f) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    std::fclose(f);
+                    return (size_t)kb * 1024u;
+                }
+            }
+            std::fclose(f);
+        }
+#endif
+        return 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    }
+
+    static void check_cuda(cudaError_t err, const char* what) {
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string(what) + " failed: " + cudaGetErrorString(err));
+        }
+    }
+
     void init(
         const SafetensorsFile& sf,
         const DeepSeekV4Config& cfg,
@@ -280,40 +306,48 @@ public:
             }
         }
 
-        // Tier 1: Determine VRAM slot count
-        if (vram_budget_bytes == 0) {
-            num_vram_slots_ = total_experts_;
-        } else {
-            num_vram_slots_ = (int)(vram_budget_bytes / slot_stride_);
-            num_vram_slots_ = std::min(total_experts_, std::max(1, num_vram_slots_));
+        // Tier 1: Determine VRAM slot count strictly respecting hardware / explicit budget
+        size_t eff_vram_budget = vram_budget_bytes;
+        if (eff_vram_budget == 0) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 0) {
+                size_t headroom = std::min<size_t>(2ULL * 1024ULL * 1024ULL * 1024ULL, free_b / 5);
+                size_t usable = (free_b > headroom) ? (free_b - headroom) : 0;
+                eff_vram_budget = std::min<size_t>(usable, (size_t)total_experts_ * slot_stride_);
+            } else {
+                cudaGetLastError();
+                eff_vram_budget = (size_t)total_experts_ * slot_stride_;
+            }
         }
+        num_vram_slots_ = std::min<int>(total_experts_, (int)(eff_vram_budget / slot_stride_));
 
-        cudaError_t err = cudaMalloc(&d_vram_pool_, (size_t)num_vram_slots_ * slot_stride_);
-        if (err != cudaSuccess) {
-            throw std::runtime_error("cudaMalloc failed for DeepSeekV4 Tier 1 VRAM pool: " + std::string(cudaGetErrorString(err)));
-        }
-
-        vram_slots_.resize((size_t)num_vram_slots_);
-        for (int s = 0; s < num_vram_slots_; ++s) {
-            cudaEventCreateWithFlags(&vram_slots_[s].done_ev, cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&vram_slots_[s].use_done_ev, cudaEventDisableTiming);
+        if (num_vram_slots_ > 0) {
+            check_cuda(cudaMalloc(&d_vram_pool_, (size_t)num_vram_slots_ * slot_stride_),
+                       "cudaMalloc DeepSeekV4 Tier 1 VRAM pool");
+            vram_slots_.resize((size_t)num_vram_slots_);
+            for (int s = 0; s < num_vram_slots_; ++s) {
+                check_cuda(cudaEventCreateWithFlags(&vram_slots_[s].done_ev, cudaEventDisableTiming),
+                           "cudaEventCreate done_ev");
+                check_cuda(cudaEventCreateWithFlags(&vram_slots_[s].use_done_ev, cudaEventDisableTiming),
+                           "cudaEventCreate use_done_ev");
+            }
         }
 
         slot_of_.assign((size_t)total_experts_, -1);
         hit_counts_.assign((size_t)total_experts_, 0);
-        decay_period_ = TierLfuAgedLruPolicy::decay_period(num_vram_slots_);
+        decay_period_ = TierLfuAgedLruPolicy::decay_period(std::max(1, num_vram_slots_));
 
         // Staging double buffers
-        cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking);
+        check_cuda(cudaStreamCreateWithFlags(&promo_stream_, cudaStreamNonBlocking),
+                   "cudaStreamCreate promo_stream");
         for (int i = 0; i < 2; ++i) {
-            err = cudaMalloc(&d_stage_[i], slot_stride_);
-            if (err != cudaSuccess) {
-                throw std::runtime_error("cudaMalloc failed for DeepSeekV4 staging buffer: " + std::string(cudaGetErrorString(err)));
-            }
-            cudaEventCreateWithFlags(&stage_done_ev_[i], cudaEventDisableTiming);
-            cudaEventCreateWithFlags(&stage_use_done_ev_[i], cudaEventDisableTiming);
+            check_cuda(cudaMalloc(&d_stage_[i], slot_stride_), "cudaMalloc staging buffer");
+            check_cuda(cudaEventCreateWithFlags(&stage_done_ev_[i], cudaEventDisableTiming),
+                       "cudaEventCreate stage_done_ev");
+            check_cuda(cudaEventCreateWithFlags(&stage_use_done_ev_[i], cudaEventDisableTiming),
+                       "cudaEventCreate stage_use_done_ev");
 
-            err = cudaHostAlloc((void**)&h_stage_[i], slot_stride_, cudaHostAllocPortable);
+            cudaError_t err = cudaHostAlloc((void**)&h_stage_[i], slot_stride_, cudaHostAllocPortable);
             if (err == cudaSuccess) {
                 h_stage_pinned_[i] = true;
             } else {
@@ -325,12 +359,13 @@ public:
         }
 
         // If resident mode, preload all experts to VRAM directly
-        if (num_vram_slots_ == total_experts_) {
+        if (num_vram_slots_ == total_experts_ && total_experts_ > 0) {
             for (int idx = 0; idx < total_experts_; ++idx) {
                 int il = idx / n_routed_experts_;
                 int eid = idx % n_routed_experts_;
                 load_from_nvme(il, eid, h_stage_[0], true);
-                cudaMemcpy(slot_ptr(idx), h_stage_[0], slot_stride_, cudaMemcpyHostToDevice);
+                check_cuda(cudaMemcpy(slot_ptr(idx), h_stage_[0], slot_stride_, cudaMemcpyHostToDevice),
+                           "cudaMemcpy resident expert");
                 vram_slots_[idx].layer = il;
                 vram_slots_[idx].expert = eid;
                 vram_slots_[idx].score = 1;
@@ -339,20 +374,21 @@ public:
             }
         }
 
-        // Tier 2: Determine RAM slot count
+        // Tier 2: Determine bounded RAM slot count (never exceeds budget or 50% of MemAvailable)
         if (ram_budget_bytes > 0) {
-            num_ram_slots_ = (int)(ram_budget_bytes / slot_stride_);
-            num_ram_slots_ = std::min(total_experts_, std::max(1, num_ram_slots_));
+            num_ram_slots_ = std::min<int>(total_experts_, (int)(ram_budget_bytes / slot_stride_));
         } else if (num_vram_slots_ < total_experts_) {
-            // Uncapped RAM mode when VRAM is bounded
-            num_ram_slots_ = total_experts_;
+            size_t avail_ram = detect_available_host_ram_bytes();
+            size_t auto_ram_budget = avail_ram / 2;
+            int remaining = total_experts_ - num_vram_slots_;
+            num_ram_slots_ = std::min<int>(remaining, (int)(auto_ram_budget / slot_stride_));
         } else {
             num_ram_slots_ = 0;
         }
 
         if (num_ram_slots_ > 0) {
             size_t ram_bytes = (size_t)num_ram_slots_ * slot_stride_;
-            err = cudaHostAlloc((void**)&ram_pool_, ram_bytes, cudaHostAllocPortable);
+            cudaError_t err = cudaHostAlloc((void**)&ram_pool_, ram_bytes, cudaHostAllocPortable);
             if (err == cudaSuccess) {
                 ram_pool_pinned_ = true;
             } else {
@@ -363,7 +399,8 @@ public:
             }
             ram_slots_.resize((size_t)num_ram_slots_);
             for (int r = 0; r < num_ram_slots_; ++r) {
-                cudaEventCreateWithFlags(&ram_slots_[r].dma_done_ev, cudaEventDisableTiming);
+                check_cuda(cudaEventCreateWithFlags(&ram_slots_[r].dma_done_ev, cudaEventDisableTiming),
+                           "cudaEventCreate ram dma_done_ev");
             }
             ram_slot_of_.assign((size_t)total_experts_, -1);
         }
@@ -371,10 +408,8 @@ public:
         // Host scratch for CPU fallback
         h_x_f32_.resize((size_t)cfg.hidden_size);
         h_cpu_accum_.resize((size_t)cfg.hidden_size);
-        err = cudaMalloc(&d_cpu_accum_, (size_t)cfg.hidden_size * sizeof(float));
-        if (err != cudaSuccess) {
-            throw std::runtime_error("cudaMalloc failed for DeepSeekV4 CPU accum buffer: " + std::string(cudaGetErrorString(err)));
-        }
+        check_cuda(cudaMalloc(&d_cpu_accum_, (size_t)cfg.hidden_size * sizeof(float)),
+                   "cudaMalloc CPU accum buffer");
 
         stats_ = {};
         stats_.vram_slots = num_vram_slots_;
@@ -453,6 +488,7 @@ public:
         ++step_counter_;
         if ((step_counter_ % decay_period_) == 0) {
             TierLfuAgedLruPolicy::decay(hit_counts_);
+            for (auto& vs : vram_slots_) vs.score >>= 1;
         }
 
         // Deterministic expert execution order: std::sort by expert_id
@@ -557,14 +593,14 @@ public:
 
             // GPU Execution: Try LFU-aged LRU promotion into VRAM
             int candidate_score = (int)hit_counts_[flat];
-            int victim_slot = TierLfuAgedLruPolicy::select_slot(
+            int victim_slot = (num_vram_slots_ > 0) ? TierLfuAgedLruPolicy::select_slot(
                 num_vram_slots_,
                 candidate_score,
                 step_counter_,
                 [&](int s) { return vram_slots_[s].layer >= 0; },
                 [&](int s) { return vram_slots_[s].score; },
                 [&](int s) { return vram_slots_[s].last_step; }
-            );
+            ) : -1;
 
             if (victim_slot >= 0) {
                 // VRAM Promotion

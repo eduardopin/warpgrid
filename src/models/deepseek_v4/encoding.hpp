@@ -9,6 +9,7 @@
 //   - DSML tool call encoding & completion parsing
 #include "json.hpp"
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -545,6 +546,300 @@ inline ParsedCompletion parse_message_from_completion_text(
     }
     return out;
 }
+
+inline std::vector<ToolCall> parse_dsml_tool_calls_block(const std::string& raw) {
+    std::vector<ToolCall> out;
+    try {
+        const std::string d = kDsmlToken;
+        const std::string tc_open1 = "<" + d + "tool_calls>";
+        const std::string tc_close1 = "</" + d + "tool_calls>";
+        const std::string tc_open2 = "<" + d + "function_calls>";
+        const std::string tc_close2 = "</" + d + "function_calls>";
+        const std::string invoke_open = "<" + d + "invoke";
+        const std::string invoke_close = "</" + d + "invoke>";
+        const std::string param_open = "<" + d + "parameter";
+        const std::string param_close = "</" + d + "parameter>";
+
+        auto trim_ws = [](const std::string& str) -> std::string {
+            size_t first = str.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) return "";
+            size_t last = str.find_last_not_of(" \t\r\n");
+            return str.substr(first, last - first + 1);
+        };
+
+        size_t start_pos = raw.find_first_not_of(" \t\r\n");
+        if (start_pos == std::string::npos) return {};
+
+        std::string close_tag;
+        if (raw.compare(start_pos, tc_open1.size(), tc_open1) == 0) {
+            start_pos += tc_open1.size();
+            close_tag = tc_close1;
+        } else if (raw.compare(start_pos, tc_open2.size(), tc_open2) == 0) {
+            start_pos += tc_open2.size();
+            close_tag = tc_close2;
+        }
+
+        size_t end_pos = raw.size();
+        if (!close_tag.empty()) {
+            size_t cpos = raw.rfind(close_tag);
+            if (cpos == std::string::npos || cpos < start_pos) {
+                return {};
+            }
+            size_t after_close = raw.find_first_not_of(" \t\r\n", cpos + close_tag.size());
+            if (after_close != std::string::npos) {
+                return {};
+            }
+            end_pos = cpos;
+        } else {
+            size_t cpos1 = raw.rfind(tc_close1);
+            if (cpos1 != std::string::npos) {
+                size_t after = raw.find_first_not_of(" \t\r\n", cpos1 + tc_close1.size());
+                if (after == std::string::npos) {
+                    end_pos = cpos1;
+                }
+            } else {
+                size_t cpos2 = raw.rfind(tc_close2);
+                if (cpos2 != std::string::npos) {
+                    size_t after = raw.find_first_not_of(" \t\r\n", cpos2 + tc_close2.size());
+                    if (after == std::string::npos) {
+                        end_pos = cpos2;
+                    }
+                }
+            }
+        }
+
+        size_t idx = start_pos;
+        while (idx < end_pos) {
+            while (idx < end_pos && (raw[idx] == ' ' || raw[idx] == '\t' || raw[idx] == '\r' || raw[idx] == '\n')) {
+                ++idx;
+            }
+            if (idx >= end_pos) break;
+
+            if (raw.compare(idx, invoke_open.size(), invoke_open) != 0) {
+                return {};
+            }
+            idx += invoke_open.size();
+            if (idx >= end_pos || (raw[idx] != ' ' && raw[idx] != '\t' && raw[idx] != '\r' && raw[idx] != '\n')) {
+                return {};
+            }
+            size_t tag_end = raw.find('>', idx);
+            if (tag_end == std::string::npos || tag_end >= end_pos) return {};
+            std::string invoke_attr = trim_ws(raw.substr(idx, tag_end - idx));
+            idx = tag_end + 1;
+
+            if (invoke_attr.rfind("name=\"", 0) != 0 || invoke_attr.back() != '"' || invoke_attr.size() < 7) {
+                return {};
+            }
+            std::string func_name = invoke_attr.substr(6, invoke_attr.size() - 7);
+            if (func_name.empty() || func_name.find('"') != std::string::npos) return {};
+
+            std::vector<std::pair<std::string, std::pair<std::string, bool>>> params;
+            while (true) {
+                while (idx < end_pos && (raw[idx] == ' ' || raw[idx] == '\t' || raw[idx] == '\r' || raw[idx] == '\n')) {
+                    ++idx;
+                }
+                if (idx >= end_pos) return {};
+
+                if (raw.compare(idx, invoke_close.size(), invoke_close) == 0) {
+                    idx += invoke_close.size();
+                    break;
+                }
+
+                if (raw.compare(idx, param_open.size(), param_open) != 0) {
+                    return {};
+                }
+                idx += param_open.size();
+                if (idx >= end_pos || (raw[idx] != ' ' && raw[idx] != '\t' && raw[idx] != '\r' && raw[idx] != '\n')) {
+                    return {};
+                }
+                size_t p_tag_end = raw.find('>', idx);
+                if (p_tag_end == std::string::npos || p_tag_end >= end_pos) return {};
+                std::string p_attr = raw.substr(idx, p_tag_end - idx);
+                idx = p_tag_end + 1;
+
+                size_t n_pos = p_attr.find("name=\"");
+                size_t s_pos = p_attr.find("string=\"");
+                if (n_pos == std::string::npos || s_pos == std::string::npos) return {};
+
+                size_t n_val_start = n_pos + 6;
+                size_t n_val_end = p_attr.find('"', n_val_start);
+                if (n_val_end == std::string::npos) return {};
+                std::string pname = p_attr.substr(n_val_start, n_val_end - n_val_start);
+                if (pname.empty() || pname.find('"') != std::string::npos) return {};
+
+                size_t s_val_start = s_pos + 8;
+                size_t s_val_end = p_attr.find('"', s_val_start);
+                if (s_val_end == std::string::npos) return {};
+                std::string sflag = p_attr.substr(s_val_start, s_val_end - s_val_start);
+                if (sflag != "true" && sflag != "false") return {};
+
+                for (size_t i = 0; i < p_attr.size(); ++i) {
+                    if (i >= n_pos && i <= n_val_end) continue;
+                    if (i >= s_pos && i <= s_val_end) continue;
+                    if (p_attr[i] != ' ' && p_attr[i] != '\t' && p_attr[i] != '\r' && p_attr[i] != '\n') return {};
+                }
+
+                size_t p_end = raw.find(param_close, idx);
+                if (p_end == std::string::npos || p_end > end_pos) return {};
+                std::string pval = raw.substr(idx, p_end - idx);
+                idx = p_end + param_close.size();
+
+                bool is_str = (sflag == "true");
+                if (!is_str) {
+                    pval = trim_ws(pval);
+                    if (pval.empty()) return {};
+                }
+                params.push_back({std::move(pname), {std::move(pval), is_str}});
+            }
+
+            std::string args_json = "{";
+            for (size_t i = 0; i < params.size(); ++i) {
+                if (i > 0) args_json += ", ";
+                args_json += json_escape_str(params[i].first) + ": ";
+                if (params[i].second.second) {
+                    args_json += json_escape_str(params[i].second.first);
+                } else {
+                    args_json += params[i].second.first;
+                }
+            }
+            args_json.push_back('}');
+
+            ToolCall tc;
+            tc.name = std::move(func_name);
+            tc.arguments = std::move(args_json);
+            out.push_back(std::move(tc));
+        }
+
+        while (idx < end_pos && (raw[idx] == ' ' || raw[idx] == '\t' || raw[idx] == '\r' || raw[idx] == '\n')) {
+            ++idx;
+        }
+        if (idx != end_pos || out.empty()) return {};
+    } catch (...) {
+        return {};
+    }
+    return out;
+}
+
+struct DsmlStreamSplitter {
+    struct ChunkResult {
+        std::string content_out;
+        std::vector<std::string> completed_tool_blocks;
+    };
+
+    DsmlStreamSplitter()
+        : open1_("<" + std::string(kDsmlToken) + "tool_calls>"),
+          open2_("<" + std::string(kDsmlToken) + "function_calls>"),
+          close1_("</" + std::string(kDsmlToken) + "tool_calls>"),
+          close2_("</" + std::string(kDsmlToken) + "function_calls>") {}
+
+    ChunkResult feed(const std::string& piece) {
+        ChunkResult res;
+        if (piece.empty()) return res;
+
+        if (in_tool_) {
+            tool_buf_ += piece;
+        } else {
+            buf_ += piece;
+        }
+
+        while (true) {
+            if (!in_tool_) {
+                size_t pos1 = buf_.find(open1_);
+                size_t pos2 = buf_.find(open2_);
+                size_t open_pos = std::string::npos;
+                size_t open_len = 0;
+                if (pos1 != std::string::npos && (pos2 == std::string::npos || pos1 <= pos2)) {
+                    open_pos = pos1;
+                    open_len = open1_.size();
+                } else if (pos2 != std::string::npos) {
+                    open_pos = pos2;
+                    open_len = open2_.size();
+                }
+
+                if (open_pos != std::string::npos) {
+                    if (open_pos > 0) {
+                        res.content_out.append(buf_, 0, open_pos);
+                    }
+                    in_tool_ = true;
+                    std::string rem = buf_.substr(open_pos + open_len);
+                    buf_.clear();
+                    tool_buf_ = std::move(rem);
+                    continue;
+                } else {
+                    size_t max_hold = 0;
+                    size_t max_possible = std::min(buf_.size(), std::max(open1_.size(), open2_.size()) - 1);
+                    for (size_t k = max_possible; k >= 1; --k) {
+                        const char* suf = buf_.data() + (buf_.size() - k);
+                        bool match1 = (k < open1_.size() && std::memcmp(suf, open1_.data(), k) == 0);
+                        bool match2 = (k < open2_.size() && std::memcmp(suf, open2_.data(), k) == 0);
+                        if (match1 || match2) {
+                            max_hold = k;
+                            break;
+                        }
+                    }
+                    size_t emit_len = buf_.size() - max_hold;
+                    if (emit_len > 0) {
+                        res.content_out.append(buf_, 0, emit_len);
+                        buf_.erase(0, emit_len);
+                    }
+                    break;
+                }
+            } else {
+                size_t cpos1 = tool_buf_.find(close1_);
+                size_t cpos2 = tool_buf_.find(close2_);
+                size_t close_pos = std::string::npos;
+                size_t close_len = 0;
+                if (cpos1 != std::string::npos && (cpos2 == std::string::npos || cpos1 <= cpos2)) {
+                    close_pos = cpos1;
+                    close_len = close1_.size();
+                } else if (cpos2 != std::string::npos) {
+                    close_pos = cpos2;
+                    close_len = close2_.size();
+                }
+
+                if (close_pos != std::string::npos) {
+                    res.completed_tool_blocks.push_back(tool_buf_.substr(0, close_pos));
+                    std::string rem = tool_buf_.substr(close_pos + close_len);
+                    tool_buf_.clear();
+                    in_tool_ = false;
+                    buf_ = std::move(rem);
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        return res;
+    }
+
+    ChunkResult flush() {
+        ChunkResult res;
+        if (!in_tool_) {
+            if (!buf_.empty()) {
+                res.content_out = std::move(buf_);
+                buf_.clear();
+            }
+        } else {
+            if (!tool_buf_.empty()) {
+                res.completed_tool_blocks.push_back(std::move(tool_buf_));
+                tool_buf_.clear();
+            }
+        }
+        in_tool_ = false;
+        return res;
+    }
+
+    bool in_tool_block() const { return in_tool_; }
+
+private:
+    std::string open1_;
+    std::string open2_;
+    std::string close1_;
+    std::string close2_;
+    bool in_tool_ = false;
+    std::string buf_;
+    std::string tool_buf_;
+};
 
 } // namespace dsv4_encoding
 } // namespace ink

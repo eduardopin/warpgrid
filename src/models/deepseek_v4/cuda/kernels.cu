@@ -502,6 +502,8 @@ __global__ void k_mxfp4_swiglu_inter(
         }
     }
 
+    // Official DeepSeek-V4-Flash-0731 semantics (inference/model.py:609-611):
+    // route_weight is applied in FP32 before BF16 cast prior to w2 down-projection.
     if (lane == 0) {
         if (swiglu_limit > 0.0f) {
             up_acc = fmaxf(-swiglu_limit, fminf(up_acc, swiglu_limit));
@@ -916,11 +918,11 @@ __global__ void k_router_sqrtsoftplus_topk(
     float routed_scaling_factor,
     bool norm_topk_prob)
 {
-    __shared__ float s_scores[256];
-    __shared__ float s_cand[256];
+    extern __shared__ float smem[];
+    float* s_scores = smem;
+    float* s_cand = smem + n_experts;
 
-    int e = threadIdx.x;
-    if (e < n_experts) {
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
         float s = sqrtf(dsv4_softplus_f32(logits[e]));
         s_scores[e] = s;
         s_cand[e] = s + (bias != nullptr ? bias[e] : 0.0f);
@@ -928,25 +930,27 @@ __global__ void k_router_sqrtsoftplus_topk(
     __syncthreads();
 
     if (threadIdx.x == 0) {
+        int k_eff = (topk < n_experts) ? topk : n_experts;
         if (tid2eid != nullptr) {
             // Hash layer: deterministic topk from hash table
             const int32_t* row = tid2eid + (int64_t)token_id * topk;
             float sum = 0.0f;
-            for (int k = 0; k < topk; ++k) {
+            for (int k = 0; k < k_eff; ++k) {
                 int32_t eid = row[k];
+                if (eid < 0 || eid >= n_experts) eid = k;
                 eids[k] = eid;
                 float w = s_scores[eid];
                 ewts[k] = w;
                 sum += w;
             }
             float inv_sum = (norm_topk_prob && sum > 0.0f) ? (1.0f / sum) : 1.0f;
-            for (int k = 0; k < topk; ++k) {
+            for (int k = 0; k < k_eff; ++k) {
                 ewts[k] = ewts[k] * inv_sum * routed_scaling_factor;
             }
         } else {
-            // Standard top-k selection (cand desc, eid asc)
+            // Standard top-k selection (cand desc, eid asc) with NaN-safe fallback
             float sum = 0.0f;
-            for (int ki = 0; ki < topk; ++ki) {
+            for (int ki = 0; ki < k_eff; ++ki) {
                 float best_val = -CUDART_INF_F;
                 int best_eid = -1;
                 for (int cand_e = 0; cand_e < n_experts; ++cand_e) {
@@ -965,13 +969,23 @@ __global__ void k_router_sqrtsoftplus_topk(
                         best_eid = cand_e;
                     }
                 }
+                if (best_eid < 0) {
+                    for (int cand_e = 0; cand_e < n_experts; ++cand_e) {
+                        bool picked = false;
+                        for (int p = 0; p < ki; ++p) {
+                            if (eids[p] == cand_e) { picked = true; break; }
+                        }
+                        if (!picked) { best_eid = cand_e; break; }
+                    }
+                    if (best_eid < 0) best_eid = 0;
+                }
                 eids[ki] = best_eid;
                 float w = s_scores[best_eid];
                 ewts[ki] = w;
                 sum += w;
             }
             float inv_sum = (norm_topk_prob && sum > 0.0f) ? (1.0f / sum) : 1.0f;
-            for (int k = 0; k < topk; ++k) {
+            for (int k = 0; k < k_eff; ++k) {
                 ewts[k] = ewts[k] * inv_sum * routed_scaling_factor;
             }
         }
@@ -1368,7 +1382,8 @@ void dsv4_router_sqrtsoftplus_topk(
     bool norm_topk_prob,
     cudaStream_t stream)
 {
-    k_router_sqrtsoftplus_topk<<<1, 256, 0, stream>>>(
+    size_t smem_bytes = (size_t)(2 * n_experts) * sizeof(float);
+    k_router_sqrtsoftplus_topk<<<1, 256, smem_bytes, stream>>>(
         d_logits, d_bias, d_tid2eid, token_id, d_eids, d_ewts,
         n_experts, topk, routed_scaling_factor, norm_topk_prob);
 }

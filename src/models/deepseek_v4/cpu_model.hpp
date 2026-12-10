@@ -958,6 +958,13 @@ public:
 
     // Processes one token at `pos` through all layers and returns logits [vocab_size] if `compute_logits`.
     std::vector<float> step_token(int32_t token_id, int pos, bool compute_logits = true) {
+        if (pos < 0 || pos >= max_seq_len) {
+            throw std::out_of_range("DeepSeekV4CpuModel::step_token: pos=" + std::to_string(pos) +
+                                    " out of bounds [0, " + std::to_string(max_seq_len) + ")");
+        }
+        if (token_id < 0 || token_id >= cfg.vocab_size) {
+            throw std::out_of_range("DeepSeekV4CpuModel::step_token: token_id out of bounds");
+        }
         const int D = cfg.hidden_size;
         const int HC = cfg.hc_mult;
         const int H = cfg.num_attention_heads;
@@ -1270,6 +1277,9 @@ public:
 
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int /*slot_id*/ = 0) {
         if (T <= 0) return;
+        if (start_pos < 0 || start_pos + T > max_seq_len) {
+            throw std::out_of_range("DeepSeekV4CpuModel::forward_logits exceeds max_seq_len");
+        }
         for (int i = 0; i < T; ++i) {
             bool is_last = (i + 1 == T);
             auto logits = step_token(h_tokens[i], start_pos + i, is_last);
@@ -1290,6 +1300,7 @@ public:
     void forward_batch_decode_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, int32_t* h_out_tokens)
     {
+        if (B > max_slots) throw std::runtime_error("DeepSeekV4CpuModel supports single-slot decode (max_slots=1)");
         for (int b = 0; b < B; ++b) {
             h_out_tokens[b] = forward_and_greedy(h_tokens + b, 1, h_positions[b], h_slots ? h_slots[b] : 0);
         }
@@ -1298,6 +1309,7 @@ public:
     void forward_batch_decode_logits(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions, int B, std::vector<float>& h_logits_flat)
     {
+        if (B > max_slots) throw std::runtime_error("DeepSeekV4CpuModel supports single-slot decode (max_slots=1)");
         h_logits_flat.resize((size_t)B * cfg.vocab_size);
         std::vector<float> row;
         for (int b = 0; b < B; ++b) {
@@ -1313,6 +1325,7 @@ public:
         const int* top_ks = nullptr, const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr)
     {
+        if (B > max_slots) throw std::runtime_error("DeepSeekV4CpuModel supports single-slot decode (max_slots=1)");
         std::vector<float> row;
         for (int b = 0; b < B; ++b) {
             forward_logits(h_tokens + b, 1, h_positions[b], row, h_slots ? h_slots[b] : 0);

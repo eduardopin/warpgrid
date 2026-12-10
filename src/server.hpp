@@ -1548,6 +1548,8 @@ class OpenAIServer {
         int completion_tokens = 0;
         std::string finish_reason = "length";
         const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
+        dsv4_encoding::DsmlStreamSplitter dsml_splitter;
+        const bool is_dsv4 = (tok_.chat_template == Tokenizer::ChatTemplate::DeepSeekV4);
 
         auto parse_mode_name = [](ParseMode m) -> const char* {
             switch (m) {
@@ -1588,6 +1590,38 @@ class OpenAIServer {
             return send_all(fd, "data: " + chunk_json + "\n\n");
         };
 
+        auto finish_tool_buf = [&]() {
+            if (tool_buf.empty()) return;
+            try {
+                std::vector<std::pair<std::string, std::string>> parsed_calls;
+                if (!tok_.parse_tool_calls(tool_buf, parsed_calls, req_tools) || parsed_calls.empty()) {
+                    throw std::runtime_error("invalid tool_call payload");
+                }
+                for (const auto& call : parsed_calls) {
+                    json::Value tc;
+                    tc["id"] = json::Value{json::Value::String, false, 0,
+                        "call_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" +
+                        std::to_string(st->req_id) + "_" + std::to_string(tool_calls.size())};
+                    tc["type"] = json::Value{json::Value::String, false, 0, "function"};
+                    tc["function"]["name"] = json::Value{json::Value::String, false, 0, call.first};
+                    tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, call.second};
+                    if (stream) {
+                        json::Value delta_tc = tc;
+                        delta_tc["index"] = json::Value{json::Value::Number, false, (double)tool_calls.size()};
+                        std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
+                            + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
+                            + json::dump(delta_tc) + "]},\"finish_reason\":null}]}";
+                        last_write = std::chrono::steady_clock::now();
+                        send_all(fd, "data: " + chunk_json + "\n\n");
+                    }
+                    tool_calls.push_back(std::move(tc));
+                }
+            } catch (...) {
+                fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call (%zu bytes)\n", tool_buf.size());
+            }
+            tool_buf.clear();
+        };
+
         auto flush_pending_utf8 = [&]() -> bool {
             bool ok = true;
             if (!pending_reasoning_utf8.empty()) {
@@ -1595,42 +1629,36 @@ class OpenAIServer {
                 ok = emit_sse_delta("reasoning", pending_reasoning_utf8) && ok;
                 pending_reasoning_utf8.clear();
             }
-            if (!pending_content_utf8.empty()) {
-                full_content += pending_content_utf8;
-                ok = emit_sse_delta("content", pending_content_utf8) && ok;
-                pending_content_utf8.clear();
+            if (is_dsv4) {
+                if (!pending_content_utf8.empty()) {
+                    auto res = dsml_splitter.feed(pending_content_utf8);
+                    pending_content_utf8.clear();
+                    if (!res.content_out.empty()) {
+                        full_content += res.content_out;
+                        ok = emit_sse_delta("content", res.content_out) && ok;
+                    }
+                    for (const auto& blk : res.completed_tool_blocks) {
+                        tool_buf = blk;
+                        finish_tool_buf();
+                    }
+                }
+                auto f_res = dsml_splitter.flush();
+                if (!f_res.content_out.empty()) {
+                    full_content += f_res.content_out;
+                    ok = emit_sse_delta("content", f_res.content_out) && ok;
+                }
+                for (const auto& blk : f_res.completed_tool_blocks) {
+                    tool_buf = blk;
+                    finish_tool_buf();
+                }
+            } else {
+                if (!pending_content_utf8.empty()) {
+                    full_content += pending_content_utf8;
+                    ok = emit_sse_delta("content", pending_content_utf8) && ok;
+                    pending_content_utf8.clear();
+                }
             }
             return ok;
-        };
-
-        auto finish_tool_buf = [&]() {
-            if (tool_buf.empty()) return;
-            try {
-                std::string fname, fargs;
-                if (!tok_.parse_tool_call(tool_buf, fname, fargs, req_tools)) {
-                    throw std::runtime_error("invalid tool_call payload");
-                }
-                json::Value tc;
-                tc["id"] = json::Value{json::Value::String, false, 0,
-                    "call_" + std::to_string(st->start_unix_ns / 1000000ULL) + "_" +
-                    std::to_string(st->req_id) + "_" + std::to_string(tool_calls.size())};
-                tc["type"] = json::Value{json::Value::String, false, 0, "function"};
-                tc["function"]["name"] = json::Value{json::Value::String, false, 0, fname};
-                tc["function"]["arguments"] = json::Value{json::Value::String, false, 0, fargs};
-                if (stream) {
-                    json::Value delta_tc = tc;
-                    delta_tc["index"] = json::Value{json::Value::Number, false, (double)tool_calls.size()};
-                    std::string chunk_json = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
-                        + json::escape_str(served_name_) + ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":["
-                        + json::dump(delta_tc) + "]},\"finish_reason\":null}]}";
-                    last_write = std::chrono::steady_clock::now();
-                    send_all(fd, "data: " + chunk_json + "\n\n");
-                }
-                tool_calls.push_back(std::move(tc));
-            } catch (...) {
-                fprintf(stderr, "[warpgrid] warn: dropped unparseable tool_call (%zu bytes)\n", tool_buf.size());
-            }
-            tool_buf.clear();
         };
 
         auto maybe_keepalive = [&]() -> bool {
@@ -1743,8 +1771,20 @@ class OpenAIServer {
                     pending_content_utf8 += piece;
                     std::string ready = extract_complete_utf8_prefix(pending_content_utf8);
                     if (!ready.empty()) {
-                        full_content += ready;
-                        client_ok = emit_sse_delta("content", ready);
+                        if (is_dsv4) {
+                            auto res = dsml_splitter.feed(ready);
+                            if (!res.content_out.empty()) {
+                                full_content += res.content_out;
+                                client_ok = emit_sse_delta("content", res.content_out);
+                            }
+                            for (const auto& blk : res.completed_tool_blocks) {
+                                tool_buf = blk;
+                                finish_tool_buf();
+                            }
+                        } else {
+                            full_content += ready;
+                            client_ok = emit_sse_delta("content", ready);
+                        }
                     }
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;

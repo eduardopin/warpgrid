@@ -300,10 +300,20 @@ static void test_milestone3_integration(const std::string& oracle_dir) {
         req["chat_template_kwargs"]["thinking"] = json::Value{json::Value::Bool, true, 0};
         req["chat_template_kwargs"]["reasoning_effort"] = json::Value{json::Value::String, false, 0, "high"};
 
+        auto join_segs = [](const std::vector<ink::Tokenizer::ChatSegment>& ss) {
+            std::string out;
+            for (const auto& s : ss) out += s.text;
+            return out;
+        };
+
         auto segs = tok.render_deepseek_v4_segments(req);
-        CHECK(segs.size() == 1, "render_deepseek_v4_segments returns 1 segment");
-        CHECK(segs[0].allow_special, "segment has allow_special = true");
-        const auto& text = segs[0].text;
+        CHECK(segs.size() >= 3, "render_deepseek_v4_segments splits untrusted user content");
+        bool found_lit_user = false;
+        for (const auto& s : segs) {
+            if (s.text == "What is the weather?" && !s.allow_special) found_lit_user = true;
+        }
+        CHECK(found_lit_user, "user content emitted with allow_special=false (prompt-injection safe)");
+        const std::string text = join_segs(segs);
         CHECK(text.find("You are a helpful assistant.") != std::string::npos, "rendered text has system content");
         CHECK(text.find("What is the weather?") != std::string::npos, "rendered text has user content");
         CHECK(text.find("## Tools") != std::string::npos, "rendered text has DSML tools section");
@@ -314,8 +324,162 @@ static void test_milestone3_integration(const std::string& oracle_dir) {
         // Test chat mode (no thinking)
         req["chat_template_kwargs"]["thinking"] = json::Value{json::Value::Bool, false, 0};
         auto segs_chat = tok.render_deepseek_v4_segments(req);
-        CHECK(segs_chat.size() == 1, "chat mode returns 1 segment");
-        CHECK(segs_chat[0].text.find("</think>") != std::string::npos, "chat mode appends </think>");
+        CHECK(join_segs(segs_chat).find("</think>") != std::string::npos, "chat mode appends </think>");
+    }
+}
+
+static void test_dsml_streaming_multitool() {
+    using namespace ink::dsv4_encoding;
+    const std::string d = kDsmlToken;
+
+    // 1. Single tool call (string="true" and string="false" integer/object/boolean params)
+    {
+        std::string single_block =
+            "<" + d + "tool_calls>\n"
+            "<" + d + "invoke name=\"search\">\n"
+            "<" + d + "parameter name=\"query\" string=\"true\">quantum computing</" + d + "parameter>\n"
+            "<" + d + "parameter name=\"limit\" string=\"false\">10</" + d + "parameter>\n"
+            "<" + d + "parameter name=\"filters\" string=\"false\">{\"category\": \"physics\"}</" + d + "parameter>\n"
+            "<" + d + "parameter name=\"exact\" string=\"false\">true</" + d + "parameter>\n"
+            "</" + d + "invoke>\n"
+            "</" + d + "tool_calls>";
+
+        auto calls = parse_dsml_tool_calls_block(single_block);
+        CHECK(calls.size() == 1, "single tool call parsed");
+        CHECK(calls[0].name == "search", "single tool call name search");
+        CHECK(calls[0].arguments == "{\"query\": \"quantum computing\", \"limit\": 10, \"filters\": {\"category\": \"physics\"}, \"exact\": true}",
+              "single tool call arguments JSON exact match");
+
+        // Also verify inner body (unwrapped)
+        std::string inner_single =
+            "<" + d + "invoke name=\"search\">\n"
+            "<" + d + "parameter name=\"query\" string=\"true\">quantum computing</" + d + "parameter>\n"
+            "</" + d + "invoke>";
+        auto inner_calls = parse_dsml_tool_calls_block(inner_single);
+        CHECK(inner_calls.size() == 1, "inner single tool call parsed");
+        CHECK(inner_calls[0].name == "search", "inner single tool call name search");
+        CHECK(inner_calls[0].arguments == "{\"query\": \"quantum computing\"}", "inner single tool call arguments");
+    }
+
+    // 2. Parallel multi-tool block (2 <｜DSML｜invoke> calls inside one <｜DSML｜tool_calls>...</｜DSML｜tool_calls> block)
+    {
+        std::string multi_block =
+            "<" + d + "tool_calls>\n"
+            "<" + d + "invoke name=\"get_weather\">\n"
+            "<" + d + "parameter name=\"city\" string=\"true\">Rio</" + d + "parameter>\n"
+            "<" + d + "parameter name=\"days\" string=\"false\">3</" + d + "parameter>\n"
+            "</" + d + "invoke>\n"
+            "<" + d + "invoke name=\"get_time\">\n"
+            "<" + d + "parameter name=\"tz\" string=\"true\">UTC</" + d + "parameter>\n"
+            "</" + d + "invoke>\n"
+            "</" + d + "tool_calls>";
+
+        auto calls = parse_dsml_tool_calls_block(multi_block);
+        CHECK(calls.size() == 2, "parallel multi-tool calls count == 2");
+        CHECK(calls[0].name == "get_weather", "call 0 name get_weather");
+        CHECK(calls[0].arguments == "{\"city\": \"Rio\", \"days\": 3}", "call 0 args exact match");
+        CHECK(calls[1].name == "get_time", "call 1 name get_time");
+        CHECK(calls[1].arguments == "{\"tz\": \"UTC\"}", "call 1 args exact match");
+    }
+
+    // 3. Malformed blocks safely return empty without crashing
+    {
+        // Missing wrapper closing tag
+        std::string malformed1 = "<" + d + "tool_calls>\n<" + d + "invoke name=\"foo\"></" + d + "invoke>";
+        CHECK(parse_dsml_tool_calls_block(malformed1).empty(), "missing tool_calls close tag returns empty");
+
+        // Missing invoke closing tag
+        std::string malformed2 = "<" + d + "tool_calls>\n<" + d + "invoke name=\"foo\">\n<" + d + "parameter name=\"x\" string=\"true\">y</" + d + "parameter>\n</" + d + "tool_calls>";
+        CHECK(parse_dsml_tool_calls_block(malformed2).empty(), "missing invoke close tag returns empty");
+
+        // Bad string attribute (not 'true' or 'false')
+        std::string malformed3 = "<" + d + "invoke name=\"foo\"><" + d + "parameter name=\"x\" string=\"bad\">y</" + d + "parameter></" + d + "invoke>";
+        CHECK(parse_dsml_tool_calls_block(malformed3).empty(), "bad string attr returns empty");
+
+        // Missing string attribute
+        std::string malformed4 = "<" + d + "invoke name=\"foo\"><" + d + "parameter name=\"x\">y</" + d + "parameter></" + d + "invoke>";
+        CHECK(parse_dsml_tool_calls_block(malformed4).empty(), "missing string attr returns empty");
+
+        // Malformed name attribute
+        std::string malformed5 = "<" + d + "invoke foo=\"bar\"></" + d + "invoke>";
+        CHECK(parse_dsml_tool_calls_block(malformed5).empty(), "malformed invoke name returns empty");
+    }
+
+    // 4. DsmlStreamSplitter fed 1 byte at a time, 3-byte chunks, 7-byte chunks
+    {
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::DeepSeekV4);
+
+        const std::string full_stream_text =
+            "Here is the answer.\n\n"
+            "<" + d + "tool_calls>\n"
+            "<" + d + "invoke name=\"get_weather\">\n"
+            "<" + d + "parameter name=\"city\" string=\"true\">Rio</" + d + "parameter>\n"
+            "<" + d + "parameter name=\"days\" string=\"false\">3</" + d + "parameter>\n"
+            "</" + d + "invoke>\n"
+            "<" + d + "invoke name=\"get_time\">\n"
+            "<" + d + "parameter name=\"tz\" string=\"true\">UTC</" + d + "parameter>\n"
+            "</" + d + "invoke>\n"
+            "</" + d + "tool_calls>";
+
+        std::vector<size_t> chunk_sizes = {1, 3, 7, full_stream_text.size()};
+        for (size_t chunk_sz : chunk_sizes) {
+            std::string label = "chunk_size=" + std::to_string(chunk_sz);
+            DsmlStreamSplitter splitter;
+            std::string content_out;
+            std::vector<std::string> completed_blocks;
+
+            for (size_t i = 0; i < full_stream_text.size(); i += chunk_sz) {
+                std::string piece = full_stream_text.substr(i, chunk_sz);
+                auto res = splitter.feed(piece);
+                content_out += res.content_out;
+                for (auto& b : res.completed_tool_blocks) completed_blocks.push_back(b);
+            }
+            auto f_res = splitter.flush();
+            content_out += f_res.content_out;
+            for (auto& b : f_res.completed_tool_blocks) completed_blocks.push_back(b);
+
+            CHECK(content_out == "Here is the answer.\n\n", label + ": content_out equals exact prefix");
+            CHECK(content_out.find(d) == std::string::npos, label + ": ZERO DSML leakage");
+            CHECK(completed_blocks.size() == 1, label + ": completed_tool_blocks.size() == 1");
+
+            std::vector<std::pair<std::string, std::string>> parsed_calls;
+            bool ok = tok.parse_tool_calls(completed_blocks[0], parsed_calls);
+            CHECK(ok, label + ": tok.parse_tool_calls returned true");
+            CHECK(parsed_calls.size() == 2, label + ": 2 tool calls returned");
+            if (parsed_calls.size() >= 2) {
+                CHECK(parsed_calls[0].first == "get_weather", label + ": parsed_calls[0].name == get_weather");
+                CHECK(parsed_calls[0].second == "{\"city\": \"Rio\", \"days\": 3}", label + ": parsed_calls[0].args == {\"city\": \"Rio\", \"days\": 3}");
+                CHECK(parsed_calls[1].first == "get_time", label + ": parsed_calls[1].name == get_time");
+                CHECK(parsed_calls[1].second == "{\"tz\": \"UTC\"}", label + ": parsed_calls[1].args == {\"tz\": \"UTC\"}");
+            }
+        }
+    }
+
+    // 5. False-alarm prefix (e.g., "2 < 3 and <foo> normal text"): verify flush() emits 100% untouched
+    {
+        std::string fa_text = "2 < 3 and <foo> normal text";
+        // 1-byte at a time
+        {
+            DsmlStreamSplitter fa_splitter;
+            std::string fa_out;
+            for (char c : fa_text) {
+                auto res = fa_splitter.feed(std::string(1, c));
+                fa_out += res.content_out;
+                CHECK(res.completed_tool_blocks.empty(), "false alarm feed has no completed blocks");
+            }
+            auto f_res = fa_splitter.flush();
+            fa_out += f_res.content_out;
+            CHECK(fa_out == fa_text, "false alarm 1-byte feed: 100% of text emitted untouched");
+        }
+        // Entire chunk
+        {
+            DsmlStreamSplitter fa_splitter;
+            auto res = fa_splitter.feed(fa_text);
+            auto f_res = fa_splitter.flush();
+            std::string total = res.content_out + f_res.content_out;
+            CHECK(total == fa_text, "false alarm all-at-once: 100% of text emitted untouched");
+        }
     }
 }
 
@@ -328,6 +492,7 @@ int main(int argc, char** argv) {
     test_family_and_tier_plan();
     test_chat_encoding();
     test_milestone3_integration(oracle_dir);
+    test_dsml_streaming_multitool();
     test_oracle_parity(oracle_dir);
     std::cout << "test_deepseek_v4: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
