@@ -4,6 +4,7 @@
 #include "models/qwen4/metal/model.hpp"
 #elif defined(WARPGRID_ROCM)
 #include "models/qwen4/rocm/model.hpp"
+#include "models/deepseek_v4/rocm/model.hpp"
 #else
 #include "models/qwen4/cuda/model.hpp"
 #include "models/ergo/cuda/model.hpp"
@@ -1162,6 +1163,26 @@ int main(int argc, char** argv) {
             dsv4_model.load_for_server(model_dir, max_seq, max_chunk, 1);
 
             ink::OpenAIServer<ink::DeepSeekV4CudaModel> server(
+                dsv4_model, tok, served_name, port, otlp_endpoint, api_key,
+                default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
+                default_min_p, default_dry_multiplier, default_dry_base,
+                default_dry_allowed_length, default_dry_penalty_last_n, dashboard,
+                dashboard_cors_origin, loop_action, loop_nudge, loop_tool_threshold,
+                default_top_k);
+            server.set_prefill_scout(scout_cfg);
+            server.run();
+            return 0;
+#elif defined(WARPGRID_ROCM)
+            ink::DeepSeekV4RocmModel dsv4_model;
+            if (vram_budget_gb > 0.0) {
+                dsv4_model.vram_expert_budget_bytes = (size_t)(vram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            if (ram_budget_gb > 0.0) {
+                dsv4_model.ram_expert_budget_bytes = (size_t)(ram_budget_gb * 1024.0 * 1024.0 * 1024.0);
+            }
+            dsv4_model.load_for_server(model_dir, max_seq, max_chunk, 1);
+
+            ink::OpenAIServer<ink::DeepSeekV4RocmModel> server(
                 dsv4_model, tok, served_name, port, otlp_endpoint, api_key,
                 default_temp, default_top_p, verbose, loop_stop, default_thinking_budget,
                 default_min_p, default_dry_multiplier, default_dry_base,

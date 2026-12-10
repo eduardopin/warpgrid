@@ -98,7 +98,7 @@ struct DeepSeekV4Config {
     int hidden_size = 4096;
     int num_hidden_layers = 43;
     int num_hash_layers = 3;
-    int num_nextn_predict_layers = 1;
+    int num_nextn_predict_layers = 3;
     int max_position_embeddings = 1048576;
     int bos_token_id = 0;
     int eos_token_id = 1;

@@ -289,7 +289,7 @@ void DeepSeekV4CudaModel::load(
         L.d_hc_attn_fn = load_f32(p + "hc_attn_fn", (size_t)((2 + HC) * HC) * (size_t)(HC * D));
         L.d_hc_attn_scale = load_f32(p + "hc_attn_scale", 3);
         L.d_hc_attn_base = load_f32(p + "hc_attn_base", (size_t)((2 + HC) * HC));
-        L.d_attn_norm_w = load_norm_f32(p + "attn.norm.weight", (size_t)D);
+        L.d_attn_norm_w = load_norm_f32(p + "attn_norm.weight", (size_t)D);
 
         L.d_q_norm_w = load_norm_f32(p + "attn.q_norm.weight", (size_t)cfg_.q_lora_rank);
         L.d_kv_norm_w = load_norm_f32(p + "attn.kv_norm.weight", (size_t)cfg_.head_dim);
@@ -349,7 +349,7 @@ void DeepSeekV4CudaModel::load(
         L.d_hc_ffn_fn = load_f32(p + "hc_ffn_fn", (size_t)((2 + HC) * HC) * (size_t)(HC * D));
         L.d_hc_ffn_scale = load_f32(p + "hc_ffn_scale", 3);
         L.d_hc_ffn_base = load_f32(p + "hc_ffn_base", (size_t)((2 + HC) * HC));
-        L.d_ffn_norm_w = load_norm_f32(p + "ffn.norm.weight", (size_t)D);
+        L.d_ffn_norm_w = load_norm_f32(p + "ffn_norm.weight", (size_t)D);
 
         L.d_gate_w = load_bf16(p + "ffn.gate.weight", (size_t)cfg_.n_routed_experts * (size_t)D);
         if (L.is_hash) {

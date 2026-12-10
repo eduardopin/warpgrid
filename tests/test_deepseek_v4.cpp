@@ -8,6 +8,7 @@
 #include "model_family.hpp"
 #include "models/deepseek_v4/config.hpp"
 #include "models/deepseek_v4/cpu_model.hpp"
+#include "models/deepseek_v4/dspark.hpp"
 #include "models/deepseek_v4/encoding.hpp"
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
@@ -483,6 +484,132 @@ static void test_dsml_streaming_multitool() {
     }
 }
 
+static void test_dspark_mtp_optin(const std::string& oracle_dir) {
+    using namespace ink::dsv4_dspark;
+
+    // 1. DSparkPlan::inspect(cfg) on default 284B config
+    ink::DeepSeekV4Config cfg;
+    auto plan = DSparkPlan::inspect(cfg);
+    CHECK(plan.num_stages == 3, "default 284B config num_stages == 3");
+    CHECK(plan.block_size > 0, "default 284B config block_size > 0");
+    CHECK(plan.markov_rank == 256, "default 284B config markov_rank == 256");
+    CHECK(!plan.enabled, "DSparkPlan without sf is disabled (opt-in safe)");
+    double est_gib = (double)plan.estimated_weights_bytes / (1024.0 * 1024.0 * 1024.0);
+    CHECK(est_gib >= 9.0 && est_gib <= 11.0, "DSparkPlan estimated_weights_bytes ~9-11 GiB (" + std::to_string(est_gib) + " GiB)");
+
+    // 2. DSparkPlan::inspect(cfg, &sf) on /tmp/dsv4_oracle (which has no mtp.* shards) cleanly returns enabled == false
+    std::string odir = oracle_dir;
+    if (odir.empty() && std::filesystem::exists("/tmp/dsv4_oracle/config.json")) {
+        odir = "/tmp/dsv4_oracle";
+    }
+    if (!odir.empty() && std::filesystem::exists(odir)) {
+        SafetensorsFile sf;
+        sf.open_dir(odir);
+        auto plan_sf = DSparkPlan::inspect(cfg, &sf);
+        CHECK(!plan_sf.enabled, "DSparkPlan::inspect on oracle cleanly returns enabled == false (opt-in safe)");
+    } else {
+        SafetensorsFile sf_empty;
+        auto plan_empty = DSparkPlan::inspect(cfg, &sf_empty);
+        CHECK(!plan_empty.enabled, "DSparkPlan::inspect on sf without mtp shards returns enabled == false (opt-in safe)");
+    }
+
+    // 3. DSparkMarkovHead::add_bias_and_embed + draft_block_greedy exact analytical parity test
+    {
+        DSparkMarkovHead markov;
+        markov.vocab_size = 6;
+        markov.rank = 4;
+        markov.w1_bf16.assign(markov.vocab_size * markov.rank, 0);
+        markov.w2_bf16.assign(markov.vocab_size * markov.rank, 0);
+
+        // One-hot basis embeddings for tokens 0..3: w1[t][t] = 1.0f
+        for (int t = 0; t < 4; ++t) {
+            markov.w1_bf16[t * markov.rank + t] = f32_to_bf16(1.0f);
+        }
+
+        // Shift transitions: w2[t+1][t] = 10.0f
+        // Token 0 boosts Token 1 (+10.0)
+        // Token 1 boosts Token 2 (+10.0)
+        // Token 2 boosts Token 3 (+10.0)
+        // Token 3 boosts Token 4 (+10.0)
+        for (int t = 0; t < 4; ++t) {
+            markov.w2_bf16[(t + 1) * markov.rank + t] = f32_to_bf16(10.0f);
+        }
+
+        // Test add_bias_and_embed directly
+        std::vector<float> test_logits(markov.vocab_size, 0.0f);
+        std::vector<float> test_embed(markov.rank, 0.0f);
+        markov.add_bias_and_embed(0, test_logits.data(), test_embed.data());
+        CHECK_NEAR(test_embed[0], 1.0f, 1e-6, "add_bias_and_embed extracted markov_embed[0] == 1.0");
+        CHECK_NEAR(test_embed[1], 0.0f, 1e-6, "add_bias_and_embed extracted markov_embed[1] == 0.0");
+        CHECK_NEAR(test_logits[1], 10.0f, 1e-6, "add_bias_and_embed logits[1] shifted to 10.0");
+        CHECK_NEAR(test_logits[0], 0.0f, 1e-6, "add_bias_and_embed logits[0] untouched at 0.0");
+
+        // Test draft_block_greedy across 4 slots: seed = 0 -> drafts must be [1, 2, 3, 4]
+        std::vector<std::vector<float>> base_slots(4, std::vector<float>(markov.vocab_size, 0.0f));
+        std::vector<std::vector<float>> embeds;
+        auto drafts = draft_block_greedy(0, base_slots, markov, &embeds);
+        CHECK(drafts.size() == 4, "draft_block_greedy emitted 4 draft tokens");
+        if (drafts.size() == 4) {
+            CHECK(drafts[0] == 1, "slot 0 shifted deterministically to token 1");
+            CHECK(drafts[1] == 2, "slot 1 shifted deterministically to token 2");
+            CHECK(drafts[2] == 3, "slot 2 shifted deterministically to token 3");
+            CHECK(drafts[3] == 4, "slot 3 shifted deterministically to token 4");
+        }
+        CHECK(embeds.size() == 4, "draft_block_greedy captured 4 markov embeds");
+        if (embeds.size() == 4) {
+            CHECK_NEAR(embeds[0][0], 1.0f, 1e-6, "embeds[0] matches w1[0]");
+            CHECK_NEAR(embeds[1][1], 1.0f, 1e-6, "embeds[1] matches w1[1]");
+            CHECK_NEAR(embeds[2][2], 1.0f, 1e-6, "embeds[2] matches w1[2]");
+            CHECK_NEAR(embeds[3][3], 1.0f, 1e-6, "embeds[3] matches w1[3]");
+        }
+    }
+
+    // 4. DSparkConfidenceHead::score exact FP32 dot product verification
+    {
+        DSparkConfidenceHead conf;
+        conf.input_dim = 6;
+        conf.loaded = true;
+        conf.proj_w = { 0.5f, -1.0f, 2.0f, 0.25f, 1.5f, -0.5f };
+        const float hidden[4] = { 2.0f, 3.0f, 1.0f, 4.0f };
+        const float markov_emb[2] = { 6.0f, 8.0f };
+        // Dot product: 2.0*0.5 + 3.0*(-1.0) + 1.0*2.0 + 4.0*0.25 + 6.0*1.5 + 8.0*(-0.5)
+        //            = 1.0 - 3.0 + 2.0 + 1.0 + 9.0 - 4.0 = 6.0f
+        float sc = conf.score(hidden, 4, markov_emb, 2);
+        CHECK_NEAR(sc, 6.0f, 1e-6, "confidence head score exact FP32 dot product == 6.0");
+    }
+
+    // 5. verify_greedy_lossless: full, partial, and zero acceptance equivalence
+    {
+        const std::vector<int32_t> target = { 101, 102, 103, 104, 105 };
+
+        // 5a. Full acceptance (4/4 accepted + bonus = 5 emitted tokens)
+        const std::vector<int32_t> draft_full = { 101, 102, 103, 104 };
+        auto res_full = verify_greedy_lossless(draft_full, target);
+        CHECK(res_full.accepted == 4, "full acceptance: accepted == 4");
+        CHECK(res_full.bonus_token == 105, "full acceptance: bonus_token == 105");
+        CHECK(res_full.emitted_tokens.size() == 5, "full acceptance: emitted size == 5");
+        CHECK(res_full.emitted_tokens == target, "full acceptance: bit-exact matches sequential greedy decoding");
+
+        // 5b. Partial acceptance (2/4 accepted + corrected token at slot 2 = 3 emitted tokens)
+        const std::vector<int32_t> draft_partial = { 101, 102, 999, 104 };
+        auto res_partial = verify_greedy_lossless(draft_partial, target);
+        CHECK(res_partial.accepted == 2, "partial acceptance: accepted == 2");
+        CHECK(res_partial.bonus_token == 103, "partial acceptance: bonus_token == 103");
+        CHECK(res_partial.emitted_tokens.size() == 3, "partial acceptance: emitted size == 3");
+        const std::vector<int32_t> expected_partial = { 101, 102, 103 };
+        CHECK(res_partial.emitted_tokens == expected_partial, "partial acceptance: bit-exact matches sequential greedy decoding");
+
+        // 5c. Zero acceptance (0/4 accepted + target token at slot 0 = 1 emitted token)
+        const std::vector<int32_t> draft_zero = { 888, 102, 103, 104 };
+        auto res_zero = verify_greedy_lossless(draft_zero, target);
+        CHECK(res_zero.accepted == 0, "zero acceptance: accepted == 0");
+        CHECK(res_zero.bonus_token == 101, "zero acceptance: bonus_token == 101");
+        CHECK(res_zero.emitted_tokens.size() == 1, "zero acceptance: emitted size == 1");
+        const std::vector<int32_t> expected_zero = { 101 };
+        CHECK(res_zero.emitted_tokens == expected_zero, "zero acceptance: bit-exact matches sequential greedy decoding");
+    }
+}
+
 int main(int argc, char** argv) {
     std::string oracle_dir;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -493,6 +620,7 @@ int main(int argc, char** argv) {
     test_chat_encoding();
     test_milestone3_integration(oracle_dir);
     test_dsml_streaming_multitool();
+    test_dspark_mtp_optin(oracle_dir);
     test_oracle_parity(oracle_dir);
     std::cout << "test_deepseek_v4: " << g_pass << " passed, " << g_fail << " failed\n";
     return g_fail == 0 ? 0 : 1;
