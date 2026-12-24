@@ -1,4 +1,5 @@
 #pragma once
+#include "jinja_template.hpp"
 #include "json.hpp"
 #include "unicode_tables.hpp"
 #include "deepseek_unicode_tables.hpp"
@@ -1260,6 +1261,12 @@ public:
     // Llama3: <|start_header_id|>...<|eot_id|>.
     enum class ChatTemplate { Inkling, Qwen4, Ergo, ChatML, DeepSeekR1, Llama3, Gemma, Gemma4, MuseGlimmer, Mistral5 };
     ChatTemplate chat_template = ChatTemplate::Inkling;
+    // Optional custom Hugging Face Jinja2 chat_template (set via Warpfile TEMPLATE or set_jinja_chat_template).
+    std::string custom_jinja_template;
+
+    void set_jinja_chat_template(std::string tpl) {
+        custom_jinja_template = std::move(tpl);
+    }
 
     bool is_spm_bpe() const {
         return is_sentencepiece_ || chat_template == ChatTemplate::Ergo ||
@@ -3821,6 +3828,23 @@ public:
 
     std::vector<int32_t> encode_chat(const json::Value& req, const std::vector<int>* image_token_counts = nullptr) const {
         std::vector<int32_t> ids;
+        const char* env_tpl = custom_jinja_template.empty() ? std::getenv("WARPGRID_JINJA_TEMPLATE") : nullptr;
+        const std::string active_jinja = !custom_jinja_template.empty()
+                                             ? custom_jinja_template
+                                             : (env_tpl ? std::string(env_tpl) : std::string{});
+        if (!active_jinja.empty() &&
+            (image_token_counts == nullptr || image_token_counts->empty()) &&
+            req.contains("messages") && req["messages"].is_array()) {
+            const json::Value* tools_ptr = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
+            const std::string bos_str = (bos_id >= 0 && bos_id < (int)id_to_token_.size()) ? id_to_token_[bos_id] : "";
+            const std::string eos_str = (eos_id >= 0 && eos_id < (int)id_to_token_.size()) ? id_to_token_[eos_id] : "";
+            std::string rendered, jerr;
+            if (render_jinja_chat_template(active_jinja, req["messages"], rendered, jerr,
+                                           true, bos_str, eos_str, tools_ptr)) {
+                encode_into(rendered, ids, true);
+                if (!ids.empty()) return ids;
+            }
+        }
         const auto segs = (chat_template == ChatTemplate::Qwen4) ? render_qwen4_chat_segments(req, image_token_counts)
             : (chat_template == ChatTemplate::Ergo) ? render_ergo_chat_segments(req)
             : (chat_template == ChatTemplate::Gemma4) ? render_gemma4_segments(req)
@@ -3833,6 +3857,9 @@ public:
             : render_chat_segments(req, image_token_counts);
         for (const auto& seg : segs) {
             encode_into(seg.text, ids, seg.allow_special);
+        }
+        if (ids.empty()) {
+            ids.push_back(bos_id >= 0 ? bos_id : 0);
         }
         return ids;
     }

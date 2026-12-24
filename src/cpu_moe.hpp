@@ -7,10 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__linux__)
@@ -21,6 +24,9 @@
 
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <emmintrin.h>
@@ -45,6 +51,10 @@ enum class MoeQuantKind : uint8_t {
     Q2_G64 = 3,
 };
 
+namespace cpu_detail {
+struct Q3PairGroup64;
+}
+
 struct ExpertWeightView {
     MoeQuantKind kind = MoeQuantKind::NVFP4;
     const uint8_t* w13_a = nullptr; // NVFP4: w13_u8, MXFP8: w13_u8, Q3: w13_lo, Q2: w13_u8
@@ -58,6 +68,10 @@ struct ExpertWeightView {
     const uint16_t* w2_sc_f16 = nullptr;
     const uint16_t* w2_mn_f16 = nullptr;
     float w2_gscale = 1.0f;
+
+    // Optional L2-repacked 64B cache-line Q3_G64 panels (used directly by CpuMoeExecutor when non-null).
+    const cpu_detail::Q3PairGroup64* w13_repacked = nullptr;
+    const cpu_detail::Q3PairGroup64* w2_repacked = nullptr;
 };
 
 namespace cpu_detail {
@@ -164,13 +178,70 @@ inline float ue8m0_to_f32(uint8_t e) {
     return f;
 }
 
+// L2-cache-friendly contiguous 2-row micro-panel for Q3_G64 weights (ik_llama.cpp-inspired repack).
+// Collapses 8 separate pointer streams (lo0, hi0, sc0, mn0, lo1, hi1, sc1, mn1) into a single
+// sequential 64-byte-aligned record per 64-element group, eliminating multi-stream cache thrashing.
+struct alignas(64) Q3PairGroup64 {
+    uint8_t lo0[16];
+    uint8_t lo1[16];
+    uint8_t hi0[8];
+    uint8_t hi1[8];
+    float sc0;
+    float mn0;
+    float sc1;
+    float mn1;
+};
+static_assert(sizeof(Q3PairGroup64) == 64, "Q3PairGroup64 must fit in exactly one 64B cache line");
+
+inline void repack_q3_rows2(const uint8_t* lo0, const uint8_t* hi0, const uint16_t* sc0, const uint16_t* mn0,
+                            const uint8_t* lo1, const uint8_t* hi1, const uint16_t* sc1, const uint16_t* mn1,
+                            int K, Q3PairGroup64* out_groups) {
+    const int n_grp = K >> 6;
+    for (int g = 0; g < n_grp; ++g) {
+        auto& dst = out_groups[g];
+        std::memcpy(dst.lo0, lo0 + g * 16, 16);
+        std::memcpy(dst.lo1, lo1 + g * 16, 16);
+        std::memcpy(dst.hi0, hi0 + g * 8, 8);
+        std::memcpy(dst.hi1, hi1 + g * 8, 8);
+        dst.sc0 = fp16_to_f32(sc0[g]);
+        dst.mn0 = fp16_to_f32(mn0[g]);
+        dst.sc1 = fp16_to_f32(sc1[g]);
+        dst.mn1 = fp16_to_f32(mn1[g]);
+    }
+}
+
 inline float safe_tanh(float x) {
     if (x > 10.0f) return 1.0f;
     if (x < -10.0f) return -1.0f;
     return std::tanh(x);
 }
 
+inline const char* cpu_moe_active_isa_name() {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return "avx512_vnni";
+#elif defined(__AVXVNNI__)
+    return "avx_vnni";
+#elif defined(__AVX2__)
+    return "avx2";
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    return "neon";
+#else
+    return "scalar";
+#endif
+}
+
+// Single-instruction fused INT16 multiply-accumulate into INT32 when hardware VNNI is available
+// (`vpdpwssd` on Intel Alder/Raptor Lake AVX-VNNI and Xeon/Zen4+ AVX-512 VNNI); bit-exact with
+// `_mm256_add_epi32(acc, _mm256_madd_epi16(a, b))`.
 #if defined(__AVX2__)
+inline __m256i madd_accum_i16_i32(__m256i acc, __m256i a, __m256i b) {
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+    return _mm256_dpwssd_epi32(acc, a, b);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(a, b));
+#endif
+}
+
 inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -283,8 +354,8 @@ inline void dot_q3_rows2_i16(
             __m256i q1 = _mm256_or_si256(
                 unpack_16x2b_i16(l1, shuf4, mul_sh, mask3),
                 unpack_16x1b_bit4_i16(h1, bitmask16, four16));
-            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(q0, vx));
-            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(q1, vx));
+            s0 = madd_accum_i16_i32(s0, q0, vx);
+            s1 = madd_accum_i16_i32(s1, q1, vx);
         }
 
         vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
@@ -336,8 +407,8 @@ inline void dot_q2_rows2_i16(
             std::memcpy(&l0, lp0 + q * 4, 4);
             std::memcpy(&l1, lp1 + q * 4, 4);
             __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + q * 16));
-            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(unpack_16x2b_i16(l0, shuf4, mul_sh, mask3), vx));
-            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(unpack_16x2b_i16(l1, shuf4, mul_sh, mask3), vx));
+            s0 = madd_accum_i16_i32(s0, unpack_16x2b_i16(l0, shuf4, mul_sh, mask3), vx);
+            s1 = madd_accum_i16_i32(s1, unpack_16x2b_i16(l1, shuf4, mul_sh, mask3), vx);
         }
 
         vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(fp16_to_f32(sc0[g]) * xsc), vacc0);
@@ -345,6 +416,119 @@ inline void dot_q2_rows2_i16(
     }
     out0 = hsum256_ps(vacc0) + macc0;
     out1 = hsum256_ps(vacc1) + macc1;
+}
+
+inline void dot_q3_repacked_rows2_i16(const Q3PairGroup64* groups,
+                                      const float* x, const int16_t* xq,
+                                      const float* x_sc64, const float* x_grp_sum, int K,
+                                      float& out0, float& out1) {
+    const int n_grp = K >> 6;
+    const __m128i shuf4 = _mm_setr_epi8(0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3);
+    const __m256i mul_sh = _mm256_setr_epi16(64,16,4,1, 64,16,4,1, 64,16,4,1, 64,16,4,1);
+    const __m256i mask3 = _mm256_set1_epi16(3);
+    const __m256i four16 = _mm256_set1_epi16(4);
+    const __m256i bitmask16 = _mm256_setr_epi16(
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, static_cast<short>(32768));
+
+    __m256 vacc0 = _mm256_setzero_ps();
+    __m256 vacc1 = _mm256_setzero_ps();
+    float macc0 = 0.0f, macc1 = 0.0f;
+
+    for (int g = 0; g < n_grp; ++g) {
+        if (g + 4 < n_grp) {
+            _mm_prefetch(reinterpret_cast<const char*>(groups + g + 4), _MM_HINT_T0);
+        }
+        const auto& grp = groups[g];
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        macc0 = std::fma(xsum, grp.mn0, macc0);
+        macc1 = std::fma(xsum, grp.mn1, macc1);
+        if (__builtin_expect(xsc < 0.0f, 0)) {
+            const float* xf = x + g * 64;
+            macc0 = std::fma(group_qdot_q3_f32(grp.lo0, grp.hi0, xf), grp.sc0, macc0);
+            macc1 = std::fma(group_qdot_q3_f32(grp.lo1, grp.hi1, xf), grp.sc1, macc1);
+            continue;
+        }
+        const int16_t* xp = xq + g * 64;
+        __m256i s0 = _mm256_setzero_si256();
+        __m256i s1 = _mm256_setzero_si256();
+        for (int q = 0; q < 4; ++q) {
+            uint32_t l0 = 0, l1 = 0;
+            uint16_t h0 = 0, h1 = 0;
+            std::memcpy(&l0, grp.lo0 + q * 4, 4);
+            std::memcpy(&l1, grp.lo1 + q * 4, 4);
+            std::memcpy(&h0, grp.hi0 + q * 2, 2);
+            std::memcpy(&h1, grp.hi1 + q * 2, 2);
+            __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + q * 16));
+            __m256i q0 = _mm256_or_si256(
+                unpack_16x2b_i16(l0, shuf4, mul_sh, mask3),
+                unpack_16x1b_bit4_i16(h0, bitmask16, four16));
+            __m256i q1 = _mm256_or_si256(
+                unpack_16x2b_i16(l1, shuf4, mul_sh, mask3),
+                unpack_16x1b_bit4_i16(h1, bitmask16, four16));
+            s0 = madd_accum_i16_i32(s0, q0, vx);
+            s1 = madd_accum_i16_i32(s1, q1, vx);
+        }
+        vacc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(grp.sc0 * xsc), vacc0);
+        vacc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(grp.sc1 * xsc), vacc1);
+    }
+    out0 = hsum256_ps(vacc0) + macc0;
+    out1 = hsum256_ps(vacc1) + macc1;
+}
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+inline void dot_q3_rows2_i16_neon(
+    const uint8_t* lo0, const uint8_t* hi0, const uint16_t* sc0, const uint16_t* mn0,
+    const uint8_t* lo1, const uint8_t* hi1, const uint16_t* sc1, const uint16_t* mn1,
+    const float* x, const int16_t* xq, const float* x_sc64, const float* x_grp_sum, int K,
+    float& out0, float& out1)
+{
+    const int n_grp = K >> 6;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int g = 0; g < n_grp; ++g) {
+        const float xsc = x_sc64[g];
+        const float xsum = x_grp_sum[g];
+        acc0 = std::fma(xsum, fp16_to_f32(mn0[g]), acc0);
+        acc1 = std::fma(xsum, fp16_to_f32(mn1[g]), acc1);
+        if (xsc < 0.0f) {
+            const float* xf = x + g * 64;
+            float q0 = 0.0f, q1 = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                uint32_t v0 = ((lo0[g * 16 + (i >> 2)] >> ((i & 3) * 2)) & 3u) |
+                              (((hi0[g * 8 + (i >> 3)] >> (i & 7)) & 1u) << 2);
+                uint32_t v1 = ((lo1[g * 16 + (i >> 2)] >> ((i & 3) * 2)) & 3u) |
+                              (((hi1[g * 8 + (i >> 3)] >> (i & 7)) & 1u) << 2);
+                q0 = std::fma(static_cast<float>(v0), xf[i], q0);
+                q1 = std::fma(static_cast<float>(v1), xf[i], q1);
+            }
+            acc0 = std::fma(q0, fp16_to_f32(sc0[g]), acc0);
+            acc1 = std::fma(q1, fp16_to_f32(sc1[g]), acc1);
+            continue;
+        }
+        int32x4_t s0 = vdupq_n_s32(0);
+        int32x4_t s1 = vdupq_n_s32(0);
+        const int16_t* xp = xq + g * 64;
+        for (int i = 0; i < 64; i += 8) {
+            int16_t q0_arr[8], q1_arr[8];
+            for (int k = 0; k < 8; ++k) {
+                int j = i + k;
+                q0_arr[k] = static_cast<int16_t>(((lo0[g * 16 + (j >> 2)] >> ((j & 3) * 2)) & 3u) |
+                                                 (((hi0[g * 8 + (j >> 3)] >> (j & 7)) & 1u) << 2));
+                q1_arr[k] = static_cast<int16_t>(((lo1[g * 16 + (j >> 2)] >> ((j & 3) * 2)) & 3u) |
+                                                 (((hi1[g * 8 + (j >> 3)] >> (j & 7)) & 1u) << 2));
+            }
+            int16x8_t vx = vld1q_s16(xp + i);
+            int16x8_t vq0 = vld1q_s16(q0_arr);
+            int16x8_t vq1 = vld1q_s16(q1_arr);
+            s0 = vmlal_s16(s0, vget_low_s16(vq0), vget_low_s16(vx));
+            s0 = vmlal_high_s16(s0, vq0, vx);
+            s1 = vmlal_s16(s1, vget_low_s16(vq1), vget_low_s16(vx));
+            s1 = vmlal_high_s16(s1, vq1, vx);
+        }
+        acc0 = std::fma(static_cast<float>(vaddvq_s32(s0)), fp16_to_f32(sc0[g]) * xsc, acc0);
+        acc1 = std::fma(static_cast<float>(vaddvq_s32(s1)), fp16_to_f32(sc1[g]) * xsc, acc1);
+    }
+    out0 = acc0;
+    out1 = acc1;
 }
 #endif
 
@@ -983,7 +1167,21 @@ class CpuMoeExecutor {
                         case MoeQuantKind::Q3_G64:
 #if defined(__AVX2__)
                             if (it.x_q16 && (D & 63) == 0) {
-                                cpu_detail::dot_q3_rows2_i16(
+                                if (w.w13_repacked) {
+                                    cpu_detail::dot_q3_repacked_rows2_i16(
+                                        w.w13_repacked + (size_t)j * g_D,
+                                        xm, it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                } else {
+                                    cpu_detail::dot_q3_rows2_i16(
+                                        w.w13_a + rg * lo_D, w.w13_b + rg * hi_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
+                                        w.w13_a + ru * lo_D, w.w13_b + ru * hi_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
+                                        xm, it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
+                                }
+                                break;
+                            }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+                            if (it.x_q16 && (D & 63) == 0) {
+                                cpu_detail::dot_q3_rows2_i16_neon(
                                     w.w13_a + rg * lo_D, w.w13_b + rg * hi_D, w.w13_sc_f16 + rg * g_D, w.w13_mn_f16 + rg * g_D,
                                     w.w13_a + ru * lo_D, w.w13_b + ru * hi_D, w.w13_sc_f16 + ru * g_D, w.w13_mn_f16 + ru * g_D,
                                     xm, it.x_q16 + (size_t)m * D, it.x_sc + (size_t)m * g_D, gsm, D, ag, au);
@@ -1055,7 +1253,21 @@ class CpuMoeExecutor {
                         case MoeQuantKind::Q3_G64:
 #if defined(__AVX2__)
                             if (it.a_q16 && (inter & 63) == 0) {
-                                cpu_detail::dot_q3_rows2_i16(
+                                if (w.w2_repacked) {
+                                    cpu_detail::dot_q3_repacked_rows2_i16(
+                                        w.w2_repacked + (size_t)(d >> 1) * g_I,
+                                        am, it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                } else {
+                                    cpu_detail::dot_q3_rows2_i16(
+                                        w.w2_a + r0 * lo_I, w.w2_b + r0 * hi_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
+                                        w.w2_a + r1 * lo_I, w.w2_b + r1 * hi_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
+                                        am, it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
+                                }
+                                break;
+                            }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+                            if (it.a_q16 && (inter & 63) == 0) {
+                                cpu_detail::dot_q3_rows2_i16_neon(
                                     w.w2_a + r0 * lo_I, w.w2_b + r0 * hi_I, w.w2_sc_f16 + r0 * g_I, w.w2_mn_f16 + r0 * g_I,
                                     w.w2_a + r1 * lo_I, w.w2_b + r1 * hi_I, w.w2_sc_f16 + r1 * g_I, w.w2_mn_f16 + r1 * g_I,
                                     am, it.a_q16 + (size_t)m * inter, it.a_sc + (size_t)m * g_I, gsm, inter, v0, v1);
@@ -1378,6 +1590,157 @@ public:
             cur_.a_sc = a_sc_buf_.data();
         }
         dispatch_phase(1);
+    }
+};
+
+// Bounded LRU cache of L2-repacked 64B Q3_G64 expert panels for CPU MoE execution.
+// Returns ref-counted shared_ptr handles so in-flight async CPU batches remain valid even across evictions.
+struct Q3RepackedExpert {
+    std::vector<cpu_detail::Q3PairGroup64> w13;
+    std::vector<cpu_detail::Q3PairGroup64> w2;
+};
+
+class Q3RepackCache {
+    struct Entry {
+        std::shared_ptr<Q3RepackedExpert> data;
+        uint64_t last_tick = 0;
+    };
+
+    mutable std::mutex mu_;
+    size_t max_experts_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t builds_ = 0;
+    uint64_t evictions_ = 0;
+    std::unordered_map<uint64_t, Entry> entries_;
+
+    static uint64_t make_key(int layer, int expert) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) |
+               static_cast<uint32_t>(expert);
+    }
+
+public:
+    void init(size_t max_experts) {
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_.clear();
+        max_experts_ = max_experts;
+        tick_ = 0;
+        hits_ = 0;
+        builds_ = 0;
+        evictions_ = 0;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        entries_.clear();
+        max_experts_ = 0;
+    }
+
+    bool enabled() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return max_experts_ > 0;
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
+
+    uint64_t hits() const { std::lock_guard<std::mutex> lk(mu_); return hits_; }
+    uint64_t builds() const { std::lock_guard<std::mutex> lk(mu_); return builds_; }
+    uint64_t evictions() const { std::lock_guard<std::mutex> lk(mu_); return evictions_; }
+
+    // Repack (on miss) or fetch (on hit) a Q3_G64 expert's w13/w2 into 64B cache-line pair panels.
+    // Populates vw.w13_repacked and vw.w2_repacked and returns the shared_ptr pin for the caller's execution scope.
+    std::shared_ptr<const Q3RepackedExpert> attach(int layer, int expert, int D, int inter, ExpertWeightView& vw) {
+        if (vw.kind != MoeQuantKind::Q3_G64) return nullptr;
+        if (D <= 0 || inter <= 0 || (D & 63) != 0 || (inter & 63) != 0 || (D & 1) != 0) return nullptr;
+        if (!vw.w13_a || !vw.w13_b || !vw.w13_sc_f16 || !vw.w13_mn_f16 ||
+            !vw.w2_a || !vw.w2_b || !vw.w2_sc_f16 || !vw.w2_mn_f16) return nullptr;
+
+        const uint64_t key = make_key(layer, expert);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (max_experts_ == 0) return nullptr;
+            auto it = entries_.find(key);
+            if (it != entries_.end()) {
+                it->second.last_tick = ++tick_;
+                ++hits_;
+                vw.w13_repacked = it->second.data->w13.data();
+                vw.w2_repacked = it->second.data->w2.data();
+                return it->second.data;
+            }
+        }
+
+        // Build repacked panels outside the lock so repacking never stalls lookups.
+        auto built = std::make_shared<Q3RepackedExpert>();
+        const int g_D = D >> 6;
+        const int g_I = inter >> 6;
+        const size_t w13_lo_stride = static_cast<size_t>(D / 4);
+        const size_t w13_hi_stride = static_cast<size_t>(D / 8);
+        const size_t w2_lo_stride = static_cast<size_t>(inter / 4);
+        const size_t w2_hi_stride = static_cast<size_t>(inter / 8);
+
+        built->w13.resize(static_cast<size_t>(inter) * g_D);
+        for (int j = 0; j < inter; ++j) {
+            const int rg = 2 * j;
+            const int ru = rg + 1;
+            cpu_detail::repack_q3_rows2(
+                vw.w13_a + static_cast<size_t>(rg) * w13_lo_stride,
+                vw.w13_b + static_cast<size_t>(rg) * w13_hi_stride,
+                vw.w13_sc_f16 + static_cast<size_t>(rg) * g_D,
+                vw.w13_mn_f16 + static_cast<size_t>(rg) * g_D,
+                vw.w13_a + static_cast<size_t>(ru) * w13_lo_stride,
+                vw.w13_b + static_cast<size_t>(ru) * w13_hi_stride,
+                vw.w13_sc_f16 + static_cast<size_t>(ru) * g_D,
+                vw.w13_mn_f16 + static_cast<size_t>(ru) * g_D,
+                D, built->w13.data() + static_cast<size_t>(j) * g_D);
+        }
+
+        built->w2.resize(static_cast<size_t>(D / 2) * g_I);
+        for (int p = 0; p < D / 2; ++p) {
+            const int r0 = 2 * p;
+            const int r1 = r0 + 1;
+            cpu_detail::repack_q3_rows2(
+                vw.w2_a + static_cast<size_t>(r0) * w2_lo_stride,
+                vw.w2_b + static_cast<size_t>(r0) * w2_hi_stride,
+                vw.w2_sc_f16 + static_cast<size_t>(r0) * g_I,
+                vw.w2_mn_f16 + static_cast<size_t>(r0) * g_I,
+                vw.w2_a + static_cast<size_t>(r1) * w2_lo_stride,
+                vw.w2_b + static_cast<size_t>(r1) * w2_hi_stride,
+                vw.w2_sc_f16 + static_cast<size_t>(r1) * g_I,
+                vw.w2_mn_f16 + static_cast<size_t>(r1) * g_I,
+                inter, built->w2.data() + static_cast<size_t>(p) * g_I);
+        }
+
+        std::lock_guard<std::mutex> lk(mu_);
+        if (max_experts_ == 0) return nullptr;
+        auto it = entries_.find(key);
+        if (it != entries_.end()) {
+            it->second.last_tick = ++tick_;
+            vw.w13_repacked = it->second.data->w13.data();
+            vw.w2_repacked = it->second.data->w2.data();
+            return it->second.data;
+        }
+        if (entries_.size() >= max_experts_) {
+            auto victim = entries_.end();
+            uint64_t min_t = std::numeric_limits<uint64_t>::max();
+            for (auto e_it = entries_.begin(); e_it != entries_.end(); ++e_it) {
+                if (e_it->second.last_tick < min_t) {
+                    min_t = e_it->second.last_tick;
+                    victim = e_it;
+                }
+            }
+            if (victim != entries_.end()) {
+                entries_.erase(victim);
+                ++evictions_;
+            }
+        }
+        entries_[key] = Entry{built, ++tick_};
+        ++builds_;
+        vw.w13_repacked = built->w13.data();
+        vw.w2_repacked = built->w2.data();
+        return built;
     }
 };
 

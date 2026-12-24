@@ -1,4 +1,5 @@
 #pragma once
+#include "anthropic_compat.hpp"
 #include "csa2_paged_pool.hpp"
 #include "elastic_decode.hpp"
 #include "http_server_common.hpp"
@@ -6,6 +7,7 @@
 #include "json_schema_grammar.hpp"
 #include "model_backend.hpp"
 #include "prefix_cache.hpp"
+#include "runtime_profile.hpp"
 #include "ssd_prefix_cache.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -93,8 +95,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         std::mt19937 rng{42};
         ThinkingBudgetTracker think_tracker;
         std::unique_ptr<JsonSchemaMatcher> grammar;
+        PenaltyTracker penalty_tracker;
+        bool return_logprobs = false;
+        int top_logprobs = 0;
+        std::deque<TokenLogprobEntry> pending_logprobs; // guarded by RequestChannel::mu
         bool grammar_active() const { return grammar && grammar->is_active(); }
         bool grammar_constraining() const { return grammar && grammar->is_constraining(); }
+        bool needs_host_logits() const { return penalty_tracker.active() || return_logprobs; }
         std::chrono::steady_clock::time_point t_start{};
         uint64_t start_unix_ns = 0;
 
@@ -102,6 +109,20 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         int slot_id = -1;
         int pos = 0;
         int cached_tokens = 0;
+        std::atomic<int> published_cached_tokens{0};
+        void publish_cached_tokens(int v) { published_cached_tokens.store(v, std::memory_order_release); }
+        int read_cached_tokens() const { return published_cached_tokens.load(std::memory_order_acquire); }
+        void push_token_with_logprob(int32_t tok, const TokenLogprobEntry* lp) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                tokens.push_back(tok);
+                if (return_logprobs) {
+                    if (lp) pending_logprobs.push_back(*lp);
+                    else pending_logprobs.push_back(TokenLogprobEntry{tok, 0.0f, {}});
+                }
+            }
+            cv.notify_one();
+        }
         int32_t hit_snap_id = -1;
         int shared_checkpoint_pos = 0;
         bool prefill_initialized = false;
@@ -1026,7 +1047,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (size_t idx = 0; idx < active.size() && bp_idx.size() < kMaxBatchPrefillReqs; ++idx) {
                     const auto& r = active[idx];
                     if (r->prefill_done || r->cancelled || !r->prefill_initialized || !r->images.empty()) continue;
-                    if (r->temperature > 0.0f || r->grammar_active() || r->think_tracker.end_message_bias() > 0.0f || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
+                    if (r->temperature > 0.0f || r->grammar_active() || r->think_tracker.end_message_bias() > 0.0f || r->needs_host_logits() || r->cp_shared > 0 || r->cp_end > 0 || r->cp_ssd > 0) continue;
                     int plen = (int)r->prompt_ids.size();
                     int rem = plen - r->pos;
                     if (rem <= 0 || rem > kShortBatchPrefillMaxTokens) continue;
@@ -1062,6 +1083,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             r->last_tok = first_tok;
                             r->think_tracker.on_token(first_tok);
                             r->generated = 1;
+                            r->publish_cached_tokens(r->cached_tokens);
                             r->push_token(first_tok);
                             bool finished_on_first = (first_tok == tok_.eos_id || r->generated >= r->max_tokens);
                             if (r->can_commit_ds && !finished_on_first) {
@@ -1134,13 +1156,22 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 int32_t first_tok = 0;
                 const float prefill_tb = last ? r->think_tracker.end_message_bias() : 0.0f;
-                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f)) {
+                TokenLogprobEntry first_lp{};
+                bool has_first_lp = false;
+                if (last && (r->temperature > 0.0f || r->grammar_constraining() || prefill_tb > 0.0f || r->needs_host_logits())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
+                    if (r->penalty_tracker.active()) {
+                        r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
+                    }
                     if (r->grammar_constraining()) {
                         r->grammar->apply_mask(logits.data(), (int)logits.size());
                     }
                     const int32_t prefill_btok = (prefill_tb > 0.0f) ? r->think_tracker.end_message_id : -1;
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, prefill_btok, prefill_tb);
+                    if (r->return_logprobs) {
+                        first_lp = compute_token_logprob(logits.data(), (int)logits.size(), first_tok, r->top_logprobs, 0.0f);
+                        has_first_lp = true;
+                    }
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -1152,9 +1183,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     r->prefill_done = true;
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);
+                    r->penalty_tracker.on_token(first_tok);
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
-                    r->push_token(first_tok);
+                    r->publish_cached_tokens(r->cached_tokens);
+                    r->push_token_with_logprob(first_tok, has_first_lp ? &first_lp : nullptr);
                     if (hybrid_suffix_enabled && r->slot_id >= 0 && r->slot_id < max_slots) {
                         ngram_drafters[(size_t)r->slot_id].sync_history(r->prompt_ids, r->cached_tokens);
                     }
@@ -1240,7 +1273,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             bool skip_ds_batched_spec = false;
             if (!any_prefilling && active.size() == 1 && (!has_pending || pool_blocked_admission || defer_prefill_for_decode || (int)active.size() >= max_slots) &&
                 active[0]->slot_id == 0 && active[0]->dspark_ready && model_.draft_k > 0 &&
-                !active[0]->grammar_active() &&
+                !active[0]->grammar_active() && !active[0]->needs_host_logits() &&
                 !active[0]->think_tracker.may_trigger_within(std::max(model_.draft_k, 7) + 1) &&
                 (active[0]->temperature <= 0.0f || model_.supports_sampled_verify()))
             {
@@ -1716,7 +1749,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     auto& r = active[b];
                     if (r->cancelled || r->slot_id >= model_.max_dspark_slots() ||
-                        r->grammar_active() ||
+                        r->grammar_active() || r->needs_host_logits() ||
                         r->think_tracker.may_trigger_within(model_.draft_k + 1) ||
                         !r->dspark_ready || (r->temperature > 0.0f && !model_.supports_sampled_verify())) {
                         all_ds = false;
@@ -2109,6 +2142,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 const int total_B = (int)batch_idx.size();
                 auto t_ds_plain0 = std::chrono::steady_clock::now();
                 std::vector<int32_t> all_toks(total_B), all_pos(total_B), all_out(total_B);
+                std::vector<TokenLogprobEntry> all_lps(total_B);
+                std::vector<uint8_t> all_has_lp(total_B, 0);
                 std::vector<int> batched_pos_in_batch;
                 batched_pos_in_batch.reserve(total_B);
                 bool can_batch_sampled = model_.supports_sampled_verify();
@@ -2117,8 +2152,8 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     all_toks[b] = r->last_tok;
                     all_pos[b] = r->pos;
                     const float tb = r->think_tracker.end_message_bias();
-                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f) {
-                        const bool keep_ds_logit = (tb > 0.0f && !r->grammar_constraining() &&
+                    if ((r->temperature > 0.0f && !can_batch_sampled) || r->grammar_constraining() || tb > 0.0f || r->needs_host_logits()) {
+                        const bool keep_ds_logit = (tb > 0.0f && !r->grammar_constraining() && !r->needs_host_logits() &&
                                                     (r->temperature <= 0.0f || can_batch_sampled) &&
                                                     r->dspark_ready && model_.draft_k > 0 &&
                                                     r->slot_id >= 0 && r->slot_id < model_.max_dspark_slots());
@@ -2132,11 +2167,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             model_.commit_dspark_context(1, r->pos, r->slot_id, 0);
                             slot_dspark_written[r->slot_id] = r->pos + 1;
                         }
+                        if (r->penalty_tracker.active()) {
+                            r->penalty_tracker.apply_logits(logits.data(), (int)logits.size());
+                        }
                         if (r->grammar_constraining()) {
                             r->grammar->apply_mask(logits.data(), (int)logits.size());
                         }
                         const int32_t btok = (tb > 0.0f) ? r->think_tracker.end_message_id : -1;
                         all_out[b] = sample_token(logits, r->temperature, r->top_p, r->rng, r->top_k, btok, tb);
+                        if (r->return_logprobs) {
+                            all_lps[b] = compute_token_logprob(logits.data(), (int)logits.size(), all_out[b], r->top_logprobs, 0.0f);
+                            all_has_lp[b] = 1;
+                        }
                     } else {
                         batched_pos_in_batch.push_back(b);
                     }
@@ -2226,10 +2268,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     }
                     r->last_tok = all_out[b];
                     r->think_tracker.on_token(r->last_tok);
+                    r->penalty_tracker.on_token(r->last_tok);
                     if (r->grammar) r->grammar->on_token(r->last_tok);
                     r->pos += 1;
                     r->generated += 1;
-                    r->push_token(r->last_tok);
+                    r->push_token_with_logprob(r->last_tok, all_has_lp[b] ? &all_lps[b] : nullptr);
                     publish_slot(r);
                     if (r->last_tok == tok_.eos_id || r->generated >= r->max_tokens) {
                         r->mark_done();
@@ -2270,29 +2313,325 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
     enum class ParseMode { None, Header, Thinking, Content, ToolJson, DsmlTool };
 
-    void handle_chat(socket_t fd, const json::Value& req) override {
-        bool stream = req.contains("stream") && req["stream"].as_bool(false);
-        std::string req_err, req_param;
-        if (!validate_chat_request_params(req, req_err, req_param)) {
+    void handle_anthropic_messages(socket_t fd, const json::Value& req) override {
+        json::Value oreq;
+        std::string err_msg, err_param;
+        if (!translate_anthropic_to_openai_request(req, oreq, err_msg, err_param)) {
             metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(req_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":" + json::escape_str(req_param) + "}}");
+            send_json(fd, 400, format_anthropic_error_json("invalid_request_error", err_msg));
+            return;
+        }
+        handle_chat_impl(fd, oreq, /*anthropic_mode=*/true);
+    }
+
+    void handle_completions(socket_t fd, const json::Value& req) override {
+        CompletionRequestInfo ci;
+        std::string err_msg, err_param;
+        if (!parse_completion_request(req, ci, err_msg, err_param)) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json(err_msg, "invalid_request_error", err_param.empty() ? "invalid_request" : err_param));
             return;
         }
         std::vector<std::string> stop_seqs;
         std::string stop_err;
         if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
             metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(stop_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":\"stop\"}}");
+            send_json(fd, 400, format_openai_error_json(stop_err, "invalid_request_error", "stop"));
+            return;
+        }
+        auto st = std::make_shared<RequestState>();
+        st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+        st->max_tokens = resolve_requested_max_tokens(req, model_.max_seq_len);
+        auto sp = parse_sampling_params(req, default_temp_, 1.0f, 0, default_top_k_);
+        st->temperature = sp.temperature;
+        st->top_p = sp.top_p;
+        st->top_k = sp.top_k;
+        st->seed = sp.seed;
+        st->rng.seed(st->seed);
+        st->penalty_tracker.frequency_penalty = sp.frequency_penalty;
+        st->penalty_tracker.presence_penalty = sp.presence_penalty;
+        st->penalty_tracker.repetition_penalty = sp.repetition_penalty;
+        st->penalty_tracker.logit_bias = sp.logit_bias;
+        st->return_logprobs = sp.return_logprobs;
+        st->top_logprobs = sp.top_logprobs;
+        st->t_start = std::chrono::steady_clock::now();
+        st->start_unix_ns = now_unix_ns();
+
+        std::string raw_prompt = ci.prompt;
+        if (!ci.suffix.empty()) {
+            raw_prompt = "<|fim_prefix|>" + ci.prompt + "<|fim_suffix|>" + ci.suffix + "<|fim_middle|>";
+        }
+        st->prompt_ids = tok_.encode(raw_prompt);
+        if (st->prompt_ids.empty()) {
+            st->prompt_ids.push_back(tok_.bos_id >= 0 ? tok_.bos_id : 0);
+        }
+        int prompt_len = (int)st->prompt_ids.size();
+        const int clamped = clamp_max_tokens(prompt_len, st->max_tokens, model_.max_seq_len);
+        if (clamped <= 0) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json(
+                format_context_length_exceeded_message(prompt_len, model_.max_seq_len),
+                "invalid_request_error", "context_length_exceeded"));
+            return;
+        }
+        st->max_tokens = clamped;
+
+        if (ci.stream) {
+            if (!send_sse_headers(fd)) return;
+            if (ci.echo && !ci.prompt.empty()) {
+                if (!send_all(fd, format_completion_sse_delta(served_name_, ci.prompt))) return;
+            }
+        }
+        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, ci.stream, st)) {
+            return;
+        }
+
+        const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
+        StopSequenceMatcher stop_matcher(std::move(stop_seqs));
+        bool stop_triggered = false;
+        std::string pending_utf8, full_text;
+        int completion_tokens = 0;
+        std::string finish_reason = "length";
+        bool client_ok = true;
+        double ttft_ms = 0.0;
+        bool got_first = false;
+
+        while (client_ok) {
+            int32_t tid = -1;
+            bool woke = false;
+            {
+                std::unique_lock<std::mutex> lk(st->mu);
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms),
+                                       [&]() { return !st->tokens.empty() || st->finished; });
+                if (woke) {
+                    if (st->tokens.empty()) break;
+                    tid = st->tokens.front();
+                    st->tokens.pop_front();
+                    if (st->return_logprobs && !st->pending_logprobs.empty()) {
+                        st->pending_logprobs.pop_front();
+                    }
+                }
+            }
+            if (!woke) {
+                if (is_socket_write_broken(fd)) { client_ok = false; break; }
+                if (ci.stream && !send_all(fd, kSseKeepaliveFrame)) { client_ok = false; break; }
+                continue;
+            }
+            if (!got_first) {
+                got_first = true;
+                ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
+            }
+            if (tid == tok_.eos_id) {
+                finish_reason = "stop";
+                break;
+            }
+            ++completion_tokens;
+            std::string piece = tok_.decode_token(tid);
+            if (!piece.empty()) {
+                auto sr = stop_matcher.push(piece);
+                if (!sr.emit.empty()) {
+                    pending_utf8 += sr.emit;
+                    std::string ready = extract_complete_utf8_prefix(pending_utf8);
+                    if (!ready.empty()) {
+                        full_text += ready;
+                        if (ci.stream && !send_all(fd, format_completion_sse_delta(served_name_, ready))) {
+                            client_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (sr.matched) {
+                    stop_triggered = true;
+                    finish_reason = "stop";
+                    break;
+                }
+            }
+        }
+
+        RequestErrorInfo werr = st->read_error();
+        auto record_cmpl_telemetry = [&](bool cancelled, const std::string& fin_reason) {
+            RequestTelemetryInput tin;
+            tin.req_id = st->req_id;
+            tin.slot_id = st->slot_id;
+            tin.prompt_tokens = prompt_len;
+            tin.cached_tokens = st->read_cached_tokens();
+            tin.completion_tokens = completion_tokens;
+            tin.ttft_ms = ttft_ms;
+            tin.temperature = st->temperature;
+            tin.t_start = st->t_start;
+            tin.start_unix_ns = st->start_unix_ns;
+            tin.cancelled = cancelled;
+            tin.finish_reason = fin_reason;
+            tin.error = werr.message;
+            record_request_telemetry(tin);
+        };
+
+        if (!client_ok) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            st->wait_until_finished(stop_worker_);
+            record_cmpl_telemetry(true, "cancelled");
+            return;
+        }
+        if (!werr.message.empty()) {
+            record_cmpl_telemetry(false, "error");
+            send_client_error(fd, ci.stream, werr);
+            return;
+        }
+        if (stop_triggered) {
+            st->cancelled.store(true, std::memory_order_relaxed);
+            sched_cv_.notify_one();
+            st->wait_until_finished(stop_worker_);
+        } else if (stop_matcher.active()) {
+            pending_utf8 += stop_matcher.flush();
+        }
+        if (!pending_utf8.empty()) {
+            full_text += pending_utf8;
+            if (ci.stream) send_all(fd, format_completion_sse_delta(served_name_, pending_utf8));
+            pending_utf8.clear();
+        }
+        record_cmpl_telemetry(false, finish_reason);
+        const int cmpl_cached = st->read_cached_tokens();
+        if (ci.stream) {
+            send_all(fd, format_completion_sse_done(served_name_, finish_reason, prompt_len,
+                                                    completion_tokens, cmpl_cached, ci.include_usage));
+        } else {
+            std::string out_text = ci.echo ? (ci.prompt + full_text) : full_text;
+            json::Value resp = build_completion_response(served_name_, out_text, finish_reason,
+                                                         prompt_len, completion_tokens, cmpl_cached);
+            send_json(fd, 200, json::dump(resp));
+        }
+    }
+
+    void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        if (!req.is_object() || (!req.contains("content") && !req.contains("prompt"))) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json("'content' or 'prompt' string is required",
+                                                        "invalid_request_error", "content"), cors);
+            return;
+        }
+        const auto& field = req.contains("content") ? req["content"] : req["prompt"];
+        if (!field.is_string()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json("'content' must be a string",
+                                                        "invalid_request_error", "content"), cors);
+            return;
+        }
+        auto ids = tok_.encode(field.as_str());
+        json::Value resp;
+        json::Value arr;
+        arr.type = json::Value::Array;
+        arr.arr.reserve(ids.size());
+        for (int32_t id : ids) arr.arr.push_back(json::Value{json::Value::Number, false, (double)id});
+        resp["tokens"] = std::move(arr);
+        resp["count"] = json::Value{json::Value::Number, false, (double)ids.size()};
+        send_json(fd, 200, json::dump(resp), cors);
+    }
+
+    void handle_detokenize(socket_t fd, const json::Value& req, const std::string& cors) override {
+        if (!req.is_object() || !req.contains("tokens") || !req["tokens"].is_array()) {
+            metrics_.on_request_error();
+            send_json(fd, 400, format_openai_error_json("'tokens' array is required",
+                                                        "invalid_request_error", "tokens"), cors);
+            return;
+        }
+        const int vs = tok_.vocab_size();
+        std::string out;
+        for (const auto& t : req["tokens"].arr) {
+            if (!t.is_number()) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json("all 'tokens' entries must be integer token IDs",
+                                                            "invalid_request_error", "tokens"), cors);
+                return;
+            }
+            const double raw = t.as_double(-1.0);
+            if (!std::isfinite(raw) || std::floor(raw) != raw || raw < 0.0 ||
+                raw > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json("all 'tokens' entries must be non-negative integers",
+                                                            "invalid_request_error", "tokens"), cors);
+                return;
+            }
+            const int32_t id = static_cast<int32_t>(raw);
+            if (vs > 0 && id >= vs) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json("token ID out of tokenizer vocabulary bounds",
+                                                            "invalid_request_error", "tokens"), cors);
+                return;
+            }
+            out += tok_.decode_token(id);
+        }
+        json::Value resp;
+        resp["content"] = json::Value{json::Value::String, false, 0, out};
+        send_json(fd, 200, json::dump(resp), cors);
+    }
+
+    void handle_props(socket_t fd, const std::string& cors) override {
+        json::Value p;
+        p["model"] = json::Value{json::Value::String, false, 0, served_name_};
+        p["version"] = json::Value{json::Value::String, false, 0, warpgrid_version()};
+        p["total_slots"] = json::Value{json::Value::Number, false, (double)model_.max_slots};
+        p["n_ctx"] = json::Value{json::Value::Number, false, (double)model_.max_seq_len};
+        p["vocab_size"] = json::Value{json::Value::Number, false, (double)tok_.vocab_size()};
+        p["default_generation_settings"]["temperature"] = json::Value{json::Value::Number, false, (double)default_temp_};
+        p["default_generation_settings"]["top_k"] = json::Value{json::Value::Number, false, (double)default_top_k_};
+        p["capabilities"]["anthropic_messages"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["completions"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["tokenize"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["detokenize"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["openai_logprobs"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["openai_penalties"] = json::Value{json::Value::Bool, true};
+        p["capabilities"]["jinja_chat_template"] = json::Value{json::Value::Bool, false};
+        p["capabilities"]["ssd_prefix_cache"] = json::Value{json::Value::Bool, ssd_cache_ != nullptr && ssd_cache_->enabled()};
+        p["capabilities"]["vision"] = json::Value{json::Value::Bool, model_.has_vision()};
+        json::Value eps;
+        eps.type = json::Value::Array;
+        for (const char* ep : {"/v1/chat/completions", "/v1/messages", "/v1/completions",
+                               "/v1/models", "/tokenize", "/detokenize", "/props",
+                               "/health", "/status", "/metrics"}) {
+            eps.arr.push_back(json::Value{json::Value::String, false, 0, ep});
+        }
+        p["endpoints"] = std::move(eps);
+        send_json(fd, 200, json::dump(p), cors);
+    }
+
+    void handle_chat(socket_t fd, const json::Value& req) override {
+        handle_chat_impl(fd, req, /*anthropic_mode=*/false);
+    }
+
+    void handle_chat_impl(socket_t fd, const json::Value& req, bool anthropic_mode) {
+        bool stream = req.contains("stream") && req["stream"].as_bool(false);
+        bool include_usage = true;
+        if (req.contains("stream_options") && req["stream_options"].is_object() &&
+            req["stream_options"].contains("include_usage")) {
+            include_usage = req["stream_options"]["include_usage"].as_bool(true);
+        }
+        auto send_bad_req = [&](const std::string& msg, const std::string& param = "") {
+            metrics_.on_request_error();
+            if (anthropic_mode) {
+                send_json(fd, 400, format_anthropic_error_json("invalid_request_error", msg));
+            } else if (!param.empty()) {
+                send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(msg) +
+                                   ",\"type\":\"invalid_request_error\",\"param\":" + json::escape_str(param) + "}}");
+            } else {
+                send_json(fd, 400, format_openai_error_json(msg, "invalid_request_error", "invalid_request"));
+            }
+        };
+        std::string req_err, req_param;
+        if (!validate_chat_request_params(req, req_err, req_param)) {
+            send_bad_req(req_err, req_param);
+            return;
+        }
+        std::vector<std::string> stop_seqs;
+        std::string stop_err;
+        if (!parse_stop_sequences(req, stop_seqs, stop_err)) {
+            send_bad_req(stop_err, "stop");
             return;
         }
         ResponseFormatConfig rf_cfg;
         std::string rf_err;
         if (!parse_response_format(req, rf_cfg, rf_err)) {
-            metrics_.on_request_error();
-            send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(rf_err) +
-                               ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+            send_bad_req(rf_err, "response_format");
             return;
         }
         auto st = std::make_shared<RequestState>();
@@ -2303,24 +2642,76 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         st->top_k = sp.top_k;
         st->seed = sp.seed;
         st->rng.seed(st->seed);
+        st->penalty_tracker.frequency_penalty = sp.frequency_penalty;
+        st->penalty_tracker.presence_penalty = sp.presence_penalty;
+        st->penalty_tracker.repetition_penalty = sp.repetition_penalty;
+        st->penalty_tracker.logit_bias = sp.logit_bias;
+        st->return_logprobs = sp.return_logprobs;
+        st->top_logprobs = sp.top_logprobs;
         st->t_start = std::chrono::steady_clock::now();
         st->start_unix_ns = now_unix_ns();
 
         if (!extract_and_preprocess_deepseek_images(req, st->images, model_.vision_preprocess_spec())) {
-            metrics_.on_request_error();
-            send_json(fd, 400, "{\"error\":\"invalid or unsupported image_url (base64 data:image/... URLs only)\"}");
+            send_bad_req("invalid or unsupported image_url (base64 data:image/... URLs only)", "messages");
             return;
         }
         if (!st->images.empty() && !model_.has_vision()) {
-            metrics_.on_request_error();
-            send_json(fd, 400, "{\"error\":\"loaded model checkpoint has no vision encoder\"}");
+            send_bad_req("loaded model checkpoint has no vision encoder", "messages");
             return;
         }
         std::vector<int> img_counts;
         img_counts.reserve(st->images.size());
         for (const auto& img : st->images) img_counts.push_back(img.num_tokens());
-        std::string prompt = tok_.render_chat_for_format(req, img_counts.empty() ? nullptr : &img_counts);
+
+        // Validate and filter `tools` against `tool_choice` BEFORE rendering the chat prompt
+        // so forced single-tool selection never advertises unchosen tools to the model.
+        std::string forced_tool_name;
+        const bool tool_choice_none_early =
+            req.contains("tool_choice") && req["tool_choice"].is_string() &&
+            req["tool_choice"].as_str() == "none";
+        if (req.contains("tool_choice") && req["tool_choice"].is_object()) {
+            const auto& tc = req["tool_choice"];
+            if (tc.contains("function") && tc["function"].is_object() &&
+                tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+                forced_tool_name = tc["function"]["name"].as_str();
+            } else if (tc.contains("name") && tc["name"].is_string()) {
+                forced_tool_name = tc["name"].as_str();
+            }
+        }
+        const json::Value* prompt_req_ptr = &req;
+        json::Value filtered_req;
+        if ((!forced_tool_name.empty() || tool_choice_none_early) &&
+            req.contains("tools") && req["tools"].is_array()) {
+            filtered_req = req;
+            if (tool_choice_none_early) {
+                filtered_req["tools"] = json::Value{json::Value::Array};
+            } else {
+                json::Value kept;
+                kept.type = json::Value::Array;
+                for (const auto& t : req["tools"].arr) {
+                    if (!t.is_object()) continue;
+                    const auto& fn = (t.contains("function") && t["function"].is_object()) ? t["function"] : t;
+                    if (fn.contains("name") && fn["name"].is_string() && fn["name"].as_str() == forced_tool_name) {
+                        kept.arr.push_back(t);
+                    }
+                }
+                if (kept.arr.empty()) {
+                    send_bad_req("tool_choice references unknown tool '" + forced_tool_name + "'", "tool_choice");
+                    return;
+                }
+                filtered_req["tools"] = std::move(kept);
+            }
+            prompt_req_ptr = &filtered_req;
+        } else if (!forced_tool_name.empty()) {
+            send_bad_req("tool_choice specifies tool '" + forced_tool_name + "' but no tools were provided", "tool_choice");
+            return;
+        }
+
+        std::string prompt = tok_.render_chat_for_format(*prompt_req_ptr, img_counts.empty() ? nullptr : &img_counts);
         st->prompt_ids = tok_.encode(prompt);
+        if (st->prompt_ids.empty()) {
+            st->prompt_ids.push_back(tok_.bos_id >= 0 ? tok_.bos_id : 0);
+        }
         const int32_t think_start = (tok_.think_start_id >= 0) ? tok_.think_start_id : tok_.thinking_id;
         const int32_t think_end = (tok_.think_end_id >= 0) ? tok_.think_end_id : tok_.thinking_end_id;
         const bool starts_in_thinking =
@@ -2338,9 +2729,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     rf_cfg, &json_vocab_index_, tok_, st->prompt_ids, g_err,
                     tg_mode == ToolGrammarMode::JsonOrToolCall);
                 if (!st->grammar) {
-                    metrics_.on_request_error();
-                    send_json(fd, 400, std::string("{\"error\":{\"message\":") + json::escape_str(g_err) +
-                                       ",\"type\":\"invalid_request_error\",\"param\":\"response_format\"}}");
+                    send_bad_req(g_err, "response_format");
                     return;
                 }
             }
@@ -2353,8 +2742,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (id == tok_.image_token_id) ++actual_img_toks;
             }
             if (actual_img_toks != expected_img_toks) {
-                metrics_.on_request_error();
-                send_json(fd, 400, "{\"error\":\"image placeholder token count mismatch\"}");
+                send_bad_req("image placeholder token count mismatch", "messages");
                 return;
             }
         }
@@ -2365,7 +2753,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             metrics_.on_request_error();
             fprintf(stderr, "[warpgrid] req_error 400 prompt=%d exceeds max_seq_len=%d\n",
                     prompt_len, model_.max_seq_len);
-            send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
+            if (anthropic_mode) {
+                send_json(fd, 400, format_anthropic_error_json(
+                    "invalid_request_error",
+                    format_context_length_exceeded_message(prompt_len, model_.max_seq_len)));
+            } else {
+                send_json(fd, 400, format_context_length_exceeded_error_json(prompt_len, model_.max_seq_len));
+            }
             return;
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
@@ -2378,7 +2772,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!send_sse_headers(fd)) return;
         }
 
-        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st)) {
+        if (!enqueue_request_or_reject(sched_mu_, sched_cv_, pending_, stop_worker_, fd, stream, st, anthropic_mode)) {
             return;
         }
 
@@ -2395,9 +2789,57 @@ class DeepSeekOpenAIServer : public HttpServerBase {
 
         std::string utf8_reasoning_pending;
         std::string utf8_content_pending;
-        SseDeltaEmitter sse{fd, served_name_, stream};
+        const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
+        const std::string anthropic_msg_id = "msg_wg_" + std::to_string(st->req_id);
+        std::unique_ptr<AnthropicSseWriter> anthropic_writer;
+        if (anthropic_mode && stream) {
+            anthropic_writer = std::make_unique<AnthropicSseWriter>(
+                [fd](const std::string& frame) { return HttpServerBase::send_all(fd, frame); },
+                anthropic_msg_id, served_name_);
+        }
+        SseDeltaEmitter sse{fd, served_name_, stream, ka_ms, anthropic_writer.get()};
         StopSequenceMatcher stop_matcher(std::move(stop_seqs));
         bool stop_triggered = false;
+        struct PendingContentLogprob {
+            size_t start_off = 0;
+            size_t end_off = 0;
+            TokenLogprobEntry entry;
+        };
+        std::vector<PendingContentLogprob> raw_content_logprobs;
+        size_t raw_content_bytes = 0;
+        size_t stop_accepted_bytes = 0;
+        struct DsmlPendingLogprob {
+            size_t piece_len = 0;
+            bool has_entry = false;
+            TokenLogprobEntry entry;
+        };
+        std::deque<DsmlPendingLogprob> dsml_pending_lps;
+        auto consume_dsml_lps = [&](size_t n_bytes, bool emit_to_content) {
+            size_t rem = n_bytes;
+            while (rem > 0 && !dsml_pending_lps.empty()) {
+                auto& front = dsml_pending_lps.front();
+                if (front.piece_len <= rem) {
+                    rem -= front.piece_len;
+                    if (emit_to_content && !stop_triggered) {
+                        const size_t s_off = raw_content_bytes;
+                        raw_content_bytes += front.piece_len;
+                        if (front.has_entry) {
+                            raw_content_logprobs.push_back(PendingContentLogprob{s_off, raw_content_bytes, std::move(front.entry)});
+                        }
+                    }
+                    dsml_pending_lps.pop_front();
+                } else {
+                    front.piece_len -= rem;
+                    if (emit_to_content && !stop_triggered) {
+                        raw_content_bytes += rem;
+                    }
+                    rem = 0;
+                }
+            }
+            if (rem > 0 && emit_to_content && !stop_triggered) {
+                raw_content_bytes += rem;
+            }
+        };
 
         auto emit_utf8_delta = [&](const std::string& field, std::string& pending,
                                    const std::string& text, std::string& full_buf) -> bool {
@@ -2418,6 +2860,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             auto sr = stop_matcher.push(text);
             bool ok = true;
             if (!sr.emit.empty()) {
+                stop_accepted_bytes += sr.emit.size();
                 ok = emit_utf8_delta("content", utf8_content_pending, sr.emit, full_content);
             }
             if (sr.matched) {
@@ -2434,6 +2877,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (!stop_triggered && stop_matcher.active()) {
                 std::string tail = stop_matcher.flush();
                 if (!tail.empty()) {
+                    stop_accepted_bytes += tail.size();
                     if (client_ok) {
                         client_ok = emit_utf8_delta("content", utf8_content_pending, tail, full_content);
                     } else {
@@ -2466,6 +2910,24 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         bool tool_choice_none = req.contains("tool_choice") && req["tool_choice"].is_string() &&
                                 req["tool_choice"].as_str() == "none";
+        if (req.contains("tool_choice") && req["tool_choice"].is_object()) {
+            const auto& tc = req["tool_choice"];
+            std::string forced_name;
+            if (tc.contains("function") && tc["function"].is_object() &&
+                tc["function"].contains("name") && tc["function"]["name"].is_string()) {
+                forced_name = tc["function"]["name"].as_str();
+            } else if (tc.contains("name") && tc["name"].is_string()) {
+                forced_name = tc["name"].as_str();
+            }
+            if (!forced_name.empty()) {
+                if (offered_tools.count(forced_name) > 0) {
+                    offered_tools.clear();
+                    offered_tools.insert(forced_name);
+                } else {
+                    offered_tools.clear();
+                }
+            }
+        }
         const bool allow_dsml_tools = !offered_tools.empty() && !tool_choice_none;
 
         DsmlStreamParser dsml_parser(
@@ -2502,9 +2964,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         auto flush_dsml_pending = [&]() {
             if (!dsml_pending.empty()) {
                 if (!stop_triggered) {
+                    consume_dsml_lps(dsml_pending.size(), true);
                     client_ok = emit_content_with_stop(dsml_pending);
                 }
                 dsml_pending.clear();
+                dsml_pending_lps.clear();
             }
             flush_stop_pending();
             flush_utf8_buf("reasoning", utf8_reasoning_pending, full_reasoning);
@@ -2526,11 +2990,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             tool_buf.clear();
         };
 
-        const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
         double ttft_ms = 0.0;
         bool got_first = false;
         while (client_ok) {
             int32_t tid = -1;
+            TokenLogprobEntry tok_lp;
+            bool has_tok_lp = false;
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
@@ -2540,6 +3005,17 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                     if (st->tokens.empty()) break;
                     tid = st->tokens.front();
                     st->tokens.pop_front();
+                    if (st->return_logprobs && !st->pending_logprobs.empty()) {
+                        tok_lp = std::move(st->pending_logprobs.front());
+                        st->pending_logprobs.pop_front();
+                        has_tok_lp = true;
+                    }
+                }
+            }
+            if (woke && anthropic_writer) {
+                if (!anthropic_writer->send_message_start(prompt_len, st->read_cached_tokens())) {
+                    client_ok = false;
+                    break;
                 }
             }
             if (!woke) {
@@ -2563,9 +3039,9 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 break;
             }
             if (tok_.chat_format == ChatFormat::DeepSeek) {
-                if (tok_.think_start_id >= 0 && tid == tok_.think_start_id) {
+                if (mode != ParseMode::DsmlTool && tok_.think_start_id >= 0 && tid == tok_.think_start_id) {
                     mode = ParseMode::Thinking;
-                } else if (tok_.think_end_id >= 0 && tid == tok_.think_end_id) {
+                } else if (mode == ParseMode::Thinking && tok_.think_end_id >= 0 && tid == tok_.think_end_id) {
                     flush_utf8_buf("reasoning", utf8_reasoning_pending, full_reasoning);
                     mode = ParseMode::Content;
                 } else {
@@ -2586,7 +3062,12 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 tool_buf.resize(cp);
                                 finish_dsml_buf();
                                 mode = ParseMode::Content;
-                                if (!after.empty()) dsml_pending += after;
+                                if (!after.empty()) {
+                                    dsml_pending += after;
+                                    if (!stop_triggered) {
+                                        dsml_pending_lps.push_back(DsmlPendingLogprob{after.size(), false, TokenLogprobEntry{}});
+                                    }
+                                }
                                 closed_dsml = true;
                                 break;
                             }
@@ -2611,11 +3092,19 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             }
                         }
                     } else if (!allow_dsml_tools) {
-                        if (!stop_triggered) {
+                        if (!stop_triggered && !piece.empty()) {
+                            const size_t s_off = raw_content_bytes;
+                            raw_content_bytes += piece.size();
+                            if (has_tok_lp) {
+                                raw_content_logprobs.push_back(PendingContentLogprob{s_off, raw_content_bytes, std::move(tok_lp)});
+                            }
                             client_ok = emit_content_with_stop(piece);
                         }
-                    } else {
+                    } else if (!piece.empty()) {
                         dsml_pending += piece;
+                        if (!stop_triggered) {
+                            dsml_pending_lps.push_back(DsmlPendingLogprob{piece.size(), has_tok_lp, std::move(tok_lp)});
+                        }
                         static const char* kOpenTags[] = {
                             "<｜DSML｜ calls>", "<｜DSML｜calls>",
                             "<｜DSML｜ function_calls>", "<｜DSML｜function_calls>"
@@ -2626,9 +3115,11 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (op != std::string::npos) {
                                 if (op > 0) {
                                     std::string pre = dsml_pending.substr(0, op);
+                                    consume_dsml_lps(op, true);
                                     client_ok = emit_content_with_stop(pre);
                                     if (stop_triggered) {
                                         dsml_pending.clear();
+                                        dsml_pending_lps.clear();
                                         opened = true;
                                         break;
                                     }
@@ -2638,6 +3129,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                                 tool_buf = dsml_pending.substr(op + std::strlen(ot));
                                 dsml_pending.clear();
                                 dsml_parser.reset(tool_calls.size());
+                                dsml_pending_lps.clear();
                                 mode = ParseMode::DsmlTool;
                                 opened = true;
                                 break;
@@ -2661,6 +3153,7 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                             if (emit_len > 0) {
                                 std::string chunk = dsml_pending.substr(0, emit_len);
                                 dsml_pending.erase(0, emit_len);
+                                consume_dsml_lps(emit_len, true);
                                 client_ok = emit_content_with_stop(chunk);
                             }
                         }
@@ -2692,6 +3185,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
                 if (mode == ParseMode::Thinking) {
                     client_ok = emit_utf8_delta("reasoning", utf8_reasoning_pending, piece, full_reasoning);
                 } else if (mode == ParseMode::Content || mode == ParseMode::None) {
+                    if (!stop_triggered && !piece.empty()) {
+                        const size_t s_off = raw_content_bytes;
+                        raw_content_bytes += piece.size();
+                        if (has_tok_lp) {
+                            raw_content_logprobs.push_back(PendingContentLogprob{s_off, raw_content_bytes, std::move(tok_lp)});
+                        }
+                    }
                     client_ok = emit_content_with_stop(piece);
                 } else if (mode == ParseMode::ToolJson) {
                     tool_buf += piece;
@@ -2700,12 +3200,13 @@ class DeepSeekOpenAIServer : public HttpServerBase {
             if (stop_triggered) break;
         }
         RequestErrorInfo worker_err = st->read_error();
+        const int final_cached = st->read_cached_tokens();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
             RequestTelemetryInput tin;
             tin.req_id = st->req_id;
             tin.slot_id = st->slot_id;
             tin.prompt_tokens = prompt_len;
-            tin.cached_tokens = st->cached_tokens;
+            tin.cached_tokens = final_cached;
             tin.completion_tokens = completion_tokens;
             tin.ttft_ms = ttft_ms;
             tin.temperature = st->temperature;
@@ -2730,7 +3231,18 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         if (!worker_err.message.empty()) {
             record_telemetry(false, "error");
-            send_client_error(fd, stream, worker_err);
+            if (anthropic_mode) {
+                std::string err_body = format_anthropic_error_json(
+                    map_openai_error_to_anthropic_type(worker_err.type, worker_err.status),
+                    worker_err.message);
+                if (stream) {
+                    send_all(fd, "event: error\ndata: " + err_body + "\n\n");
+                } else {
+                    send_json(fd, worker_err.status, err_body);
+                }
+            } else {
+                send_client_error(fd, stream, worker_err);
+            }
             return;
         }
         if (stop_triggered) {
@@ -2744,12 +3256,43 @@ class DeepSeekOpenAIServer : public HttpServerBase {
         }
         record_telemetry(false, finish_reason);
 
-        if (stream) {
-            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens, st->cached_tokens);
+        if (anthropic_mode) {
+            if (stream) {
+                if (anthropic_writer) {
+                    anthropic_writer->send_message_start(prompt_len, final_cached);
+                    anthropic_writer->send_message_done(finish_reason, !tool_calls.empty(),
+                                                        completion_tokens, stop_triggered,
+                                                        stop_matcher.matched_sequence());
+                }
+            } else {
+                json::Value aresp = build_anthropic_message_response(
+                    anthropic_msg_id, served_name_, full_content, full_reasoning, tool_calls,
+                    finish_reason, prompt_len, completion_tokens, final_cached, stop_triggered,
+                    stop_matcher.matched_sequence());
+                send_json(fd, 200, json::dump(aresp));
+            }
+        } else if (stream) {
+            send_sse_done(fd, served_name_, finish_reason, prompt_len, completion_tokens,
+                          final_cached, "", include_usage);
         } else {
             json::Value resp = build_chat_completion_response(
                 served_name_, full_content, full_reasoning, std::move(tool_calls),
-                finish_reason, prompt_len, completion_tokens, st->cached_tokens);
+                finish_reason, prompt_len, completion_tokens, final_cached);
+            if (st->return_logprobs && !raw_content_logprobs.empty() &&
+                resp.contains("choices") && resp["choices"].is_array() && !resp["choices"].arr.empty()) {
+                std::vector<TokenLogprobEntry> filtered_logprobs;
+                filtered_logprobs.reserve(raw_content_logprobs.size());
+                for (const auto& item : raw_content_logprobs) {
+                    const bool is_empty_tok = (item.start_off == item.end_off);
+                    if (!stop_triggered || (item.end_off <= stop_accepted_bytes && (!is_empty_tok || item.start_off < stop_accepted_bytes))) {
+                        filtered_logprobs.push_back(item.entry);
+                    }
+                }
+                if (!filtered_logprobs.empty()) {
+                    resp["choices"].arr[0]["logprobs"] = build_openai_logprobs_json(
+                        filtered_logprobs, [&](int32_t id) { return tok_.decode_token(id, true); });
+                }
+            }
             send_json(fd, 200, json::dump(resp));
         }
     }

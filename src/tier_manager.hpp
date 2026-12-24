@@ -2,6 +2,8 @@
 #include "cold_moe_cache.hpp"
 #include "expert_offload.hpp"
 #include "cpu_moe.hpp"
+#include "hw_affinity.hpp"
+#include "peer_gpu_pool.hpp"
 #include "expert_eviction.hpp"
 #include "memory_budget.hpp"
 #include "models/inkling/cuda/kernels.cuh"
@@ -21,6 +23,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <mutex>
 #include <stdexcept>
 #include <cstdlib>
@@ -121,6 +126,7 @@ struct TieredLayerBacking {
 struct TierManagerStats {
     uint64_t total_expert_calls = 0;
     uint64_t vram_hits = 0;
+    uint64_t peer_vram_hits = 0;
     uint64_t cpu_executions = 0;
     uint64_t pcie_streams = 0;
     uint64_t vram_promotions = 0;
@@ -208,6 +214,12 @@ class MoeTierManager {
     std::vector<uint8_t> ram_pool_;
     uint8_t* ram_pool_pinned_ = nullptr;
     uint8_t* ram_pool_dev_ = nullptr;
+    // Optional Tier L1.5 heterogeneous peer-GPU VRAM expert bank (Basalt-style multi-GPU pool)
+    PeerGpuExpertBank peer_bank_;
+    std::vector<uint8_t> peer_spill_buf_;
+    // Optional L2-repacked 64B Q3_G64 CPU expert cache (WARPGRID_CPU_REPACK_Q3=1)
+    Q3RepackCache q3_repack_cache_;
+    std::vector<std::shared_ptr<const Q3RepackedExpert>> layer_repack_pins_;
     bool enable_uva_zerocopy_ = false;
     bool integrated_memory_ = false;
     static constexpr int kExpertReadThreads = 4;
@@ -593,6 +605,11 @@ class MoeTierManager {
             vw.w2_b = lb.p_w2_b ? (lb.p_w2_b + (size_t)expert * lo.len_w2_b) : nullptr;
             vw.w2_sc_f16 = lb.p_w2_sc ? reinterpret_cast<const uint16_t*>(lb.p_w2_sc + (size_t)expert * lo.len_w2_sc) : nullptr;
             vw.w2_mn_f16 = lb.p_w2_mn ? reinterpret_cast<const uint16_t*>(lb.p_w2_mn + (size_t)expert * lo.len_w2_mn) : nullptr;
+            if (lo.kind == MoeQuantKind::Q3_G64 && q3_repack_cache_.enabled()) {
+                if (auto pin = q3_repack_cache_.attach(layer, expert, D_, inter_, vw)) {
+                    layer_repack_pins_.push_back(std::move(pin));
+                }
+            }
             return vw;
         }
 
@@ -616,7 +633,31 @@ class MoeTierManager {
         vw.w2_b = lo.len_w2_b ? (blob + lo.off_w2_b) : nullptr;
         vw.w2_sc_f16 = lo.len_w2_sc ? reinterpret_cast<const uint16_t*>(blob + lo.off_w2_sc) : nullptr;
         vw.w2_mn_f16 = lo.len_w2_mn ? reinterpret_cast<const uint16_t*>(blob + lo.off_w2_mn) : nullptr;
+        if (lo.kind == MoeQuantKind::Q3_G64 && q3_repack_cache_.enabled()) {
+            if (auto pin = q3_repack_cache_.attach(layer, expert, D_, inter_, vw)) {
+                layer_repack_pins_.push_back(std::move(pin));
+            }
+        }
         return vw;
+    }
+
+    // Spill an evicted hot primary-VRAM expert into Tier L1.5 peer-GPU VRAM (zero extra NVMe I/O when resident in RAM/mmap).
+    void spill_evicted_vram_expert_to_peer(int ev_layer, int ev_expert) {
+        if (!peer_bank_.enabled() || ev_layer < 0 || ev_expert < 0) return;
+        if (peer_bank_.find_peer_for_expert(ev_layer, ev_expert) != nullptr) return;
+        const size_t nbytes = layers_[ev_layer].layout.total_bytes;
+        const int ev_key = key_idx(ev_layer, ev_expert);
+        if (bounded_ram_mode_ && !ram_slot_of_.empty()) {
+            const int rs = ram_slot_of_[ev_key];
+            if (rs >= 0 && slot_state(rs) == kSlotReady) {
+                peer_bank_.put_from_host(ev_layer, ev_expert,
+                                         ram_pool_data() + static_cast<size_t>(rs) * slot_stride_, nbytes);
+            }
+            return;
+        }
+        if (peer_spill_buf_.size() < slot_stride_) peer_spill_buf_.resize(slot_stride_);
+        pack_expert_blob(ev_layer, ev_expert, peer_spill_buf_.data());
+        peer_bank_.put_from_host(ev_layer, ev_expert, peer_spill_buf_.data(), nbytes);
     }
 
     // Launch GPU computation for one packed expert at `d_blob` on `stream`.
@@ -806,6 +847,9 @@ public:
     }
 
     void release() noexcept {
+        if (cpu_exec_) {
+            try { cpu_exec_->wait_batch_async(); } catch (...) {}
+        }
         stop_prefetch_thread();
         ram_slot_state_.reset();
         if (initialized_ && !freq_profile_path_.empty() && decode_step_clock_ > 0) {
@@ -849,6 +893,10 @@ public:
         mega_topk_wts_.clear();
         mega_packed_tok_.clear();
         mega_packed_wt_.clear();
+        peer_bank_.release();
+        peer_spill_buf_.clear();
+        layer_repack_pins_.clear();
+        q3_repack_cache_.clear();
         bounded_ram_mode_ = false;
         num_ram_slots_ = 0;
         initialized_ = false;
@@ -876,6 +924,14 @@ public:
     bool bounded_ram_mode() const { return bounded_ram_mode_; }
     bool ram_pool_is_pinned() const { return ram_pool_pinned_ != nullptr; }
     bool uva_zerocopy_available() const { return ram_pool_dev_ != nullptr; }
+    bool init_peer_gpu_pool(int primary_device = 0, double reserve_vram_gib = 1.0) {
+        if (slot_stride_ == 0) return false;
+        auto peers = PeerGpuExpertBank::probe_cuda_peers(primary_device, reserve_vram_gib);
+        if (peers.empty()) return false;
+        return peer_bank_.init(primary_device, slot_stride_, peers, true);
+    }
+    int peer_gpu_slots() const { return peer_bank_.total_slots(); }
+    uint64_t peer_gpu_hits() const { return stats_.peer_vram_hits; }
     void set_uva_zerocopy(bool enabled) { enable_uva_zerocopy_ = enabled; }
     /**
      * Integrated-GPU mode (unified memory): experts live in one mapped host pool that kernels read
@@ -1045,6 +1101,11 @@ public:
             ram_pool_pinned_ = nullptr;
             cudaGetLastError();
             ram_pool_.resize(total_ram_bytes);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            if (!ram_pool_.empty()) {
+                ::madvise(ram_pool_.data(), ram_pool_.size(), MADV_HUGEPAGE);
+            }
+#endif
         } else {
             int device = 0;
             int can_map = 0;
@@ -1143,6 +1204,20 @@ public:
         }
 
         cpu_exec_ = std::make_unique<CpuMoeExecutor>(cpu_threads);
+        if (env_switch("WARPGRID_CPU_REPACK_Q3", 0) > 0) {
+            const int max_repack = std::max(1, env_switch("WARPGRID_CPU_REPACK_MAX_EXPERTS", 128));
+            q3_repack_cache_.init(static_cast<size_t>(max_repack));
+        }
+        if (env_switch("WARPGRID_PEER_GPU_POOL", 0) > 0) {
+            int primary_dev = 0;
+            cudaGetDevice(&primary_dev);
+            double reserve_gb = 1.0;
+            if (const char* rv = std::getenv("WARPGRID_PEER_GPU_RESERVE_GB")) {
+                double parsed = std::atof(rv);
+                if (parsed >= 0.0) reserve_gb = parsed;
+            }
+            init_peer_gpu_pool(primary_dev, reserve_gb);
+        }
 
         int filled = 0;
         auto load_prewarm_slot = [&](int l, int e, uint32_t seeded_hits) {
@@ -1197,6 +1272,26 @@ public:
             }
         }
 
+        // Pre-populate Tier L1.5 heterogeneous peer-GPU VRAM bank with remaining hot loop-core experts.
+        if (peer_bank_.enabled()) {
+            int peer_cap = peer_bank_.total_slots();
+            int peer_filled = 0;
+            for (int pass = 0; pass < 2 && peer_filled < peer_cap; ++pass) {
+                bool want_loop = (pass == 0);
+                for (int e = 0; e < E_ && peer_filled < peer_cap; ++e) {
+                    for (int l = 0; l < num_layers_ && peer_filled < peer_cap; ++l) {
+                        bool is_loop = (layers_[l].visit_weight > 1);
+                        if (is_loop != want_loop) continue;
+                        if (slot_of_[key_idx(l, e)] >= 0) continue;
+                        pack_expert_blob(l, e, h_stage_[0]);
+                        if (peer_bank_.put_from_host(l, e, h_stage_[0], layers_[l].layout.total_bytes)) {
+                            ++peer_filled;
+                        }
+                    }
+                }
+            }
+        }
+
         if (cpu_max_m_override >= 0) {
             cpu_pcie_threshold_ = cpu_max_m_override + 1;
             auto_cpu_pcie_split_ = false;
@@ -1211,12 +1306,16 @@ public:
         initialized_ = true;
         fprintf(stderr,
                 "[warpgrid-tier] Hybrid MoE active: VRAM pool=%d/%d experts (%.2f GiB, slot=%.2f MiB), "
-                "RAM pool=%d experts (%.2f GiB), CPU threads=%d, CPU->PCIe threshold M>=%d, Tier3-RAM-LRU=%s, RAM-pool=%s, UVA=%s, unified=%s, direct-io=%s\n",
+                "Peer-VRAM=%d experts, RAM pool=%d experts (%.2f GiB), CPU threads=%d, Q3-repack=%s, "
+                "CPU->PCIe threshold M>=%d, Tier3-RAM-LRU=%s, RAM-pool=%s, UVA=%s, unified=%s, direct-io=%s\n",
                 num_vram_slots_, total_experts,
                 ((double)num_vram_slots_ * slot_stride_) / (1024.0 * 1024.0 * 1024.0),
                 (double)slot_stride_ / (1024.0 * 1024.0),
+                peer_bank_.total_slots(),
                 num_ram_slots_, ((double)num_ram_slots_ * slot_stride_) / (1024.0 * 1024.0 * 1024.0),
-                cpu_exec_->num_threads(), cpu_pcie_threshold_,
+                cpu_exec_->num_threads(),
+                q3_repack_cache_.enabled() ? "ON" : "OFF",
+                cpu_pcie_threshold_,
                 bounded_ram_mode_ ? "ON (NVMe-backed)" : "mmap-direct",
                 bounded_ram_mode_ ? (ram_pool_pinned_ ? "pinned" : "pageable-fallback") : "n/a",
                 (enable_uva_zerocopy_ && ram_pool_dev_) ? "ON" : "OFF",
@@ -1287,6 +1386,7 @@ public:
         cal_h2d_ms_ = h2d_ms;
         cal_cpu_m1_ms_ = cpu_m1_ms;
         cal_cpu_m4_ms_ = cpu_m4_ms;
+        layer_repack_pins_.clear();
 
         // Pick crossover: CPU wins whenever cpu_time < h2d_time + pack + gpu_kernel_time (~0.14ms)
         double pcie_m1 = h2d_ms + 0.14;
@@ -1544,6 +1644,27 @@ public:
             int buf = (int)(idx & 1u);
             const auto& a = stream_misses[idx];
 
+            // Tier L1.5 heterogeneous peer-GPU VRAM fastpath (avoids Host RAM / NVMe transfer when resident on peer GPU)
+            if (peer_bank_.enabled() && a.e != promo_expert &&
+                peer_bank_.find_peer_for_expert(layer, a.e) != nullptr) {
+                if (stage_comp_pending_[buf]) {
+                    check_cuda(cudaStreamWaitEvent(copy_stream_, comp_done_ev_[buf], 0), "wait_peer_dcomp");
+                }
+                if (peer_bank_.fetch_expert(layer, a.e, d_stage_[buf], blob_bytes, copy_stream_)) {
+                    check_cuda(cudaEventRecord(copy_done_ev_[buf], copy_stream_), "rec_peer_copy");
+                    check_cuda(cudaStreamWaitEvent(stream, copy_done_ev_[buf], 0), "wait_peer_copy");
+                    launch_gpu_expert_blob(
+                        layer, a.e, d_stage_[buf], d_x, d_exp_tok_idx + a.off, d_exp_gammas + a.off,
+                        a.M, d_act_f32, d_moe_out_fp32,
+                        d_w13_bf16, d_w2_bf16, d_exp_x, d_exp_gu, d_exp_act, d_exp_down,
+                        cublas, stream);
+                    check_cuda(cudaEventRecord(comp_done_ev_[buf], stream), "rec_peer_comp");
+                    stage_comp_pending_[buf] = true;
+                    ++stats_.peer_vram_hits;
+                    return;
+                }
+            }
+
             // Cold M=1 decode misses can execute straight from mapped host memory.
             if (enable_uva_zerocopy_ && ram_pool_dev_ && (a.M == 1 || integrated_memory_) && a.e != promo_expert) {
                 const int ram_slot = ensure_ram_expert(layer, a.e);
@@ -1578,6 +1699,7 @@ public:
                 // Inline promotion copies directly from the Tier-2 pinned slot into VRAM.
                 check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim");
                 if (slots_[promo_victim].layer >= 0) {
+                    spill_evicted_vram_expert_to_peer(slots_[promo_victim].layer, slots_[promo_victim].expert);
                     const uint64_t ev_key = cold_moe_make_key(
                         static_cast<uint32_t>(slots_[promo_victim].layer),
                         static_cast<uint32_t>(slots_[promo_victim].expert));
@@ -1645,6 +1767,28 @@ public:
         //    including in bounded Tier-2 RAM LRU mode (pinning CPU-read RAM slots against stream eviction)!
         bool cpu_async_launched = false;
         std::vector<int> cpu_pinned_slots;
+        struct AsyncCpuBatchGuard {
+            MoeTierManager* self = nullptr;
+            bool* launched = nullptr;
+            std::vector<int>* pinned = nullptr;
+            ~AsyncCpuBatchGuard() {
+                if (!self) return;
+                if (launched && *launched && self->cpu_exec_) {
+                    try { self->cpu_exec_->wait_batch_async(); } catch (...) {}
+                    *launched = false;
+                }
+                if (pinned) {
+                    for (int rs : *pinned) {
+                        if (rs >= 0 && rs < (int)self->ram_slot_cpu_pin_.size()) {
+                            self->ram_slot_cpu_pin_[rs] = 0;
+                            self->ram_victim_sel_.upsert(rs, self->ram_slot_touch_[rs], self->ram_slot_touch_[rs]);
+                        }
+                    }
+                    pinned->clear();
+                }
+                self->layer_repack_pins_.clear();
+            }
+        } async_cpu_guard{this, &cpu_async_launched, &cpu_pinned_slots};
         const bool can_async_mmap = (!bounded_ram_mode_ && layers_[layer].p_w13_a != nullptr);
         const bool can_async_ram = (bounded_ram_mode_ && num_ram_slots_ > (int)(cpu_misses.size() + stream_misses.size() + 2));
         if (!cpu_misses.empty() && (can_async_mmap || can_async_ram) && !stream_misses.empty()) {
@@ -1685,10 +1829,12 @@ public:
         if (!cpu_misses.empty()) {
             if (cpu_async_launched) {
                 cpu_exec_->wait_batch_async();
+                cpu_async_launched = false;
                 for (int rs : cpu_pinned_slots) {
                     ram_slot_cpu_pin_[rs] = 0;
                     ram_victim_sel_.upsert(rs, ram_slot_touch_[rs], ram_slot_touch_[rs]);
                 }
+                cpu_pinned_slots.clear();
             } else {
                 std::memset(cpu_out_ptr, 0, (size_t)T * D_ * sizeof(float));
                 std::vector<uint8_t> fb;
@@ -1699,6 +1845,7 @@ public:
                         cpu_out_ptr, a.M, D_, inter_, gate_cap_, up_cap_);
                 }
             }
+            layer_repack_pins_.clear();
             if (is_mega) {
                 const int slice_cap = std::max(1, max_T_);
                 for (int off = 0; off < T; off += slice_cap) {
@@ -1719,6 +1866,7 @@ public:
         if (promo_victim >= 0 && promo_expert >= 0 && !promoted_inline) {
             check_cuda(cudaStreamWaitEvent(copy_stream_, slots_[promo_victim].done_ev, 0), "wait_victim_cpu");
             if (slots_[promo_victim].layer >= 0) {
+                spill_evicted_vram_expert_to_peer(slots_[promo_victim].layer, slots_[promo_victim].expert);
                 const uint64_t ev_key = cold_moe_make_key(
                     static_cast<uint32_t>(slots_[promo_victim].layer),
                     static_cast<uint32_t>(slots_[promo_victim].expert));

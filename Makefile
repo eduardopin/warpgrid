@@ -6,7 +6,7 @@ _HASH := \#
 _UPDATE_VERSION_STAMP := $(shell printf '$(_HASH)pragma once\n$(_HASH)define WARPGRID_VERSION "%s"\n' "$(WARPGRID_VERSION)" > src/version_stamp.hpp.tmp && (cmp -s src/version_stamp.hpp.tmp src/version_stamp.hpp 2>/dev/null && rm -f src/version_stamp.hpp.tmp || mv src/version_stamp.hpp.tmp src/version_stamp.hpp))
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
 COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/nemochonk/config.hpp src/models/nemochonk/mtp_shortlist.hpp src/models/ergo/hicache.hpp src/models/muse_glimmer/config.hpp src/models/glm_loop/config.hpp src/models/glm_loop/reference.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/metal/gguf_metal.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
-COMMON_HDRS += src/expert_offload.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/reap_profile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp src/fitq_format.hpp src/fitq2_format.hpp src/fitq2_loader.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/dflash2/config.hpp src/dspark_sampled_chain.hpp src/elastic_decode.hpp src/warplink_ws.hpp src/pp_comm.hpp src/pp_wan_scheduler.hpp src/ha_proxy.hpp src/dsml_stream.hpp
+COMMON_HDRS += src/expert_offload.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/reap_profile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp src/fitq_format.hpp src/fitq2_format.hpp src/fitq2_loader.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/dflash2/config.hpp src/dspark_sampled_chain.hpp src/elastic_decode.hpp src/warplink_ws.hpp src/pp_comm.hpp src/pp_wan_scheduler.hpp src/ha_proxy.hpp src/dsml_stream.hpp src/anthropic_compat.hpp src/peer_gpu_pool.hpp src/jinja_template.hpp src/model_manifest.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++
@@ -216,13 +216,24 @@ NVCC ?= /usr/local/cuda/bin/nvcc
 ARCH ?= sm_121a
 CUDA_ARCH ?= $(ARCH)
 ARCH_NUM := $(patsubst sm_%,%,$(CUDA_ARCH))
+# Multi-arch CUDA fatbin toggle: `make MULTI_ARCH=1` compiles one portable binary across
+# Ampere (sm_86), Ada (sm_89), Hopper (sm_90a), and Blackwell (sm_120a/sm_121a) + PTX fallback.
+MULTI_ARCH ?= 0
+CUDA_ARCHS ?= sm_86 sm_89 sm_90a sm_120a sm_121a
+ifeq ($(MULTI_ARCH),1)
+GENCODE := $(foreach a,$(CUDA_ARCHS),-gencode arch=compute_$(patsubst sm_%,%,$(a)),code=sm_$(patsubst sm_%,%,$(a))) -gencode arch=compute_86,code=compute_86
+else
 GENCODE := -gencode arch=compute_$(ARCH_NUM),code=sm_$(ARCH_NUM)
+endif
 HAS_AVX512 := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx512f /proc/cpuinfo 2>/dev/null && grep -qw avx512dq /proc/cpuinfo 2>/dev/null && echo 1 || echo 0),0)
 HAS_AVX512_VNNI := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0),0)
+HAS_AVX_VNNI := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && echo 1 || echo 0),0)
 HOST_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX512_VNNI)),-mavx512vnni,)
 NVCC_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX512_VNNI)),-Xcompiler -mavx512vnni,)
-HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-mavx512f -mavx512dq -mavx512bw -mavx512vl $(HOST_VNNI_FLAG) -mfma -mf16c,-mavx2 -mfma -mf16c),$(if $(filter aarch64,$(UNAME_M)),$(ARM_HOST_SIMD),))
-NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-Xcompiler -mavx512f -Xcompiler -mavx512dq -Xcompiler -mavx512bw -Xcompiler -mavx512vl $(NVCC_VNNI_FLAG) -Xcompiler -mfma -Xcompiler -mf16c,-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c),$(if $(filter aarch64,$(UNAME_M)),$(addprefix -Xcompiler ,$(ARM_HOST_SIMD)),))
+HOST_AVX_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX_VNNI)),-mavxvnni,)
+NVCC_AVX_VNNI_FLAG := $(if $(filter 1,$(HAS_AVX_VNNI)),-Xcompiler -mavxvnni,)
+HOST_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-mavx512f -mavx512dq -mavx512bw -mavx512vl $(HOST_VNNI_FLAG) -mfma -mf16c,-mavx2 $(HOST_AVX_VNNI_FLAG) -mfma -mf16c),$(if $(filter aarch64,$(UNAME_M)),$(ARM_HOST_SIMD),))
+NVCC_SIMD_FLAGS ?= $(if $(filter x86_64,$(UNAME_M)),$(if $(filter 1,$(HAS_AVX512)),-Xcompiler -mavx512f -Xcompiler -mavx512dq -Xcompiler -mavx512bw -Xcompiler -mavx512vl $(NVCC_VNNI_FLAG) -Xcompiler -mfma -Xcompiler -mf16c,-Xcompiler -mavx2 $(NVCC_AVX_VNNI_FLAG) -Xcompiler -mfma -Xcompiler -mf16c),$(if $(filter aarch64,$(UNAME_M)),$(addprefix -Xcompiler ,$(ARM_HOST_SIMD)),))
 HAS_LIBURING := $(shell printf '#include <liburing.h>\nint main(){return 0;}\n' | g++ -x c++ - -luring -o /dev/null 2>/dev/null && echo 1 || echo 0)
 URING_CXXFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-DWARPGRID_USE_IO_URING,)
 URING_LDFLAGS := $(if $(filter 1,$(HAS_LIBURING)),-luring,)
@@ -395,7 +406,8 @@ NOCUDA_ARM_SIMD := $(shell \
 		echo "$$f"; \
 	fi)
 NOCUDA_RISCV_SIMD := $(shell if grep -Eq '^isa[[:space:]]*:.*(_v|rv64[a-z]*v)' /proc/cpuinfo 2>/dev/null; then echo -march=rv64gcv; else echo -march=rv64gc; fi)
-NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),$(if $(filter riscv64,$(NOCUDA_UNAME_M)),$(NOCUDA_RISCV_SIMD),)))
+NOCUDA_AVX_VNNI := $(if $(filter Linux,$(UNAME_S)),$(shell grep -qw avx_vnni /proc/cpuinfo 2>/dev/null && echo -mavxvnni),)
+NOCUDA_SIMD_FLAGS ?= $(if $(filter x86_64 amd64,$(NOCUDA_UNAME_M)),-mavx2 $(NOCUDA_AVX_VNNI) -mfma -mf16c,$(if $(filter aarch64 arm64,$(NOCUDA_UNAME_M)),$(NOCUDA_ARM_SIMD),$(if $(filter riscv64,$(NOCUDA_UNAME_M)),$(NOCUDA_RISCV_SIMD),)))
 NOCUDA_STRIP := $(if $(filter Darwin,$(UNAME_S)),,-s)
 NOCUDA_CXXFLAGS := -O3 -std=c++20 -Isrc -pthread -Wall -Wno-unused-function -DWARPGRID_NO_CUDA $(NOCUDA_SIMD_FLAGS)
 NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)),1,0)
@@ -410,7 +422,7 @@ ifneq ($(findstring -mavx2,$(VULKAN_CXXFLAGS)),)
 VULKAN_CXXFLAGS += -Wa,-muse-unaligned-vector-move
 endif
 endif
-NOCUDA_HDRS := src/auth.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/fitq_format.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
+NOCUDA_HDRS := src/auth.hpp src/anthropic_compat.hpp src/auto_optimize.hpp src/cold_moe_cache.hpp src/expert_pool.hpp src/cluster_discovery.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/jinja_template.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/mobile_memory_policy.hpp src/model_manifest.hpp src/peer_gpu_pool.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/sampling.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/tokenizer.hpp src/unicode_tables.hpp src/deepseek_unicode_tables.hpp src/server.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/fitq_format.hpp src/fitq_loader.hpp src/models/qwen4/fitq_weights.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp
 NOCUDA_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 # make NO_CUDA=1 VULKAN=1: same binary + `--vulkan` GGUF projection offload (pure C++20 SPIR-V, links only
 # the Vulkan loader; still no CUDA / cuBLAS). Without VULKAN=1 the build has zero Vulkan dependency.
@@ -427,6 +439,10 @@ $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 test-nocuda: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc tests/test_fitq.inc tests/test_glm_loop.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/android/litert_npu_plugin.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
+
+test-council: tests/test_council_evolution.cpp $(NOCUDA_HDRS) src/cpu_moe.hpp
+	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_council_evolution.cpp -o tests/test_council_evolution $(NOCUDA_LDLIBS)
+	./tests/test_council_evolution
 
 clean-nocuda:
 	rm -f $(NOCUDA_TARGET)
