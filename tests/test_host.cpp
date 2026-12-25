@@ -18263,6 +18263,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash_batch.inc"
 #include "test_api_runtime_parity.inc"
 #include "test_cpu_moe_repack_peergpu.inc"
+#include "test_jinja_warpfile.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18395,6 +18396,8 @@ run_test("api_parity_live_http", test_api_parity_live_http);
 run_test("device_route_profiles", test_device_route_profiles);
     run_test("q3_repack_cache_and_parity", test_q3_repack_cache_and_parity);
     run_test("peer_gpu_expert_bank", test_peer_gpu_expert_bank);
+run_test("jinja_templates_and_fallback", test_jinja_templates_and_fallback);
+    run_test("warpfile_manifest_and_path_guard", test_warpfile_manifest_and_path_guard);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);
