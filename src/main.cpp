@@ -1518,6 +1518,14 @@ ExpertPoolGuard<ModelT> attach_expert_peers(
 }
 #endif
 
+inline void set_process_env_portable(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         std::string cmd = argv[1];
@@ -1657,6 +1665,8 @@ int main(int argc, char** argv) {
     ink::LoopAction loop_action = ink::LoopAction::Stop;
     bool loop_nudge = false;
     int loop_tool_threshold = 3;
+    [[maybe_unused]] bool adaptive_spec = (std::getenv("WARPGRID_ADAPTIVE_SPEC") != nullptr &&
+                                           std::atoi(std::getenv("WARPGRID_ADAPTIVE_SPEC")) != 0);
     bool dashboard = false;
     std::string dashboard_cors_origin;
     int moe_group_thresh = 64;
@@ -1803,6 +1813,10 @@ int main(int argc, char** argv) {
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-loop-stop" || a == "--no-loop-guard") loop_stop = false;
         else if (a == "--loop-nudge") loop_nudge = true;
+        else if (a == "--adaptive-spec") {
+            adaptive_spec = true;
+            set_process_env_portable("WARPGRID_ADAPTIVE_SPEC", "1");
+        }
         else if (a == "--loop-tool-threshold" && i + 1 < argc) loop_tool_threshold = std::max(2, std::stoi(argv[++i]));
         else if (a == "--loop-action" && i + 1 < argc) {
             if (!ink::parse_loop_action(argv[++i], loop_action)) {
@@ -2359,6 +2373,7 @@ int main(int argc, char** argv) {
                     "  --plugin <lib>         Load C99 Accelerator / NPU plugin (.so / .dll) via WarpGrid Plugin ABI v1\n"
                     "  --plugin-config <str>  Optional configuration string passed to --plugin init()\n"
                     "  --version, -V          Print warpgrid version and exit\n"
+                    "  --adaptive-spec        Enable cost-aware SpecCostGovernor (tok/ms adaptive bypass/probe)\n"
                     "\nDaemon lifecycle subcommands:\n"
                     "  %s start   --model <dir> [--instance NAME] [--port N] [--start-timeout-ms MS] [server options...]\n"
                     "  %s stop    [--instance NAME]\n"

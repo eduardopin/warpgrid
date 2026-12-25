@@ -32,6 +32,210 @@ struct SamplingParams {
     float dry_base = kDefaultDryBase;
     int dry_allowed_length = kDefaultDryAllowedLength;
     int dry_penalty_last_n = kDefaultDryPenaltyLastN;
+    // OpenAI sampling & logprobs parity
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+    bool return_logprobs = false;
+    int top_logprobs = 0;
+
+    bool has_penalties_or_bias() const {
+        return frequency_penalty != 0.0f || presence_penalty != 0.0f ||
+               repetition_penalty != 1.0f || !logit_bias.empty();
+    }
+};
+
+struct TokenLogprobEntry {
+    int32_t token_id = 0;
+    float logprob = 0.0f;
+    std::vector<std::pair<int32_t, float>> top; // (token_id, logprob) sorted descending
+};
+
+// Lightweight per-request OpenAI frequency/presence/repetition penalty & logit_bias tracker.
+// Zero cost on the hot path when active() is false.
+class PenaltyTracker {
+    std::unordered_map<int32_t, int> counts_;
+
+public:
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    std::vector<std::pair<int32_t, float>> logit_bias;
+
+    bool active() const {
+        return frequency_penalty != 0.0f || presence_penalty != 0.0f ||
+               repetition_penalty != 1.0f || !logit_bias.empty();
+    }
+
+    void reset() { counts_.clear(); }
+
+    void on_token(int32_t tok) {
+        if (frequency_penalty == 0.0f && presence_penalty == 0.0f && repetition_penalty == 1.0f) return;
+        if (tok >= 0) ++counts_[tok];
+    }
+
+    void apply_logits(float* logits, int vocab_size) const {
+        if (!logits || vocab_size <= 0 || !active()) return;
+        for (const auto& kv : logit_bias) {
+            if (kv.first >= 0 && kv.first < vocab_size) {
+                logits[kv.first] += kv.second;
+            }
+        }
+        if (counts_.empty()) return;
+        const bool use_fp = (frequency_penalty != 0.0f);
+        const bool use_pp = (presence_penalty != 0.0f);
+        const bool use_rp = (repetition_penalty != 1.0f && repetition_penalty > 0.0f);
+        for (const auto& kv : counts_) {
+            const int32_t tid = kv.first;
+            if (tid < 0 || tid >= vocab_size) continue;
+            float v = logits[tid];
+            if (use_rp) {
+                v = (v > 0.0f) ? (v / repetition_penalty) : (v * repetition_penalty);
+            }
+            if (use_fp) v -= frequency_penalty * static_cast<float>(kv.second);
+            if (use_pp) v -= presence_penalty;
+            logits[tid] = v;
+        }
+    }
+};
+
+// Exact FP64 log-softmax token logprob + top_n alternatives (for OpenAI `logprobs` / `top_logprobs`).
+inline TokenLogprobEntry compute_token_logprob(const float* logits,
+                                               int vocab_size,
+                                               int32_t chosen_id,
+                                               int top_n = 0,
+                                               float softcap = 0.0f) {
+    TokenLogprobEntry entry;
+    entry.token_id = chosen_id;
+    if (!logits || vocab_size <= 0 || chosen_id < 0 || chosen_id >= vocab_size) return entry;
+
+    auto eff = [&](int idx) -> double {
+        double v = static_cast<double>(logits[idx]);
+        if (!std::isfinite(v)) return v; // preserve -inf from grammar masks without softcap distortion
+        if (softcap > 0.0f) v = static_cast<double>(softcap) * std::tanh(v / static_cast<double>(softcap));
+        return v;
+    };
+
+    double max_v = -1e300;
+    for (int i = 0; i < vocab_size; ++i) {
+        double v = eff(i);
+        if (std::isfinite(v) && v > max_v) max_v = v;
+    }
+    if (!std::isfinite(max_v)) return entry;
+
+    double sum_exp = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        double v = eff(i);
+        if (std::isfinite(v)) sum_exp += std::exp(v - max_v);
+    }
+    const double lse = max_v + std::log(std::max(1e-300, sum_exp));
+    entry.logprob = static_cast<float>(eff(chosen_id) - lse);
+
+    const int k = std::clamp(top_n, 0, std::min(20, vocab_size));
+    if (k > 0) {
+        std::vector<std::pair<double, int32_t>> best;
+        best.reserve(static_cast<size_t>(k) + 1);
+        for (int i = 0; i < vocab_size; ++i) {
+            double v = eff(i);
+            if (!std::isfinite(v)) continue;
+            if ((int)best.size() < k) {
+                best.push_back({v, i});
+                if ((int)best.size() == k) {
+                    std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                }
+            } else if (v > best.back().first) {
+                best.back() = {v, i};
+                std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                });
+            }
+        }
+        if ((int)best.size() < k) {
+            std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+        }
+        entry.top.reserve(best.size());
+        for (const auto& kv : best) {
+            entry.top.push_back({kv.second, static_cast<float>(kv.first - lse)});
+        }
+    }
+    return entry;
+}
+
+// Cost-aware adaptive speculative decoding governor (maximizes net emitted tokens/ms).
+// Tracks EMA throughput of speculative steps vs no-spec baseline steps. If verify overhead
+// causes net tok/ms to drop below baseline (e.g. fast-FP8 prose where verify cost > savings),
+// automatically throttles draft_k or bypasses speculation with periodic probes to re-enable.
+struct SpecCostGovernor {
+    double spec_tok_per_ms_ema = 0.0;
+    double base_tok_per_ms_ema = 0.0;
+    double mean_accepted_ema = 2.0;
+    int spec_samples = 0;
+    int base_samples = 0;
+    int bypassed_steps = 0;
+    int probe_interval = 16;
+    double alpha = 0.25;
+    double min_speedup_ratio = 1.02;
+    bool bypassed = false;
+
+    void reset() {
+        spec_tok_per_ms_ema = 0.0;
+        base_tok_per_ms_ema = 0.0;
+        mean_accepted_ema = 2.0;
+        spec_samples = 0;
+        base_samples = 0;
+        bypassed_steps = 0;
+        bypassed = false;
+    }
+
+    void observe_baseline(double step_ms) {
+        if (step_ms <= 0.0) return;
+        const double tpm = 1.0 / step_ms;
+        base_tok_per_ms_ema = (base_samples == 0) ? tpm : (alpha * tpm + (1.0 - alpha) * base_tok_per_ms_ema);
+        ++base_samples;
+        if (bypassed) {
+            ++bypassed_steps;
+            if (bypassed_steps >= probe_interval) {
+                bypassed = false;
+                bypassed_steps = 0;
+            }
+        }
+    }
+
+    void observe_spec(int emitted_tokens, double step_ms) {
+        if (step_ms <= 0.0 || emitted_tokens < 1) return;
+        const double tpm = static_cast<double>(emitted_tokens) / step_ms;
+        spec_tok_per_ms_ema = (spec_samples == 0) ? tpm : (alpha * tpm + (1.0 - alpha) * spec_tok_per_ms_ema);
+        mean_accepted_ema = (spec_samples == 0)
+                                ? static_cast<double>(emitted_tokens - 1)
+                                : (alpha * static_cast<double>(emitted_tokens - 1) + (1.0 - alpha) * mean_accepted_ema);
+        ++spec_samples;
+        if (base_samples >= 2 && spec_samples >= 3) {
+            if (spec_tok_per_ms_ema < base_tok_per_ms_ema * min_speedup_ratio) {
+                bypassed = true;
+                bypassed_steps = 0;
+            }
+        }
+    }
+
+    // Recommend draft_k for the next step (0 = temporarily bypass speculation and measure baseline).
+    int recommend_k(int max_k) const {
+        if (max_k <= 0) return 0;
+        // Cold calibration: take 2 baseline readings after first 2 spec steps so we have real tok/ms ground truth
+        if (spec_samples >= 2 && base_samples < 2) return 0;
+        if (bypassed) return 0;
+        if (spec_samples >= 3 && mean_accepted_ema < 0.75) {
+            return std::min(max_k, 2);
+        }
+        if (spec_samples >= 3 && mean_accepted_ema < 1.5) {
+            return std::min(max_k, 4);
+        }
+        return max_k;
+    }
 };
 
 inline bool is_dry_sequence_breaker_piece(const std::string& piece) {
@@ -838,6 +1042,35 @@ inline SamplingParams parse_sampling_params(
     }
     if (req.contains("dry_penalty_last_n") && req["dry_penalty_last_n"].is_number()) {
         p.dry_penalty_last_n = std::min(8192, std::max(0, req["dry_penalty_last_n"].as_int(p.dry_penalty_last_n)));
+    }
+    if (req.contains("frequency_penalty") && req["frequency_penalty"].is_number()) {
+        p.frequency_penalty = clamp_finite_float(req["frequency_penalty"].as_double(0.0), -2.0f, 2.0f, 0.0f);
+    }
+    if (req.contains("presence_penalty") && req["presence_penalty"].is_number()) {
+        p.presence_penalty = clamp_finite_float(req["presence_penalty"].as_double(0.0), -2.0f, 2.0f, 0.0f);
+    }
+    if (req.contains("repetition_penalty") && req["repetition_penalty"].is_number()) {
+        p.repetition_penalty = clamp_finite_float(req["repetition_penalty"].as_double(1.0), 0.1f, 10.0f, 1.0f);
+    }
+    if (req.contains("logit_bias") && req["logit_bias"].is_object()) {
+        for (const auto& kv : req["logit_bias"].obj) {
+            if (!kv.second.is_number()) continue;
+            try {
+                size_t pos = 0;
+                long long tid = std::stoll(kv.first, &pos);
+                if (pos == kv.first.size() && tid >= 0 && tid <= 20000000LL) {
+                    float bias = clamp_finite_float(kv.second.as_double(0.0), -100.0f, 100.0f, 0.0f);
+                    if (bias != 0.0f) p.logit_bias.push_back({static_cast<int32_t>(tid), bias});
+                }
+            } catch (...) {}
+        }
+    }
+    if (req.contains("logprobs") && req["logprobs"].type == json::Value::Bool) {
+        p.return_logprobs = req["logprobs"].as_bool(false);
+    }
+    if (req.contains("top_logprobs") && req["top_logprobs"].is_number()) {
+        p.top_logprobs = std::clamp(req["top_logprobs"].as_int(0), 0, 20);
+        if (p.top_logprobs > 0) p.return_logprobs = true;
     }
     // Greedy decoding (temperature == 0.0) must remain exact argmax unless the
     // caller explicitly opted into DRY on this request.

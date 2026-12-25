@@ -18261,6 +18261,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_hy4_flash.inc"
 #include "test_hy4_flash_dfly.inc"
 #include "test_hy4_flash_batch.inc"
+#include "test_api_runtime_parity.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -18379,7 +18380,7 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_dfly_mla_reuse_and_sparse_indices", test_hy4_flash_dfly_mla_reuse_and_sparse_indices);
     run_test("hy4_flash_dfly_logit_correction_and_confidence", test_hy4_flash_dfly_logit_correction_and_confidence);
     run_test("hy4_flash_dfly_speculative_verify_and_rollback", test_hy4_flash_dfly_speculative_verify_and_rollback);
-    run_test("hy4_flash_batch_row_plan_maps_each_row_to_its_slot", test_hy4_flash_batch_row_plan_maps_each_row_to_its_slot);
+run_test("hy4_flash_batch_row_plan_maps_each_row_to_its_slot", test_hy4_flash_batch_row_plan_maps_each_row_to_its_slot);
     run_test("hy4_flash_batch_row_plan_rejects_aliased_and_out_of_range_rows", test_hy4_flash_batch_row_plan_rejects_aliased_and_out_of_range_rows);
     run_test("hy4_flash_batch_partition_respects_row_budget", test_hy4_flash_batch_partition_respects_row_budget);
     run_test("hy4_flash_batch_tp_wire_round_trip", test_hy4_flash_batch_tp_wire_round_trip);
@@ -18387,6 +18388,9 @@ int main(int argc, char** argv) {
     run_test("hy4_flash_batch_accepted_prefix", test_hy4_flash_batch_accepted_prefix);
     run_test("hy4_flash_batch_packed_draft_k_fits_one_pass", test_hy4_flash_batch_packed_draft_k_fits_one_pass);
     run_test("hy4_flash_batch_server_drafts_all_slots_in_one_call", test_hy4_flash_batch_server_drafts_all_slots_in_one_call);
+run_test("api_parity_live_http", test_api_parity_live_http);
+    run_test("spec_governor_and_hicache_partial_ssd", test_spec_governor_and_hicache_partial_ssd);
+    run_test("deepseek_server_api_parity", test_deepseek_server_api_parity);
     run_test("test_config_inkling2_parse", test_config_inkling2_parse);
     run_test("test_safetensors_portable_read_into_and_errors", test_safetensors_portable_read_into_and_errors);
     run_test("test_tokenizer_render_chat_and_tools", test_tokenizer_render_chat_and_tools);

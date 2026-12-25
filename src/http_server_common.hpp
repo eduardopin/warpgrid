@@ -1,5 +1,6 @@
 #pragma once
 #include "win32_compat.hpp"
+#include "anthropic_compat.hpp"
 #include "auth.hpp"
 #include "dashboard_html.hpp"
 #include "expert_pool.hpp"
@@ -600,14 +601,18 @@ public:
     static bool send_sse_done(socket_t fd, const std::string& served_name,
                               const std::string& finish_reason,
                               int prompt_len, int completion_tokens, int cached_tokens,
-                              const std::string& extra_json_fields = "") {
+                              const std::string& extra_json_fields = "",
+                              bool include_usage = true) {
         std::string end_chunk = "{\"id\":\"chatcmpl-warpgrid\",\"object\":\"chat.completion.chunk\",\"model\":"
             + json::escape_str(served_name) + ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":"
-            + json::escape_str(finish_reason) + "}],\"usage\":{\"prompt_tokens\":"
-            + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
-            + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
-            + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}"
-            + extra_json_fields + "}";
+            + json::escape_str(finish_reason) + "}]";
+        if (include_usage) {
+            end_chunk += ",\"usage\":{\"prompt_tokens\":"
+                + std::to_string(prompt_len) + ",\"completion_tokens\":" + std::to_string(completion_tokens)
+                + ",\"total_tokens\":" + std::to_string(prompt_len + completion_tokens)
+                + ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cached_tokens) + "}}";
+        }
+        end_chunk += extra_json_fields + "}";
         return send_all(fd, "data: " + end_chunk + "\n\ndata: [DONE]\n\n");
     }
 
@@ -860,14 +865,24 @@ protected:
                                    const std::atomic<bool>& stop_worker,
                                    socket_t fd,
                                    bool stream,
-                                   const ReqPtr& st) {
+                                   const ReqPtr& st,
+                                   bool anthropic_mode = false) {
         {
             std::lock_guard<std::mutex> lk(sched_mu);
             if (!is_healthy() || stop_worker.load(std::memory_order_acquire)) {
                 metrics_.on_request_error();
                 std::string reason = !is_healthy() ? unhealthy_reason() : "server shutting down";
                 const char* code = !is_healthy() ? "worker_unhealthy" : "service_unavailable";
-                send_client_error(fd, stream, reason, 503, "server_error", code);
+                if (anthropic_mode) {
+                    std::string body = format_anthropic_error_json("overloaded_error", reason);
+                    if (stream) {
+                        send_all(fd, "event: error\ndata: " + body + "\n\n");
+                    } else {
+                        send_json(fd, 503, body);
+                    }
+                } else {
+                    send_client_error(fd, stream, reason, 503, "server_error", code);
+                }
                 return false;
             }
             metrics_.on_enqueue();
@@ -940,7 +955,7 @@ protected:
         if (dashboard_cors_origin_.find_first_of("\r\n") != std::string::npos) return "";
         return "Access-Control-Allow-Origin: " + dashboard_cors_origin_ + "\r\n"
                "Vary: Origin\r\n"
-               "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+               "Access-Control-Allow-Headers: Authorization, X-API-Key, Content-Type\r\n"
                "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
     }
 
@@ -1116,7 +1131,8 @@ protected:
 
         const std::string cors = dashboard_cors_headers();
         if (dashboard_enabled_ && !dashboard_cors_origin_.empty() && method == "OPTIONS" &&
-            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models")) {
+            (path == "/status" || path == "/metrics" || path == "/health" || path == "/v1/models" ||
+             path == "/props")) {
             send_text(fd, 204, "text/plain", "", cors);
         } else if (dashboard_enabled_ && method == "GET" && (path == "/dashboard" || path == "/")) {
             send_text(fd, 200, "text/html; charset=utf-8", kDashboardHtml);
@@ -1128,6 +1144,8 @@ protected:
             }
         } else if (method == "GET" && path == "/status") {
             send_json(fd, 200, metrics_.format_status_json(), cors);
+        } else if (method == "GET" && path == "/props") {
+            handle_props(fd, cors);
         } else if (method == "GET" && path == "/metrics") {
             send_text(fd, 200, "text/plain; version=0.0.4; charset=utf-8", metrics_.format_prometheus(), cors);
         } else if (method == "GET" && path == "/reap_profile") {
@@ -1152,12 +1170,77 @@ protected:
                     send_json(fd, 400, std::string("{\"error\":") + json::escape_str(e.what()) + "}");
                 }
             }
+        } else if (method == "POST" && path == "/v1/messages") {
+            if (!is_healthy()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_anthropic_error_json("overloaded_error", unhealthy_reason()),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_anthropic_messages(fd, req);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400, format_anthropic_error_json("invalid_request_error", e.what()), cors);
+                }
+            }
+        } else if (method == "POST" && path == "/v1/completions") {
+            if (!is_healthy()) {
+                metrics_.on_request_error();
+                send_json(fd, 503,
+                          format_openai_error_json(unhealthy_reason(), "server_error", "worker_unhealthy"),
+                          cors);
+            } else {
+                try {
+                    auto req = json::parse(body);
+                    handle_completions(fd, req);
+                } catch (const std::exception& e) {
+                    metrics_.on_request_error();
+                    send_json(fd, 400, format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"), cors);
+                }
+            }
+        } else if (method == "POST" && path == "/tokenize") {
+            try {
+                auto req = json::parse(body);
+                handle_tokenize(fd, req, cors);
+            } catch (const std::exception& e) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"), cors);
+            }
+        } else if (method == "POST" && path == "/detokenize") {
+            try {
+                auto req = json::parse(body);
+                handle_detokenize(fd, req, cors);
+            } catch (const std::exception& e) {
+                metrics_.on_request_error();
+                send_json(fd, 400, format_openai_error_json(e.what(), "invalid_request_error", "invalid_json"), cors);
+            }
         } else {
             send_json(fd, 404, "{\"error\":\"not found\"}");
         }
     }
 
     virtual void handle_chat(socket_t fd, const json::Value& req) = 0;
+    virtual void handle_anthropic_messages(socket_t fd, const json::Value& req) {
+        (void)req;
+        send_json(fd, 501, format_anthropic_error_json("api_error", "/v1/messages not implemented on this server"));
+    }
+    virtual void handle_completions(socket_t fd, const json::Value& req) {
+        (void)req;
+        send_json(fd, 501, format_openai_error_json("/v1/completions not implemented on this server", "server_error", "not_implemented"));
+    }
+    virtual void handle_tokenize(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 501, format_openai_error_json("/tokenize not implemented on this server", "server_error", "not_implemented"), cors);
+    }
+    virtual void handle_detokenize(socket_t fd, const json::Value& req, const std::string& cors) {
+        (void)req;
+        send_json(fd, 501, format_openai_error_json("/detokenize not implemented on this server", "server_error", "not_implemented"), cors);
+    }
+    virtual void handle_props(socket_t fd, const std::string& cors) {
+        send_json(fd, 200, metrics_.format_status_json(), cors);
+    }
     virtual void handle_reap_profile(socket_t fd, bool reset, const std::string& cors) {
         (void)reset;
         send_json(fd, 404, "{\"error\":\"reap profiling not enabled\"}", cors);
@@ -1352,16 +1435,24 @@ public:
 };
 
 // Shared UTF-8-safe incremental SSE delta writer + keepalive tracker.
+// Supports both OpenAI chat.completion.chunk SSE and native Anthropic /v1/messages SSE.
 struct SseDeltaEmitter {
     socket_t fd;
     const std::string& served_name;
     bool stream;
     int keepalive_interval_ms = kSseKeepaliveIntervalMs;
+    AnthropicSseWriter* anthropic = nullptr;
     std::chrono::steady_clock::time_point last_write = std::chrono::steady_clock::now();
 
     bool send_delta(const std::string& field, const std::string& text) {
         if (!stream || text.empty()) return true;
         last_write = std::chrono::steady_clock::now();
+        if (anthropic) {
+            if (field == "reasoning" || field == "reasoning_content") {
+                return anthropic->send_thinking_delta(text);
+            }
+            return anthropic->send_text_delta(text);
+        }
         return HttpServerBase::send_sse_delta(fd, served_name, field, text);
     }
 
@@ -1386,6 +1477,9 @@ struct SseDeltaEmitter {
     bool send_tool_call(const json::Value& tc, size_t index) {
         if (!stream) return true;
         last_write = std::chrono::steady_clock::now();
+        if (anthropic) {
+            return anthropic->send_tool_use_block(tc);
+        }
         return HttpServerBase::send_sse_tool_call(fd, served_name, tc, index);
     }
 
@@ -1451,6 +1545,7 @@ inline bool parse_stop_sequences(const json::Value& req,
 class StopSequenceMatcher {
     std::vector<std::string> stops_;
     std::string pending_;
+    std::string matched_seq_;
     bool matched_ = false;
 
 public:
@@ -1463,6 +1558,7 @@ public:
 
     bool active() const { return !stops_.empty(); }
     bool matched() const { return matched_; }
+    const std::string& matched_sequence() const { return matched_seq_; }
 
     struct StepResult {
         std::string emit;
@@ -1477,16 +1573,19 @@ public:
         pending_.append(piece.data(), piece.size());
 
         size_t best_pos = std::string::npos;
+        const std::string* best_seq = nullptr;
         for (const auto& s : stops_) {
             size_t pos = pending_.find(s);
             if (pos != std::string::npos && pos < best_pos) {
                 best_pos = pos;
+                best_seq = &s;
             }
         }
         if (best_pos != std::string::npos) {
             std::string out = pending_.substr(0, best_pos);
             pending_.clear();
             matched_ = true;
+            if (best_seq) matched_seq_ = *best_seq;
             return {std::move(out), true};
         }
 
