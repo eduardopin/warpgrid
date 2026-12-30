@@ -1,0 +1,81 @@
+{
+  "schema_version": "hydra50-pinned-models-v1",
+  "warpgrid_branch": "feat/deepseek-live-experts-3tier-cpu-exl3",
+  "warpgrid_base_upstream": "6e2380d",
+  "safety_invariants": {
+    "never_delete_existing_host_files": true,
+    "never_modify_existing_repos_or_binaries": true,
+    "never_kill_running_gpu_processes": true,
+    "do_not_download_large_models_without_operator_approval": true,
+    "work_only_inside_tmp_hydra50": true
+  },
+  "pinned_models": [
+    {
+      "priority": 1,
+      "role": "primary_target_deepseek_exl3",
+      "hf_repo": "cglab-org/DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw",
+      "dir_patterns": [
+        "DeepSeek-V4.1-Flash-1214-EXL3-3.07bpw",
+        "DeepSeek-V4.1-Flash-1214*"
+      ],
+      "format": "EXL3-3.07bpw",
+      "expected_arch": {
+        "num_hidden_layers": 40,
+        "n_routed_experts": 384,
+        "num_experts_per_tok": 6,
+        "hidden_size": 5120,
+        "moe_intermediate_size": 2304
+      },
+      "bench_args": "--bench --bench-prefill 256 --bench-tokens 64",
+      "profile_export_goal": "Extract cumulative hit-rate curve at 6% (23/384), 10% (38/384), 15% (58/384), and 40% (154/384) VRAM"
+    },
+    {
+      "priority": 2,
+      "role": "secondary_target_deepseek_1017_exl3",
+      "hf_repo": "cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw",
+      "dir_patterns": [
+        "DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw",
+        "DeepSeek-V4.1-Flash-1017*"
+      ],
+      "format": "EXL3-3.07bpw",
+      "expected_arch": {
+        "num_hidden_layers": 40,
+        "n_routed_experts": 384,
+        "num_experts_per_tok": 6
+      },
+      "bench_args": "--bench --bench-prefill 256 --bench-tokens 64",
+      "profile_export_goal": "Fallback DeepSeek EXL3 real routing profile if 1214 is not on disk"
+    },
+    {
+      "priority": 3,
+      "role": "strix_halo_exl3_cold_moe_reference",
+      "hf_repo": "Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw",
+      "alt_hf_repos": [
+        "cglab-org/NemoChonk-Flash-422B-Warp-EXL3-1.99bpw"
+      ],
+      "dir_patterns": [
+        "NemoChonk-Flash-422B*EXL3*",
+        "NemoChonk-Flash-422B*"
+      ],
+      "format": "EXL3-1.99bpw / EXL3-3.0bpw",
+      "bench_args": "--bench --bench-prefill 256 --bench-tokens 64",
+      "profile_export_goal": "Validate real ROCm gfx1151 Cold-MoE EXL3 BEFORE vs AFTER and expert hit locality"
+    },
+    {
+      "priority": 4,
+      "role": "strix_halo_fast_rocm_sanity_baseline",
+      "hf_repo": "Qwen/Qwen4-35B-A3B-FP8",
+      "alt_hf_repos": [
+        "Qwen4-35B-A3B-NVFP4",
+        "cglab-org/Hy4.1-flash-FITQ2-3.05bpw"
+      ],
+      "dir_patterns": [
+        "Qwen4-35B-A3B*",
+        "Hy4.1-flash-FITQ2*"
+      ],
+      "format": "FP8 / NVFP4 / FITQ2-3.05bpw",
+      "bench_args": "--bench --bench-prefill 256 --bench-tokens 64",
+      "profile_export_goal": "Fast BEFORE vs AFTER ROCm sanity regression check on Strix Halo"
+    }
+  ]
+}

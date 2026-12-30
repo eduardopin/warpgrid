@@ -39,7 +39,26 @@ def main() -> int:
     if pt.get("failed", -1) != 0 or pt.get("passed", 0) < 14:
         errors.append(f"parity gate failed: passed={pt.get('passed')} failed={pt.get('failed')}")
 
-    # 4. Physical sanity & 50 tok/s envelope verdict
+    # 4. BEFORE vs AFTER baseline model regression check (when both ran)
+    mb = data.get("model_bench_before", {})
+    ma = data.get("model_bench_after", {})
+    before_after_note = "not_run"
+    if mb.get("status") == "ran" and ma.get("status") == "ran":
+        tb = mb.get("decode_tok_s") or 0.0
+        ta = ma.get("decode_tok_s") or 0.0
+        if tb > 0 and ta < tb * 0.95:
+            errors.append(f"BEFORE/AFTER regression: before={tb:.2f} tok/s vs after={ta:.2f} tok/s")
+        if mb.get("prefill_argmax") is not None and ma.get("prefill_argmax") is not None:
+            if mb["prefill_argmax"] != ma["prefill_argmax"]:
+                errors.append(f"BEFORE/AFTER argmax drift: {mb['prefill_argmax']} != {ma['prefill_argmax']}")
+        before_after_note = (
+            f"{mb.get('model_name')} BEFORE={tb:.2f} tok/s -> AFTER={ta:.2f} tok/s "
+            f"(argmax={mb.get('prefill_argmax')}=={ma.get('prefill_argmax')})"
+        )
+    elif mb.get("status") == "skipped":
+        before_after_note = f"skipped ({mb.get('reason', '')})"
+
+    # 5. Physical sanity & 50 tok/s envelope verdict
     b_avx2 = data.get("bench_avx2", {})
     b_512 = data.get("bench_avx512_native", {})
     stream_max = max(b_512.get("stream_gbps", {"1": 0.0}).values() or [0.0])
@@ -65,9 +84,13 @@ def main() -> int:
     if q2_512_m6:
         print(f"Q2 M=6   : Native={q2_512_m6.get('ms_per_expert', 0):.3f} ms "
               f"({q2_512_m6.get('gweights_per_s', 0):.2f} Gw/s, {q2_512_m6.get('eff_gbps', 0):.2f} GB/s, {q2_512_m6.get('pct_stream', 0):.1f}% STREAM)")
-    print(f"Models   : {len(data.get('discovered_moe_models_sanitized', []))} discovered")
+    print(f"Bench A/B: {before_after_note}")
+    if data.get("real_expert_hit_curve"):
+        print(f"HitCurve : {json.dumps(data['real_expert_hit_curve'])}")
+    pinned = data.get("pinned_models_status", [])
+    present = [m["hf_repo"] for m in pinned if m.get("present_on_host")]
+    print(f"Pinned   : {len(present)}/{len(pinned)} present on host ({', '.join(present) if present else 'none'})")
 
-    # Project realistic 50 tok/s verdict from measured Q2 effective BW
     eff_bw = max(q2_512_m6.get("eff_gbps", 0.0), q2_512_m1.get("eff_gbps", 0.0))
     if errors:
         print("STATUS   : INVALID")
@@ -81,7 +104,7 @@ def main() -> int:
         verdict = "CONDITIONAL_GO (hits >= 50 tok/s on 128 GB + DualFormat/Cold-Prune; tune vpshufb/VNNI for headroom)"
     else:
         verdict = "NEEDS_KERNEL_OPT (CPU Q2 BW below 20 GB/s; optimize SIMD before hardware commitment)"
-    print(f"STATUS   : VALID")
+    print("STATUS   : VALID")
     print(f"VERDICT  : {verdict}")
     return 0
 
