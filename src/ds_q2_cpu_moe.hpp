@@ -190,7 +190,9 @@ inline void transquant_exl3_to_q2_g32(const uint32_t* trellis, const uint16_t* s
 // --- Scalar GEMV fallback ---
 
 inline void q2_g32_gemv_cpu_scalar(const uint8_t* w_q2, uint32_t N, uint32_t K,
-                                   const float* x, uint32_t M, float* y) noexcept {
+                                   const float* x, uint32_t M, float* y,
+                                   uint32_t y_stride = 0) noexcept {
+    if (y_stride == 0) y_stride = N;
     const size_t n_groups = q2_g32_row_groups(K);
     const size_t row_bytes = n_groups * 9u;
     const float* lut = q2_fp8_e4m3_lut();
@@ -214,107 +216,215 @@ inline void q2_g32_gemv_cpu_scalar(const uint8_t* w_q2, uint32_t N, uint32_t K,
                 }
                 acc += dot * scale;
             }
-            y[static_cast<size_t>(m) * N + row] += acc;
+            y[static_cast<size_t>(m) * y_stride + row] += acc;
         }
     }
 }
 
-// High-throughput AVX2+FMA Q2_G32 GEMV using vpermps for 4-entry codebook lookup.
-// Inverted M-loop: each weight byte is read ONCE from RAM for all M tokens.
-#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-inline void q2_g32_gemv_cpu_avx2(const uint8_t* w_q2, uint32_t N, uint32_t K,
-                                  const float* x, uint32_t M, float* y) noexcept {
+// High-throughput AVX-512F Q2_G32 GEMV (target: Zen 5 Strix Halo / EPYC Genoa).
+// Decodes all 32 weights of a group ONCE into 2 ZMM registers (w0, w1) scaled by FP8 scale,
+// then accumulates across all M tokens with only ONE horizontal reduction per output row.
+#if defined(__AVX512F__)
+inline void q2_g32_gemv_cpu_avx512(const uint8_t* w_q2, uint32_t N, uint32_t K,
+                                    const float* x, uint32_t M, float* y,
+                                    uint32_t y_stride = 0) noexcept {
+    if (y_stride == 0) y_stride = N;
     const size_t n_groups = q2_g32_row_groups(K);
     const size_t row_bytes = n_groups * 9u;
     const float* fp8_lut = q2_fp8_e4m3_lut();
 
-    // Pack 4 codebook entries into first 4 lanes; vpermps uses bits[2:0] as lane index.
-    const __m256 v_lut = _mm256_setr_ps(
+    const __m512 v_lut = _mm512_setr_ps(
         kQ2LloydMax[0], kQ2LloydMax[1], kQ2LloydMax[2], kQ2LloydMax[3],
-        0.0f, 0.0f, 0.0f, 0.0f);
-    const __m256i v_mask2 = _mm256_set1_epi32(3);
-    const __m256i v_shift = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    const __m512i v_mask2 = _mm512_set1_epi32(3);
+    const __m512i v_shift16 = _mm512_setr_epi32(
+        0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
 
-    std::vector<float> row_accs(static_cast<size_t>(M));
+    const uint32_t full_groups = K / 32u;
 
     for (uint32_t row = 0; row < N; ++row) {
         const uint8_t* rp = w_q2 + static_cast<size_t>(row) * row_bytes;
+        __m512 acc0[8];
+        __m512 acc1[8];
+        const uint32_t m_fast = std::min(M, 8u);
+        for (uint32_t m = 0; m < m_fast; ++m) {
+            acc0[m] = _mm512_setzero_ps();
+            acc1[m] = _mm512_setzero_ps();
+        }
+        float extra_accs[8] = {};
+        if (M > 8u) {
+            q2_g32_gemv_cpu_scalar(rp, 1u, K, x + 8u * static_cast<size_t>(K), M - 8u,
+                                   y + 8u * static_cast<size_t>(y_stride) + row, y_stride);
+        }
 
-        for (uint32_t m = 0; m < M; ++m) row_accs[m] = 0.0f;
+        for (uint32_t g = 0; g < full_groups; ++g) {
+            const uint8_t* gp = rp + static_cast<size_t>(g) * 9u;
+            uint32_t packed_lo = 0, packed_hi = 0;
+            std::memcpy(&packed_lo, gp, 4u);
+            std::memcpy(&packed_hi, gp + 4u, 4u);
+            const __m512 v_scale = _mm512_set1_ps(fp8_lut[gp[8]]);
 
-        for (size_t g = 0; g < n_groups; ++g) {
-            const uint8_t* gp = rp + g * 9u;
-            const float scale = fp8_lut[gp[8]];
-            const uint32_t base = static_cast<uint32_t>(g * 32u);
-            const uint32_t count = std::min(32u, K - base);
+            const __m512i idx0 = _mm512_and_si512(
+                _mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(packed_lo)), v_shift16), v_mask2);
+            const __m512i idx1 = _mm512_and_si512(
+                _mm512_srlv_epi32(_mm512_set1_epi32(static_cast<int>(packed_hi)), v_shift16), v_mask2);
 
-            // Decode 32 indices once per group, shared across all M tokens.
-            // Process 8 weights at a time: 1 byte = 4 indices, need 2 bytes for 8.
-            for (uint32_t m = 0; m < M; ++m) {
+            const __m512 w0 = _mm512_mul_ps(_mm512_permutexvar_ps(idx0, v_lut), v_scale);
+            const __m512 w1 = _mm512_mul_ps(_mm512_permutexvar_ps(idx1, v_lut), v_scale);
+            const uint32_t base = g * 32u;
+
+            for (uint32_t m = 0; m < m_fast; ++m) {
                 const float* xm = x + static_cast<size_t>(m) * K + base;
-                __m256 acc = _mm256_setzero_ps();
-
-                uint32_t i = 0;
-                for (; i + 8u <= count; i += 8u) {
-                    uint32_t byte0 = gp[i / 4u];
-                    uint32_t byte1 = gp[i / 4u + 1u];
-
-                    __m256i raw = _mm256_setr_epi32(
-                        static_cast<int>(byte0), static_cast<int>(byte0),
-                        static_cast<int>(byte0), static_cast<int>(byte0),
-                        static_cast<int>(byte1), static_cast<int>(byte1),
-                        static_cast<int>(byte1), static_cast<int>(byte1));
-                    __m256i indices = _mm256_and_si256(_mm256_srlv_epi32(raw, v_shift), v_mask2);
-
-                    __m256 w = _mm256_permutevar8x32_ps(v_lut, indices);
-                    __m256 xv = _mm256_loadu_ps(xm + i);
-                    acc = _mm256_fmadd_ps(w, xv, acc);
-                }
-
-                // Horizontal sum
-                __m128 lo = _mm256_castps256_ps128(acc);
-                __m128 hi = _mm256_extractf128_ps(acc, 1);
-                __m128 s4 = _mm_add_ps(lo, hi);
-                __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
-                __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
-                float dot = _mm_cvtss_f32(s1);
-
-                // Scalar tail
-                for (; i < count; ++i) {
-                    uint32_t byte_idx = i / 4u;
-                    uint32_t bit_pos = (i % 4u) * 2u;
-                    uint32_t idx = (gp[byte_idx] >> bit_pos) & 3u;
-                    dot += kQ2LloydMax[idx] * xm[i];
-                }
-
-                row_accs[m] += dot * scale;
+                acc0[m] = _mm512_fmadd_ps(w0, _mm512_loadu_ps(xm), acc0[m]);
+                acc1[m] = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xm + 16u), acc1[m]);
             }
         }
 
-        for (uint32_t m = 0; m < M; ++m) {
-            y[static_cast<size_t>(m) * N + row] += row_accs[m];
+        if (full_groups < n_groups) {
+            const uint8_t* gp = rp + static_cast<size_t>(full_groups) * 9u;
+            const float scale = fp8_lut[gp[8]];
+            const uint32_t base = full_groups * 32u;
+            const uint32_t count = K - base;
+            for (uint32_t m = 0; m < m_fast; ++m) {
+                const float* xm = x + static_cast<size_t>(m) * K + base;
+                float s = 0.0f;
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t idx = (gp[i >> 2] >> ((i & 3u) << 1)) & 3u;
+                    s += kQ2LloydMax[idx] * xm[i];
+                }
+                extra_accs[m] += s * scale;
+            }
+        }
+
+        for (uint32_t m = 0; m < m_fast; ++m) {
+            float dot = _mm512_reduce_add_ps(_mm512_add_ps(acc0[m], acc1[m])) + extra_accs[m];
+            y[static_cast<size_t>(m) * y_stride + row] += dot;
         }
     }
 }
 #endif
 
-// Dispatch GEMV to AVX2 or scalar
-inline void q2_g32_gemv_dispatch(const uint8_t* w_q2, uint32_t N, uint32_t K,
-                                 const float* x, uint32_t M, float* y) noexcept {
+// High-throughput AVX2+FMA Q2_G32 GEMV using vpermps for 4-entry codebook lookup.
+// Decodes all 32 weights of a group ONCE into 4 YMM registers, shares across M tokens,
+// and performs only ONE horizontal reduction per output row (zero heap allocs).
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
-    q2_g32_gemv_cpu_avx2(w_q2, N, K, x, M, y);
+inline void q2_g32_gemv_cpu_avx2(const uint8_t* w_q2, uint32_t N, uint32_t K,
+                                  const float* x, uint32_t M, float* y,
+                                  uint32_t y_stride = 0) noexcept {
+    if (y_stride == 0) y_stride = N;
+    const size_t n_groups = q2_g32_row_groups(K);
+    const size_t row_bytes = n_groups * 9u;
+    const float* fp8_lut = q2_fp8_e4m3_lut();
+
+    const __m256 v_lut = _mm256_setr_ps(
+        kQ2LloydMax[0], kQ2LloydMax[1], kQ2LloydMax[2], kQ2LloydMax[3],
+        0.0f, 0.0f, 0.0f, 0.0f);
+    const __m256i v_mask2 = _mm256_set1_epi32(3);
+    const __m256i v_shift8 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const uint32_t full_groups = K / 32u;
+
+    for (uint32_t row = 0; row < N; ++row) {
+        const uint8_t* rp = w_q2 + static_cast<size_t>(row) * row_bytes;
+        __m256 acc0[8];
+        __m256 acc1[8];
+        const uint32_t m_fast = std::min(M, 8u);
+        for (uint32_t m = 0; m < m_fast; ++m) {
+            acc0[m] = _mm256_setzero_ps();
+            acc1[m] = _mm256_setzero_ps();
+        }
+        float extra_accs[8] = {};
+        if (M > 8u) {
+            q2_g32_gemv_cpu_scalar(rp, 1u, K, x + 8u * static_cast<size_t>(K), M - 8u,
+                                   y + 8u * static_cast<size_t>(y_stride) + row, y_stride);
+        }
+
+        for (uint32_t g = 0; g < full_groups; ++g) {
+            const uint8_t* gp = rp + static_cast<size_t>(g) * 9u;
+            uint32_t p0 = 0, p1 = 0;
+            std::memcpy(&p0, gp, 4u);
+            std::memcpy(&p1, gp + 4u, 4u);
+            const __m256 v_scale = _mm256_set1_ps(fp8_lut[gp[8]]);
+
+            const __m256i i0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(p0)), v_shift8), v_mask2);
+            const __m256i i1 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(p0 >> 16)), v_shift8), v_mask2);
+            const __m256i i2 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(p1)), v_shift8), v_mask2);
+            const __m256i i3 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(static_cast<int>(p1 >> 16)), v_shift8), v_mask2);
+
+            const __m256 w0 = _mm256_mul_ps(_mm256_permutevar8x32_ps(v_lut, i0), v_scale);
+            const __m256 w1 = _mm256_mul_ps(_mm256_permutevar8x32_ps(v_lut, i1), v_scale);
+            const __m256 w2 = _mm256_mul_ps(_mm256_permutevar8x32_ps(v_lut, i2), v_scale);
+            const __m256 w3 = _mm256_mul_ps(_mm256_permutevar8x32_ps(v_lut, i3), v_scale);
+            const uint32_t base = g * 32u;
+
+            for (uint32_t m = 0; m < m_fast; ++m) {
+                const float* xm = x + static_cast<size_t>(m) * K + base;
+                acc0[m] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xm), acc0[m]);
+                acc1[m] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xm + 8u), acc1[m]);
+                acc0[m] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xm + 16u), acc0[m]);
+                acc1[m] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xm + 24u), acc1[m]);
+            }
+        }
+
+        if (full_groups < n_groups) {
+            const uint8_t* gp = rp + static_cast<size_t>(full_groups) * 9u;
+            const float scale = fp8_lut[gp[8]];
+            const uint32_t base = full_groups * 32u;
+            const uint32_t count = K - base;
+            for (uint32_t m = 0; m < m_fast; ++m) {
+                const float* xm = x + static_cast<size_t>(m) * K + base;
+                float s = 0.0f;
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint32_t idx = (gp[i >> 2] >> ((i & 3u) << 1)) & 3u;
+                    s += kQ2LloydMax[idx] * xm[i];
+                }
+                extra_accs[m] += s * scale;
+            }
+        }
+
+        for (uint32_t m = 0; m < m_fast; ++m) {
+            __m256 sum8 = _mm256_add_ps(acc0[m], acc1[m]);
+            __m128 lo = _mm256_castps256_ps128(sum8);
+            __m128 hi = _mm256_extractf128_ps(sum8, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            __m128 s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+            y[static_cast<size_t>(m) * y_stride + row] += _mm_cvtss_f32(s1) + extra_accs[m];
+        }
+    }
+}
+#endif
+
+// Active SIMD ISA name for diagnostics
+inline const char* q2_g32_active_isa_name() noexcept {
+#if defined(__AVX512F__)
+    return "avx512f";
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    return "avx2+fma";
 #else
-    q2_g32_gemv_cpu_scalar(w_q2, N, K, x, M, y);
+    return "scalar";
 #endif
 }
 
-// --- Threaded GEMV: splits rows across threads ---
+// Dispatch GEMV to AVX-512, AVX2, or scalar
+inline void q2_g32_gemv_dispatch(const uint8_t* w_q2, uint32_t N, uint32_t K,
+                                 const float* x, uint32_t M, float* y,
+                                 uint32_t y_stride = 0) noexcept {
+#if defined(__AVX512F__)
+    q2_g32_gemv_cpu_avx512(w_q2, N, K, x, M, y, y_stride);
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    q2_g32_gemv_cpu_avx2(w_q2, N, K, x, M, y, y_stride);
+#else
+    q2_g32_gemv_cpu_scalar(w_q2, N, K, x, M, y, y_stride);
+#endif
+}
+
+// --- Threaded GEMV: splits rows across threads (preserves [M x N] stride for M > 1) ---
 
 inline void q2_g32_gemv_threaded(const uint8_t* w_q2, uint32_t N, uint32_t K,
                                   const float* x, uint32_t M, float* y,
                                   int n_threads) noexcept {
     if (n_threads <= 1) {
-        q2_g32_gemv_dispatch(w_q2, N, K, x, M, y);
+        q2_g32_gemv_dispatch(w_q2, N, K, x, M, y, N);
         return;
     }
 
@@ -330,7 +440,7 @@ inline void q2_g32_gemv_threaded(const uint8_t* w_q2, uint32_t N, uint32_t K,
         auto work = [=]() {
             q2_g32_gemv_dispatch(w_q2 + static_cast<size_t>(row_begin) * row_bytes,
                                 row_end - row_begin, K, x, M,
-                                y + row_begin);
+                                y + row_begin, N);
         };
 
         if (tid < n_threads - 1) {
