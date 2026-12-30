@@ -19034,6 +19034,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "test_treestack_and_gumbo.inc"
 #include "test_nemochonk_treestack.inc"
 #include "test_ds_exl3_3tier.inc"
+#include "test_ds_hydra50.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -24567,6 +24568,13 @@ int main(int argc, char** argv) {
     run_test("test_ds_cold_moe_vram_budget_and_100pct_cold_cli", ds_exl3_3tier_tests::test_ds_cold_moe_vram_budget_and_100pct_cold_cli);
     run_test("test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf", ds_exl3_3tier_tests::test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf);
     run_test("test_ds_exl3_ram_tier2_store_budget_and_nvme_spill", ds_exl3_3tier_tests::test_ds_exl3_ram_tier2_store_budget_and_nvme_spill);
+    run_test("test_q2_g32_avx2_matches_scalar_multi_m", ds_hydra50_tests::test_q2_g32_avx2_matches_scalar_multi_m);
+    run_test("test_q2_g32_cpu_moe_executor_swiglu_and_grouping_parity", ds_hydra50_tests::test_q2_g32_cpu_moe_executor_swiglu_and_grouping_parity);
+    run_test("test_q2_g32_quantization_cosine_similarity", ds_hydra50_tests::test_q2_g32_quantization_cosine_similarity);
+    run_test("test_cold_only_mass_pruner_never_drops_vram_resident_and_preserves_mass", ds_hydra50_tests::test_cold_only_mass_pruner_never_drops_vram_resident_and_preserves_mass);
+    run_test("test_union_cost_spec_governor_adapts_k_to_miss_cost", ds_hydra50_tests::test_union_cost_spec_governor_adapts_k_to_miss_cost);
+    run_test("test_ghost_route_prefetcher_dedup_and_deadline_order", ds_hydra50_tests::test_ghost_route_prefetcher_dedup_and_deadline_order);
+    run_test("test_route_trace_roundtrip", ds_hydra50_tests::test_route_trace_roundtrip);
 
     run_test("mobile_memory_policy_proc_meminfo_and_host_probe", [] {
         uint64_t total = 0, avail = 0;

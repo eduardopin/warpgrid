@@ -1496,6 +1496,10 @@ public:
         max_promotes_per_step_ = max_promotes;
     }
 
+    bool has_admission_filter() const noexcept {
+        return admit_margin_ > 0 || max_promotes_per_step_ > 0;
+    }
+
     void record_access(int layer, uint32_t orig_e) noexcept {
         if (!valid_coord(layer, orig_e)) return;
         const size_t idx = flat_index(layer, orig_e);

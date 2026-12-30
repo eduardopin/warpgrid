@@ -4395,6 +4395,34 @@ struct DeepSeekV41Model::Impl {
         push(dst_down_svh, rec.svh_down_bytes);
     }
 
+    // Run cold/RAM-miss experts on the CPU via the Tier-2 DsExl3CpuMoeExecutor when hybrid mode is active.
+    // Called after GPU cold staging to handle any remaining RAM-resident experts that bypass PCIe.
+    void run_hybrid_cpu_ram_misses(int layer_idx, const float* x_f32, int T, int hidden,
+                                   const int32_t* topk_ids, const float* topk_weights,
+                                   int top_k, float* out_f32) {
+        if (!hybrid_cpu_miss_enabled || !ds_cpu_moe_exec || !ds_ram_store) return;
+
+        std::vector<DsExl3CpuMoeExecutor::ExpertTask> tasks;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                const int idx = t * top_k + k;
+                const int32_t eid = topk_ids[idx];
+                if (eid < 0) continue;
+                auto view = ds_ram_store->find(layer_idx, static_cast<uint32_t>(eid));
+                if (!view.valid()) continue;
+                DsExl3CpuMoeExecutor::ExpertTask task;
+                task.view = view;
+                task.route_weight = topk_weights[idx];
+                task.token_idx = t;
+                tasks.push_back(task);
+            }
+        }
+        if (!tasks.empty()) {
+            ds_cpu_moe_exec->execute(x_f32, T, hidden, tasks.data(),
+                                      static_cast<int>(tasks.size()), out_f32);
+        }
+    }
+
     // Eagerly read (batched io_uring) and double-buffer async H2D + compute any uncached cold experts
     // routed in layer_idx on top of b_sub_out (or out_bf16), promoting misses into the dynamic VRAM cache.
     void run_exl3_moe_cold_staged(int layer_idx, const CudaLayerWeights& lw,
@@ -4547,13 +4575,13 @@ struct DeepSeekV41Model::Impl {
                 if (use_dyn_cache) {
                     const uint32_t eid = cvec[ch.base];
                     const bool is_odd = (ch.grp == 1);
-                    auto prom = cold_vram_cache.promote(
-                        layer_idx, eid,
-                        [&](int dyn_slot) {
-                            enqueue_cold_cache_promote_async(dyn_slot, is_odd, rec, bytes);
-                            promo_enqueued = true;
-                        },
-                        true);
+                    auto promote_cb = [&](int dyn_slot) {
+                        enqueue_cold_cache_promote_async(dyn_slot, is_odd, rec, bytes);
+                        promo_enqueued = true;
+                    };
+                    auto prom = cold_vram_cache.has_admission_filter()
+                        ? cold_vram_cache.promote_admitted(layer_idx, eid, promote_cb)
+                        : cold_vram_cache.promote(layer_idx, eid, promote_cb, true);
                     if (prom.dyn_slot >= 0 && !prom.already_resident) {
                         ++cold_moe_vram_promotions;
                         any_dir_dirty = true;
@@ -4600,12 +4628,12 @@ struct DeepSeekV41Model::Impl {
                 if (use_dyn_cache) {
                     const uint32_t eid = cvec[ch.base + s];
                     const bool is_odd = (ch.grp == 1);
-                    auto prom = cold_vram_cache.promote(
-                        layer_idx, eid,
-                        [&](int dyn_slot) {
-                            enqueue_cold_cache_promote_async(dyn_slot, is_odd, rec, bytes);
-                        },
-                        true);
+                    auto promote_cb = [&](int dyn_slot) {
+                        enqueue_cold_cache_promote_async(dyn_slot, is_odd, rec, bytes);
+                    };
+                    auto prom = cold_vram_cache.has_admission_filter()
+                        ? cold_vram_cache.promote_admitted(layer_idx, eid, promote_cb)
+                        : cold_vram_cache.promote(layer_idx, eid, promote_cb, true);
                     if (prom.dyn_slot >= 0 && !prom.already_resident) {
                         ++cold_moe_vram_promotions;
                         any_dir_dirty = true;
