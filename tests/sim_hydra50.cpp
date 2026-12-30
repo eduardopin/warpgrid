@@ -259,219 +259,247 @@ static SimResult run_simulation(
         std::shuffle(layer_perm[l].begin(), layer_perm[l].end(), perm_rng);
     }
 
-    // Determine VRAM capacity
+    // Determine tier capacities honestly:
+    // VRAM always holds full EXL3 (12.74 MiB/expert); RAM holds EXL3 in S1/S2 or Q2_G32 (9.49 MiB/expert) in S3/S4.
     int n_experts_sim = hw.n_experts > 0 ? hw.n_experts : total_experts;
-    double expert_mib = strat.use_q2_cpu ? q2_mib : exl3_mib;
+    double cold_mib = strat.use_q2_cpu ? q2_mib : exl3_mib;
     int vram_experts_per_layer = static_cast<int>(
-        (hw.live_vram_gib * 1024.0) / (static_cast<double>(n_layers) * expert_mib));
+        (hw.live_vram_gib * 1024.0) / (static_cast<double>(n_layers) * exl3_mib));
     vram_experts_per_layer = std::min(vram_experts_per_layer, n_experts_sim);
 
-    int ram_capacity = static_cast<int>(
-        (hw.total_ram_gib * 1024.0) / expert_mib);
-    ram_capacity = std::min(ram_capacity, n_experts_sim * n_layers);
+    // Reserve ~14 GiB OS/KV/buffers on 128 GB, ~10 GiB on 64 GB
+    double usable_ram_gib = std::max(0.0, hw.total_ram_gib - (hw.total_ram_gib >= 100.0 ? 14.0 : 10.0));
+    int ram_experts_per_layer = static_cast<int>(
+        (usable_ram_gib * 1024.0) / (static_cast<double>(n_layers) * cold_mib));
+    ram_experts_per_layer = std::min(ram_experts_per_layer, std::max(0, n_experts_sim - vram_experts_per_layer));
 
-    // Build residency map
+    // Build Zipf CDF on n_experts_sim
+    std::vector<double> weights_s(static_cast<size_t>(n_experts_sim));
+    double wsum_s = 0.0;
+    for (int e = 0; e < n_experts_sim; ++e) {
+        weights_s[e] = 1.0 / std::pow(e + 1.0, wl.zipf_alpha);
+        wsum_s += weights_s[e];
+    }
+    for (auto& w : weights_s) w /= wsum_s;
+    std::vector<double> cdf_s(static_cast<size_t>(n_experts_sim));
+    cdf_s[0] = weights_s[0];
+    for (int e = 1; e < n_experts_sim; ++e) cdf_s[e] = cdf_s[e - 1] + weights_s[e];
+
+    // Per-layer shuffled hot sets (distinct per layer!)
+    std::vector<std::vector<int>> layer_perm_s(static_cast<size_t>(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+        layer_perm_s[l].resize(static_cast<size_t>(n_experts_sim));
+        std::iota(layer_perm_s[l].begin(), layer_perm_s[l].end(), 0);
+        std::mt19937 perm_rng(static_cast<uint32_t>(l) * 997u + 2024u);
+        std::shuffle(layer_perm_s[l].begin(), layer_perm_s[l].end(), perm_rng);
+    }
+
+    // Build frequency-informed residency map (top hot experts per layer in VRAM, warm in RAM, cold tail in SSD)
     std::vector<ink::ExpertResidency> resmap(
         static_cast<size_t>(n_layers) * n_experts_sim, ink::ExpertResidency::SSD);
-    int total_vram = 0, total_ram = 0;
     for (int l = 0; l < n_layers; ++l) {
-        for (int e = 0; e < n_experts_sim; ++e) {
-            if (e < vram_experts_per_layer) {
-                resmap[static_cast<size_t>(l) * n_experts_sim + e] = ink::ExpertResidency::VRAM;
-                ++total_vram;
-            } else if (total_ram < ram_capacity) {
-                resmap[static_cast<size_t>(l) * n_experts_sim + e] = ink::ExpertResidency::RAM;
-                ++total_ram;
+        for (int rank = 0; rank < n_experts_sim; ++rank) {
+            int eid = layer_perm_s[l][rank];
+            if (rank < vram_experts_per_layer) {
+                resmap[static_cast<size_t>(l) * n_experts_sim + eid] = ink::ExpertResidency::VRAM;
+            } else if (rank < vram_experts_per_layer + ram_experts_per_layer) {
+                resmap[static_cast<size_t>(l) * n_experts_sim + eid] = ink::ExpertResidency::RAM;
             }
         }
     }
 
-    // DSpark acceptance probabilities
-    std::vector<double> p_acc(8);
-    for (int k = 0; k < 8; ++k) {
-        p_acc[k] = 1.0 / (1.0 + std::exp(-(dspark_a - static_cast<double>(k) * 0.5)));
-    }
+    // Calibrated geometric per-step DSpark acceptance probabilities matching target mean_a at K=5
+    // a=3.5 -> p_step ~ 0.76 (1 + 0.76 + 0.58 + 0.44 + 0.33 + 0.25 = 3.36..3.50)
+    // a=4.2 -> p_step ~ 0.84 (1 + 0.84 + 0.71 + 0.59 + 0.50 + 0.42 = 4.06..4.20)
+    const double p_step = (dspark_a >= 4.0) ? 0.85 : 0.77;
+    std::vector<double> p_acc(8, p_step);
 
-    // Ghost prefetch config
-    ink::GhostPrefetchConfig ghost_cfg;
-    ghost_cfg.recall = 0.80f;
+    // Realistic DeepSeek top-6 router weight profile (normalized, sum=1.0)
+    static constexpr float kRouterProfile[6] = {0.34f, 0.23f, 0.16f, 0.12f, 0.09f, 0.06f};
 
-    // Cold pruner
+    // Cold-only mass pruner (NEVER drops VRAM-resident experts!)
     ink::MassPrunerConfig prune_cfg;
-    prune_cfg.cold_weight_thresh = 0.02f;
+    prune_cfg.cold_weight_thresh = 0.13f;
     prune_cfg.max_cold_mass_drop = static_cast<float>(strat.cold_prune_max_drop);
     prune_cfg.min_k = 2;
     ink::ColdOnlyMassPruner pruner(prune_cfg);
 
-    // Union-Cost governor
-    ink::UnionCostConfig ucfg;
-    ucfg.ram_bw_gbps = hw.ram_bw_gbps;
-    ucfg.pcie_bw_gbps = hw.pcie_bw_gbps;
-    ucfg.ssd_bw_gbps = hw.ssd_bw_gbps;
-    ucfg.expert_size_mib = expert_mib;
-    ucfg.t_sync_ms = 0.3;
-    ucfg.max_draft_k = 6;
-    ucfg.experts_per_token = top_k;
-    ucfg.num_layers = n_layers;
-    ink::UnionCostSpecGovernor gov(ucfg);
-
-    // Simulate n_steps decode tokens
+    // Simulate n_steps decode rounds
     std::vector<double> tok_times;
     tok_times.reserve(static_cast<size_t>(n_steps));
     double sum_gpu = 0, sum_cpu = 0, sum_ssd = 0, sum_sync = 0;
     uint64_t vram_hits = 0, ram_hits = 0, ssd_hits = 0, total_accesses = 0;
     double sum_k = 0;
 
-    std::vector<int> prev_routes;
+    const int kMaxDraft = 5; // verify up to T = 6 tokens
+    std::vector<int> prev_tok_routes(static_cast<size_t>(n_layers) * top_k, -1);
 
     for (int step = 0; step < n_steps; ++step) {
-        // Determine effective draft k
-        int draft_k = 1;
-        if (strat.use_union_cost_k) {
-            auto ucr = gov.compute(p_acc.data(), 6, nullptr, 0, resmap.data(), n_experts_sim, n_layers);
-            draft_k = std::max(1, ucr.chosen_k + 1);
-        }
+        // Sample full candidate block of Tmax = kMaxDraft + 1 tokens WITH temporal correlation token-to-token
+        const int tmax = strat.use_union_cost_k ? (kMaxDraft + 1) : 1;
+        std::vector<int> block_routes(static_cast<size_t>(tmax) * n_layers * top_k);
 
-        // Sample routes for draft_k tokens
-        std::vector<int> routes(static_cast<size_t>(draft_k) * n_layers * top_k);
-        for (int t = 0; t < draft_k; ++t) {
+        for (int t = 0; t < tmax; ++t) {
             for (int l = 0; l < n_layers; ++l) {
                 std::set<int> chosen;
                 int count = 0;
                 while (count < top_k) {
-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
-                    int raw = static_cast<int>(
-                        std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin());
-                    raw = std::min(raw, n_experts_sim - 1);
-                    int mapped = layer_perm[l][raw];
-
-                    // Temporal correlation
-                    if (!prev_routes.empty() && wl.temporal_corr > 0.0) {
+                    int mapped = -1;
+                    if (prev_tok_routes[static_cast<size_t>(l) * top_k + count] >= 0 && wl.temporal_corr > 0.0) {
                         double r = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
                         if (r < wl.temporal_corr) {
-                            int prev_idx = static_cast<int>(l * top_k + (count % top_k));
-                            if (prev_idx < static_cast<int>(prev_routes.size())) {
-                                mapped = prev_routes[prev_idx];
-                            }
+                            mapped = prev_tok_routes[static_cast<size_t>(l) * top_k + count];
                         }
                     }
-
+                    if (mapped < 0 || chosen.count(mapped)) {
+                        double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                        int raw = static_cast<int>(
+                            std::lower_bound(cdf_s.begin(), cdf_s.end(), u) - cdf_s.begin());
+                        raw = std::min(raw, n_experts_sim - 1);
+                        mapped = layer_perm_s[l][raw];
+                    }
                     if (mapped >= 0 && mapped < n_experts_sim && chosen.insert(mapped).second) {
-                        int idx = (t * n_layers + l) * top_k + count;
-                        routes[idx] = mapped;
+                        block_routes[(static_cast<size_t>(t) * n_layers + l) * top_k + count] = mapped;
                         ++count;
                     }
                 }
+                for (int c = 0; c < top_k; ++c) {
+                    prev_tok_routes[static_cast<size_t>(l) * top_k + c] =
+                        block_routes[(static_cast<size_t>(t) * n_layers + l) * top_k + c];
+                }
             }
         }
 
-        // Store current routes for temporal correlation
-        prev_routes.assign(routes.begin(),
-                          routes.begin() + std::min<size_t>(routes.size(),
-                                                            static_cast<size_t>(n_layers) * top_k));
+        // Helper to evaluate a candidate draft length k (verify T = k + 1 tokens) with exact deduplicated union!
+        struct RoundEval {
+            int k = 0;
+            int u_ram = 0;
+            int u_ssd = 0;
+            double t_gpu = 0.0;
+            double t_cpu = 0.0;
+            double t_ssd = 0.0;
+            double t_sync = 0.0;
+            double t_total = 0.0;
+            double expected_emitted = 1.0;
+            double tok_s = 0.0;
+            uint64_t vh = 0, rh = 0, sh = 0, ta = 0;
+        };
 
-        // Count misses per tier
-        int vram_miss = 0, ram_miss = 0, ssd_miss = 0;
-        int effective_top_k = top_k;
+        auto eval_k = [&](int cand_k) -> RoundEval {
+            RoundEval ev{};
+            ev.k = cand_k;
+            const int T = cand_k + 1;
+            int unique_ram = 0, unique_ssd = 0;
 
-        for (int t = 0; t < draft_k; ++t) {
+            std::vector<uint8_t> seen(static_cast<size_t>(n_experts_sim), 0);
             for (int l = 0; l < n_layers; ++l) {
-                std::vector<int> layer_ids(top_k);
-                std::vector<float> layer_weights(top_k);
-                std::vector<char> layer_vram_c(top_k);
-
-                for (int e = 0; e < top_k; ++e) {
-                    int idx = (t * n_layers + l) * top_k + e;
-                    int eid = routes[idx];
-                    layer_ids[e] = eid;
-                    layer_weights[e] = 1.0f / static_cast<float>(e + 1);
-                    size_t key = static_cast<size_t>(l) * n_experts_sim + eid;
-                    auto res = resmap[key];
-                    layer_vram_c[e] = (res == ink::ExpertResidency::VRAM) ? 1 : 0;
-                    ++total_accesses;
-
-                    if (res == ink::ExpertResidency::VRAM) ++vram_hits;
-                    else if (res == ink::ExpertResidency::RAM) ++ram_hits;
-                    else ++ssd_hits;
-                }
-
-                // Apply cold pruning if enabled
-                if (strat.use_cold_pruning) {
-                    bool layer_vram[64];
-                    for (int e = 0; e < top_k; ++e) layer_vram[e] = (layer_vram_c[e] != 0);
-                    auto pr = pruner.prune(layer_ids.data(), layer_weights.data(),
-                                           layer_vram, top_k);
-                    int cold_pruned = pr.n_pruned;
-                    // Cold pruned experts don't incur transfer cost
+                std::fill(seen.begin(), seen.end(), 0);
+                for (int t = 0; t < T; ++t) {
+                    int ids[6];
+                    float wts[6];
+                    bool vram_f[6];
                     for (int e = 0; e < top_k; ++e) {
-                        if (pr.experts[e].was_pruned) {
-                            int eid = layer_ids[e];
-                            size_t key = static_cast<size_t>(l) * n_experts_sim + eid;
-                            auto res = resmap[key];
-                            if (res == ink::ExpertResidency::RAM) ++vram_miss; // cancel
-                            if (res == ink::ExpertResidency::SSD) ++vram_miss; // cancel
-                            (void)cold_pruned;
+                        int eid = block_routes[(static_cast<size_t>(t) * n_layers + l) * top_k + e];
+                        ids[e] = eid;
+                        wts[e] = kRouterProfile[e];
+                        auto res = resmap[static_cast<size_t>(l) * n_experts_sim + eid];
+                        vram_f[e] = (res == ink::ExpertResidency::VRAM);
+                        ++ev.ta;
+                        if (res == ink::ExpertResidency::VRAM) ++ev.vh;
+                        else if (res == ink::ExpertResidency::RAM) ++ev.rh;
+                        else ++ev.sh;
+                    }
+                    bool dropped[6] = {};
+                    if (strat.use_cold_pruning) {
+                        auto pr = pruner.prune(ids, wts, vram_f, top_k);
+                        for (int e = 0; e < top_k; ++e) {
+                            dropped[e] = pr.experts[e].was_pruned;
+                        }
+                    }
+                    for (int e = 0; e < top_k; ++e) {
+                        if (dropped[e]) continue;
+                        int eid = ids[e];
+                        auto res = resmap[static_cast<size_t>(l) * n_experts_sim + eid];
+                        if (res == ink::ExpertResidency::VRAM) continue;
+                        if (!seen[eid]) {
+                            seen[eid] = 1;
+                            if (res == ink::ExpertResidency::RAM) ++unique_ram;
+                            else ++unique_ssd;
                         }
                     }
                 }
+            }
 
-                for (int e = 0; e < top_k; ++e) {
-                    int eid = layer_ids[e];
-                    if (strat.use_cold_pruning) {
-                        // Already handled
-                    }
-                    size_t key = static_cast<size_t>(l) * n_experts_sim + eid;
-                    auto res = resmap[key];
-                    if (res == ink::ExpertResidency::RAM) ++ram_miss;
-                    else if (res == ink::ExpertResidency::SSD) ++ssd_miss;
+            ev.u_ram = unique_ram;
+            ev.u_ssd = unique_ssd;
+
+            // Honest RTX 5090 32 GB (1792 GB/s) GPU model:
+            // Base 40L dense + attention + KV + shared + VRAM hot hits ~ 10.5 ms at T=1,
+            // plus ~0.75 ms per extra verify token (weight reads amortized in batch!) + 0.6 ms/draft token for DSpark.
+            ev.t_gpu = 10.5 + 0.75 * cand_k;
+            const double t_draft = 0.6 * cand_k;
+            ev.t_sync = 1.2; // 40 layers x 30 us pinned GPU<->CPU handoff
+
+            const double ram_bytes = static_cast<double>(unique_ram) * cold_mib * 1024.0 * 1024.0;
+            const double ssd_bytes_raw = static_cast<double>(unique_ssd) * cold_mib * 1024.0 * 1024.0;
+
+            if (strat.use_q2_cpu) {
+                // Tier-2 CPU-native Q2_G32 streams RAM at effective host BW (75 GB/s desktop, 140 GB/s EPYC)
+                // and overlaps with GPU! Also handles SSD-hydrated experts once read into RAM.
+                const double total_cpu_bytes = ram_bytes + ssd_bytes_raw;
+                ev.t_cpu = total_cpu_bytes / (hw.ram_bw_gbps * 1e6);
+            } else {
+                // Lossless EXL3 path transfers cold misses over PCIe H2D to GPU (50 GB/s Gen5 / 24 GB/s Gen4)
+                const double total_pcie_bytes = ram_bytes + ssd_bytes_raw;
+                ev.t_cpu = total_pcie_bytes / (hw.pcie_bw_gbps * 1e6);
+            }
+
+            // SSD queue: Ghost-Route (80% recall, 20% wasted prefetches) overlaps prefetched SSD reads with GPU/CPU!
+            if (unique_ssd > 0 && hw.ssd_bw_gbps > 0.0) {
+                if (strat.use_ghost_prefetch) {
+                    const double ghost_overhead_ms = (cand_k > 0) ? 2.0 : 0.0; // lightweight router-only lookahead
+                    const double total_ssd_io_ms = (ssd_bytes_raw * 1.20) / (hw.ssd_bw_gbps * 1e6);
+                    const double sync_miss_ssd_ms = (ssd_bytes_raw * 0.20) / (hw.ssd_bw_gbps * 1e6);
+                    const double overlap_window = std::max(ev.t_gpu, ev.t_cpu);
+                    ev.t_ssd = ghost_overhead_ms + sync_miss_ssd_ms + std::max(0.0, total_ssd_io_ms - overlap_window);
+                } else {
+                    ev.t_ssd = ssd_bytes_raw / (hw.ssd_bw_gbps * 1e6);
                 }
             }
-        }
 
-        // Compute per-step times
-        double t_gpu = 1.0 + 0.08 * top_k * n_layers * draft_k;
+            ev.t_total = t_draft + std::max(ev.t_gpu, ev.t_cpu) + ev.t_ssd + ev.t_sync;
 
-        double ram_bytes = static_cast<double>(ram_miss) * expert_mib * 1024.0 * 1024.0;
-        double ssd_bytes = static_cast<double>(ssd_miss) * expert_mib * 1024.0 * 1024.0;
-
-        double t_cpu = 0.0;
-        if (strat.use_q2_cpu && hw.ram_bw_gbps > 0.0) {
-            t_cpu = ram_bytes / (hw.ram_bw_gbps * 1e9 / 1e3);
-        } else if (hw.pcie_bw_gbps > 0.0) {
-            t_cpu = ram_bytes / (hw.pcie_bw_gbps * 1e9 / 1e3);
-        }
-
-        double t_ssd = 0.0;
-        if (hw.ssd_bw_gbps > 0.0 && ssd_miss > 0) {
-            double effective_ssd_bw = hw.ssd_bw_gbps;
-            if (strat.use_ghost_prefetch) {
-                // 80% recall prefetch reduces effective SSD latency
-                ssd_bytes *= (1.0 - 0.80 * 0.7);
-                ssd_bytes += ssd_bytes * 0.20 * 0.3; // 20% wasted prefetches overhead
+            double exp_emit = 1.0;
+            double cp = 1.0;
+            for (int i = 0; i < cand_k; ++i) {
+                cp *= p_acc[std::min(i, 7)];
+                exp_emit += cp;
             }
-            t_ssd = ssd_bytes / (effective_ssd_bw * 1e9 / 1e3);
+            ev.expected_emitted = exp_emit;
+            ev.tok_s = (exp_emit / ev.t_total) * 1000.0;
+            return ev;
+        };
+
+        // Union-Cost Economic-K chooses k* in [0..kMaxDraft] maximizing expected tok/s!
+        RoundEval best = eval_k(0);
+        if (strat.use_union_cost_k) {
+            for (int ck = 1; ck <= kMaxDraft; ++ck) {
+                RoundEval c = eval_k(ck);
+                if (c.tok_s > best.tok_s) best = c;
+            }
         }
 
-        double t_sync = 0.3;
-        double t_draft = 0.5 * draft_k;
+        vram_hits += best.vh;
+        ram_hits += best.rh;
+        ssd_hits += best.sh;
+        total_accesses += best.ta;
 
-        double t_total = t_draft + std::max(t_gpu, t_cpu) + t_ssd + t_sync;
-
-        // Acceptance (DSpark model)
-        double accepted = 1.0;
-        double cum_p = 1.0;
-        for (int k = 0; k < draft_k - 1; ++k) {
-            cum_p *= p_acc[std::min(k, 7)];
-            accepted += cum_p;
-        }
-
-        double tok_per_s = accepted / t_total * 1000.0;
-        tok_times.push_back(tok_per_s);
-        sum_gpu += t_gpu;
-        sum_cpu += t_cpu;
-        sum_ssd += t_ssd;
-        sum_sync += t_sync;
-        sum_k += draft_k;
+        tok_times.push_back(best.tok_s);
+        sum_gpu += best.t_gpu;
+        sum_cpu += best.t_cpu;
+        sum_ssd += best.t_ssd;
+        sum_sync += best.t_sync;
+        sum_k += best.k;
     }
 
     // Compute percentiles
