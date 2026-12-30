@@ -19033,6 +19033,7 @@ static void test_qwen4_rocm_nvfp4_prequantized_dequant_and_roundtrip() {
 #include "treestack.hpp"
 #include "test_treestack_and_gumbo.inc"
 #include "test_nemochonk_treestack.inc"
+#include "test_ds_exl3_3tier.inc"
 
 static void test_host_test_cli_flag_parsing() {
     ink::HostTestCli cfg;
@@ -24558,6 +24559,14 @@ int main(int argc, char** argv) {
     run_test("test_cold_moe_cold_start_prefill_warmup", test_cold_moe_cold_start_prefill_warmup);
     run_test("test_cold_moe_fast_victim_selector_and_ghost_admission", test_cold_moe_fast_victim_selector_and_ghost_admission);
     run_test("test_cold_moe_telemetry_counters_export", test_cold_moe_telemetry_counters_export);
+
+    run_test("test_exl3_mul1_avx2_bit_exact_all_65536", ds_exl3_3tier_tests::test_exl3_mul1_avx2_bit_exact_all_65536);
+    run_test("test_exl3_decode_tile_avx2_bit_exact_all_bits", ds_exl3_3tier_tests::test_exl3_decode_tile_avx2_bit_exact_all_bits);
+    run_test("test_exl3_gemv_avx2_parity_k_and_n_major_multi_m", ds_exl3_3tier_tests::test_exl3_gemv_avx2_parity_k_and_n_major_multi_m);
+    run_test("test_ds_exl3_cpu_moe_executor_swiglu_and_verify_grouping_parity", ds_exl3_3tier_tests::test_ds_exl3_cpu_moe_executor_swiglu_and_verify_grouping_parity);
+    run_test("test_ds_cold_moe_vram_budget_and_100pct_cold_cli", ds_exl3_3tier_tests::test_ds_cold_moe_vram_budget_and_100pct_cold_cli);
+    run_test("test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf", ds_exl3_3tier_tests::test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf);
+    run_test("test_ds_exl3_ram_tier2_store_budget_and_nvme_spill", ds_exl3_3tier_tests::test_ds_exl3_ram_tier2_store_budget_and_nvme_spill);
 
     run_test("mobile_memory_policy_proc_meminfo_and_host_probe", [] {
         uint64_t total = 0, avail = 0;

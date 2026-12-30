@@ -4,6 +4,7 @@
 #include "kernels_exl3.cuh"
 #include "kernels_gguf.cuh"
 #include "../ds_cold_moe.hpp"
+#include "../ds_exl3_cpu_moe.hpp"
 #include "../csa2_paged_pool.hpp"
 #include "../csa2_indexer_tile.hpp"
 
@@ -1275,6 +1276,11 @@ struct DeepSeekV41Model::Impl {
     uint64_t cold_moe_vram_promotions = 0;
     uint64_t cold_moe_expert_fetches = 0;
     uint64_t cold_moe_read_bytes = 0;
+
+    // Tier-2 RAM EXL3 CPU MoE state
+    std::unique_ptr<DsExl3RamExpertStore> ds_ram_store;
+    std::unique_ptr<DsExl3CpuMoeExecutor> ds_cpu_moe_exec;
+    bool hybrid_cpu_miss_enabled = false;
     uint64_t cold_moe_profile_steps = 0;
     static constexpr uint64_t kColdMoeProfileFlushInterval = 256ull;
     int32_t* d_cold_expert_to_hot = nullptr;
@@ -3588,7 +3594,7 @@ struct DeepSeekV41Model::Impl {
         if (!cold_moe_plan.active() || layer_idx < 0 || layer_idx >= (int)cold_moe_plan.layers.size()) return true;
         if (!lw.ffn_gate_exps.is_exl3() || !lw.ffn_up_exps.is_exl3() || !lw.ffn_down_exps.is_exl3()) return true;
         const auto& lp = cold_moe_plan.layers[(size_t)layer_idx];
-        if (lp.n_cold == 0u || lp.n_hot == 0u) return true;
+        if (lp.n_cold == 0u) return true;
 
         const bool parity = lp.parity_split &&
                             lw.ffn_gate_exps_odd.ptr != nullptr &&
@@ -3792,6 +3798,16 @@ struct DeepSeekV41Model::Impl {
             }
         }
         if (!cold_moe_plan.active()) return;
+
+        // Configure Tier-2 RAM store and CPU MoE executor
+        if (cm_cfg.hybrid_cpu_miss) {
+            hybrid_cpu_miss_enabled = true;
+            ds_ram_store = std::make_unique<DsExl3RamExpertStore>();
+            if (cm_cfg.ram_tier_gb > 0.0) {
+                ds_ram_store->set_budget(static_cast<uint64_t>(cm_cfg.ram_tier_gb * 1024.0 * 1024.0 * 1024.0));
+            }
+            ds_cpu_moe_exec = std::make_unique<DsExl3CpuMoeExecutor>();
+        }
 
         size_t E = (size_t)cfg.n_routed_experts;
         size_t L = (size_t)cfg.num_hidden_layers;
@@ -4161,6 +4177,7 @@ struct DeepSeekV41Model::Impl {
             if (alloc_ok) {
                 const uint64_t exact_budget = static_cast<uint64_t>(target_dyn_slots) * static_cast<uint64_t>(dyn_slot_stride);
                 cold_vram_cache.init(cold_moe_plan, exact_budget, static_cast<uint64_t>(dyn_slot_stride), target_dyn_slots);
+                cold_vram_cache.set_admission_params(cm_cfg.admit_margin, cm_cfg.max_promotes_per_step);
                 cold_vram_cache.clear_dirty();
             } else {
                 free_allocs_since(mark);
@@ -6040,9 +6057,29 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
                         impl_->comm.ctrl.recv_bytes(prof_counts.data(), prof_counts.size() * sizeof(uint64_t));
                     }
                 }
+                int effective_cold_pct = cold_moe.cold_pct;
+                if (cold_moe.vram_expert_gb > 0.0 && effective_cold_pct == 0) {
+                    uint64_t vram_budget_bytes = static_cast<uint64_t>(cold_moe.vram_expert_gb * 1024.0 * 1024.0 * 1024.0);
+                    uint64_t total_expert_bytes = 0;
+                    for (const auto& lw : impl_->layers) {
+                        if (lw.ffn_gate_exps.is_exl3()) {
+                            total_expert_bytes = (uint64_t)cfg.n_routed_experts *
+                                (lw.ffn_gate_exps.group_stride_bytes + lw.ffn_up_exps.group_stride_bytes +
+                                 lw.ffn_down_exps.group_stride_bytes +
+                                 lw.ffn_gate_exps.cols * 2 + lw.ffn_gate_exps.rows * 2 +
+                                 lw.ffn_up_exps.cols * 2 + lw.ffn_up_exps.rows * 2 +
+                                 lw.ffn_down_exps.cols * 2 + lw.ffn_down_exps.rows * 2);
+                            break;
+                        }
+                    }
+                    if (total_expert_bytes > 0) {
+                        effective_cold_pct = compute_ds_cold_pct_for_vram_budget(
+                            vram_budget_bytes, total_expert_bytes, cfg.n_routed_experts);
+                    }
+                }
                 impl_->cold_moe_plan = DsColdMoePlan::build(
                     cfg.num_hidden_layers, (uint32_t)cfg.n_routed_experts,
-                    cold_moe.cold_pct, moe_tp_parity,
+                    effective_cold_pct, moe_tp_parity,
                     has_prof ? &prof_counts : nullptr);
                 if (impl_->cold_moe_plan.active() && tp_rank == 0) {
                     const auto& lp0 = impl_->cold_moe_plan.layers[0];

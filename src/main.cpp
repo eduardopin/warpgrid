@@ -2285,7 +2285,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--rank-cache" && i + 1 < argc) { rank_cache_dir = argv[++i]; ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::RankCacheDir); }
-        else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile") {
+        else if (a == "--cold-moe-pct" || a == "--cold-moe-cache-mb" || a == "--moe-nvme-dir" || a == "--hot-experts" || a == "--export-expert-profile" || a == "--vram-expert-gb" || a == "--ds-hybrid-cpu-miss" || a == "--ds-ram-tier-gb" || a == "--cold-moe-admit-margin" || a == "--cold-moe-max-promotes") {
             std::string cm_err;
             if (ink::parse_ds_cold_moe_cli_flag(argc, argv, i, ds_cold_moe, cm_err) < 0) {
                 fprintf(stderr, "Error: %s\n", cm_err.c_str());
@@ -2333,7 +2333,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        else if (a == "--hybrid-cpu-miss") hybrid_cpu_miss = true;
+        else if (a == "--hybrid-cpu-miss") { hybrid_cpu_miss = true; ds_cold_moe.hybrid_cpu_miss = true; }
         else if (a == "--draft-nvfp4") draft_nvfp4 = true;
         else if (a == "--dense-nvfp4") dense_nvfp4 = true;
         else if (a == "--moe-nvfp4") moe_nvfp4 = true;

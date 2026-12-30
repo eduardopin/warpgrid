@@ -32,9 +32,9 @@ namespace ink {
 
 inline constexpr uint32_t kDsColdMoeFileVersion = 1u;
 inline constexpr uint64_t kDsColdMoeAlign = 4096ull;
-inline constexpr int kDsColdMoeMaxPct = 50;
+inline constexpr int kDsColdMoeMaxPct = 100;
 inline constexpr int kDsColdMoeMaxCacheMb = 1048576;
-inline constexpr uint32_t kDsColdMoeMaxDynSlots = 512u;
+inline constexpr uint32_t kDsColdMoeMaxDynSlots = 16384u;
 inline constexpr uint32_t kDsColdMoeCkptStride = 4u;
 inline constexpr int kDsColdMoeMaxGraphSegs = 24;
 inline constexpr int kDsColdMoeDefaultSegLayers = 8;
@@ -48,8 +48,13 @@ struct DsColdMoeConfig {
     std::string nvme_dir;             // backing dir (defaults to rank_cache_dir or /tmp/wg-ds-moe-nvme)
     std::string hot_experts_path;     // optional frequency profile input
     std::string export_profile_path;  // optional online hit-counter export path
+    double vram_expert_gb = 0.0;
+    bool hybrid_cpu_miss = false;
+    double ram_tier_gb = 0.0;
+    uint32_t admit_margin = 0u;
+    uint32_t max_promotes_per_step = 0u;
 
-    bool enabled() const noexcept { return cold_pct > 0; }
+    bool enabled() const noexcept { return cold_pct > 0 || vram_expert_gb > 0.0; }
 };
 
 inline uint64_t ds_cold_moe_dyn_cache_budget_bytes(int cache_mb,
@@ -248,7 +253,7 @@ inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
     std::string a(argv[i]);
     if (a == "--cold-moe-pct") {
         if (i + 1 >= argc) {
-            err = "--cold-moe-pct requires an integer in [0, 50]";
+            err = "--cold-moe-pct requires an integer in [0, 100]";
             return -1;
         }
         const char* val = argv[++i];
@@ -256,7 +261,7 @@ inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
         errno = 0;
         long v = std::strtol(val, &endp, 10);
         if (errno != 0 || !endp || *endp != '\0' || v < 0 || v > kDsColdMoeMaxPct) {
-            err = std::string("invalid --cold-moe-pct '") + val + "' (expected integer in [0, 50])";
+            err = std::string("invalid --cold-moe-pct '") + val + "' (expected integer in [0, 100])";
             return -1;
         }
         cfg.cold_pct = static_cast<int>(v);
@@ -304,6 +309,74 @@ inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
             return -1;
         }
         cfg.export_profile_path = argv[++i];
+        return 1;
+    }
+    if (a == "--vram-expert-gb") {
+        if (i + 1 >= argc) {
+            err = "--vram-expert-gb requires a positive number (GB)";
+            return -1;
+        }
+        const char* val = argv[++i];
+        char* endp = nullptr;
+        errno = 0;
+        double v = std::strtod(val, &endp);
+        if (errno != 0 || !endp || *endp != '\0' || v < 0.0 || v > 1024.0) {
+            err = std::string("invalid --vram-expert-gb '") + val + "' (expected number in [0, 1024])";
+            return -1;
+        }
+        cfg.vram_expert_gb = v;
+        return 1;
+    }
+    if (a == "--ds-hybrid-cpu-miss") {
+        cfg.hybrid_cpu_miss = true;
+        return 1;
+    }
+    if (a == "--ds-ram-tier-gb") {
+        if (i + 1 >= argc) {
+            err = "--ds-ram-tier-gb requires a positive number (GB)";
+            return -1;
+        }
+        const char* val = argv[++i];
+        char* endp = nullptr;
+        errno = 0;
+        double v = std::strtod(val, &endp);
+        if (errno != 0 || !endp || *endp != '\0' || v < 0.0 || v > 4096.0) {
+            err = std::string("invalid --ds-ram-tier-gb '") + val + "' (expected number in [0, 4096])";
+            return -1;
+        }
+        cfg.ram_tier_gb = v;
+        return 1;
+    }
+    if (a == "--cold-moe-admit-margin") {
+        if (i + 1 >= argc) {
+            err = "--cold-moe-admit-margin requires a non-negative integer";
+            return -1;
+        }
+        const char* val = argv[++i];
+        char* endp = nullptr;
+        errno = 0;
+        unsigned long v = std::strtoul(val, &endp, 10);
+        if (errno != 0 || !endp || *endp != '\0' || v > 65535u) {
+            err = std::string("invalid --cold-moe-admit-margin '") + val + "' (expected integer in [0, 65535])";
+            return -1;
+        }
+        cfg.admit_margin = static_cast<uint32_t>(v);
+        return 1;
+    }
+    if (a == "--cold-moe-max-promotes") {
+        if (i + 1 >= argc) {
+            err = "--cold-moe-max-promotes requires a non-negative integer";
+            return -1;
+        }
+        const char* val = argv[++i];
+        char* endp = nullptr;
+        errno = 0;
+        unsigned long v = std::strtoul(val, &endp, 10);
+        if (errno != 0 || !endp || *endp != '\0' || v > 65535u) {
+            err = std::string("invalid --cold-moe-max-promotes '") + val + "' (expected integer in [0, 65535])";
+            return -1;
+        }
+        cfg.max_promotes_per_step = static_cast<uint32_t>(v);
         return 1;
     }
     return 0;
@@ -517,6 +590,21 @@ inline bool save_ds_expert_profile(const std::string& path,
     return true;
 }
 
+inline int compute_ds_cold_pct_for_vram_budget(uint64_t vram_budget_bytes,
+                                                uint64_t total_expert_bytes,
+                                                int n_experts,
+                                                int min_static_hot = 0) noexcept {
+    if (n_experts <= 0 || total_expert_bytes == 0ull) return 0;
+    const uint64_t per_expert = total_expert_bytes / static_cast<uint64_t>(n_experts);
+    if (per_expert == 0ull) return 0;
+    int hot_count = static_cast<int>(vram_budget_bytes / per_expert);
+    if (hot_count < min_static_hot) hot_count = min_static_hot;
+    if (hot_count >= n_experts) return 0;
+    int cold_count = n_experts - hot_count;
+    int pct = (cold_count * 100 + n_experts - 1) / n_experts;
+    return std::clamp(pct, 0, 100);
+}
+
 struct DsColdMoeLayerPlan {
     int layer = 0;
     uint32_t n_experts = 0;
@@ -588,7 +676,7 @@ struct DsColdMoePlan {
             if (plan.parity_split) {
                 const uint32_t half_e = n_experts >> 1;
                 uint32_t n_cold_half = (half_e * static_cast<uint32_t>(plan.cold_pct)) / 100u;
-                if (n_cold_half >= half_e) n_cold_half = half_e - 1u;
+                if (n_cold_half > half_e) n_cold_half = half_e;
                 const uint32_t n_hot_half = half_e - n_cold_half;
                 lp.n_hot = n_hot_half * 2u;
                 lp.n_cold = n_cold_half * 2u;
@@ -627,7 +715,7 @@ struct DsColdMoePlan {
                 }
             } else {
                 uint32_t n_cold = (n_experts * static_cast<uint32_t>(plan.cold_pct)) / 100u;
-                if (n_cold >= n_experts) n_cold = n_experts - 1u;
+                if (n_cold > n_experts) n_cold = n_experts;
                 const uint32_t n_hot = n_experts - n_cold;
                 lp.n_hot = n_hot;
                 lp.n_cold = n_cold;
@@ -1256,6 +1344,8 @@ public:
         uint64_t promotions = 0;
         uint64_t evictions = 0;
         uint64_t rollbacks = 0;
+        uint64_t admission_rejects = 0;
+        uint64_t rate_limit_rejects = 0;
         uint64_t decays = 0;
     };
 
@@ -1286,6 +1376,10 @@ private:
     uint64_t epoch_ = 1;
     uint64_t access_ops_ = 0;
     Stats stats_{};
+    std::vector<uint16_t> global_freq_;
+    uint32_t step_promotes_ = 0;
+    uint32_t admit_margin_ = 0;
+    uint32_t max_promotes_per_step_ = 0;
 
     void maybe_decay_frequencies() noexcept {
         ++access_ops_;
@@ -1324,6 +1418,10 @@ public:
         epoch_ = 1;
         access_ops_ = 0;
         stats_ = Stats{};
+        global_freq_.clear();
+        step_promotes_ = 0;
+        admit_margin_ = 0;
+        max_promotes_per_step_ = 0;
     }
 
     void init(const DsColdMoePlan& plan, uint64_t budget_bytes, uint64_t slot_stride_bytes,
@@ -1361,6 +1459,7 @@ public:
         slot_pin_epoch_.assign(dyn_slots_, 0ull);
         dirty_layers_.assign(static_cast<size_t>(num_layers_), 1u);
         dirty_ = true;
+        global_freq_.assign(static_cast<size_t>(num_layers_) * static_cast<size_t>(n_experts_), 0u);
     }
 
     bool active() const noexcept { return dyn_slots_ > 0u && !h_expert_to_slot_.empty(); }
@@ -1389,6 +1488,72 @@ public:
 
     void begin_step() noexcept {
         ++epoch_;
+        step_promotes_ = 0;
+    }
+
+    void set_admission_params(uint32_t margin, uint32_t max_promotes) noexcept {
+        admit_margin_ = margin;
+        max_promotes_per_step_ = max_promotes;
+    }
+
+    void record_access(int layer, uint32_t orig_e) noexcept {
+        if (!valid_coord(layer, orig_e)) return;
+        const size_t idx = flat_index(layer, orig_e);
+        if (idx < global_freq_.size()) {
+            if (global_freq_[idx] < std::numeric_limits<uint16_t>::max())
+                ++global_freq_[idx];
+            ++access_ops_;
+            if ((access_ops_ % kDecayInterval) == 0ull) {
+                for (auto& f : global_freq_) f >>= 1;
+                ++stats_.decays;
+            }
+        }
+    }
+
+    bool should_admit(int layer, uint32_t orig_e) const noexcept {
+        if (!active() || !valid_coord(layer, orig_e)) return false;
+        if (max_promotes_per_step_ > 0 && step_promotes_ >= max_promotes_per_step_) return false;
+
+        const uint32_t parity_bit = orig_e & 1u;
+        auto parity_ok = [&](int s) noexcept -> bool {
+            return !parity_split_ || ((static_cast<uint32_t>(s) & 1u) == parity_bit);
+        };
+
+        bool has_free = false;
+        for (uint32_t s = 0; s < dyn_slots_; ++s) {
+            if (parity_ok(static_cast<int>(s)) && slot_owner_[s] < 0) {
+                has_free = true;
+                break;
+            }
+        }
+        if (has_free) return true;
+
+        if (admit_margin_ == 0) return true;
+
+        const size_t cand_idx = flat_index(layer, orig_e);
+        const uint16_t cand_freq = (cand_idx < global_freq_.size()) ? global_freq_[cand_idx] : 0u;
+
+        uint16_t min_victim_freq = std::numeric_limits<uint16_t>::max();
+        bool found_victim = false;
+        for (uint32_t s = 0; s < dyn_slots_; ++s) {
+            if (!parity_ok(static_cast<int>(s))) continue;
+            if (slot_owner_[s] < 0) continue;
+            if (slot_pin_epoch_[s] >= epoch_) continue;
+            const uint16_t vf = (static_cast<size_t>(slot_owner_[s]) < global_freq_.size())
+                ? global_freq_[static_cast<size_t>(slot_owner_[s])] : 0u;
+            if (vf < min_victim_freq) {
+                min_victim_freq = vf;
+                found_victim = true;
+            }
+        }
+        if (!found_victim) return false;
+        return cand_freq > static_cast<uint32_t>(min_victim_freq) + admit_margin_;
+    }
+
+    uint16_t global_freq(int layer, uint32_t orig_e) const noexcept {
+        if (!valid_coord(layer, orig_e)) return 0;
+        const size_t idx = flat_index(layer, orig_e);
+        return (idx < global_freq_.size()) ? global_freq_[idx] : 0u;
     }
 
     int32_t lookup_slot(int layer, uint32_t orig_e) const noexcept {
@@ -1562,6 +1727,44 @@ public:
                           FillFn&& fill_slot,
                           bool protect_current_epoch = true) {
         return promote(layer, orig_e, std::forward<FillFn>(fill_slot), [](int) {}, protect_current_epoch);
+    }
+
+    template<class FillFn, class RollbackFn>
+    PromoteResult promote_admitted(int layer, uint32_t orig_e,
+                                   FillFn&& fill_slot,
+                                   RollbackFn&& rollback_slot,
+                                   bool protect_current_epoch = true) {
+        PromoteResult res{};
+        if (!active() || !valid_coord(layer, orig_e)) return res;
+        const int32_t cur = lookup_slot(layer, orig_e);
+        if (cur >= 0) {
+            res.already_resident = true;
+            const int32_t nh = static_cast<int32_t>(layer_n_hot_[static_cast<size_t>(layer)]);
+            if (cur >= nh) {
+                res.dyn_slot = cur - nh;
+                record_hit(layer, orig_e);
+            }
+            return res;
+        }
+        if (!should_admit(layer, orig_e)) {
+            if (max_promotes_per_step_ > 0 && step_promotes_ >= max_promotes_per_step_)
+                ++stats_.rate_limit_rejects;
+            else
+                ++stats_.admission_rejects;
+            res.dyn_slot = -1;
+            return res;
+        }
+        res = promote(layer, orig_e, std::forward<FillFn>(fill_slot),
+                      std::forward<RollbackFn>(rollback_slot), protect_current_epoch);
+        if (res.dyn_slot >= 0) ++step_promotes_;
+        return res;
+    }
+
+    template<class FillFn>
+    PromoteResult promote_admitted(int layer, uint32_t orig_e,
+                                   FillFn&& fill_slot,
+                                   bool protect_current_epoch = true) {
+        return promote_admitted(layer, orig_e, std::forward<FillFn>(fill_slot), [](int) {}, protect_current_epoch);
     }
 
     // Invoke `sync_layer_fn(layer, row_ptr, n_experts)` for each dirty layer and clear dirty bits.
