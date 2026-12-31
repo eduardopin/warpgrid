@@ -991,6 +991,10 @@ public:
     void read_slice(const std::string& name, size_t byte_off, void* dst, size_t nbytes) const {
         file_.read_slice(name, byte_off, dst, nbytes);
     }
+    void pread_into(const std::string& name, void* dst, size_t nbytes) const {
+        file_.pread_slice(name, 0, dst, nbytes);
+    }
     void evict_all_pages() const { file_.evict_pages(); }
     size_t num_shards() const { return file_.num_shards(); }
+    const std::string& shard_path(size_t i) const { return file_.shard_path(i); }
 };

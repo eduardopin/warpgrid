@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +44,7 @@ inline constexpr uint64_t kDsColdMoeAutoCapBytes = 2048ull * 1024ull * 1024ull;
 inline constexpr uint64_t kDsColdMoeExplicitFloorBytes = 1024ull * 1024ull * 1024ull;
 
 struct DsColdMoeConfig {
-    int cold_pct = 0;                 // 0..50 (0 = disabled)
+    int cold_pct = 0;                 // 0..100 (0 = disabled unless capped by VRAM)
     int cache_mb = -1;
     std::string nvme_dir;             // backing dir (defaults to rank_cache_dir or /tmp/wg-ds-moe-nvme)
     std::string hot_experts_path;     // optional frequency profile input
@@ -320,7 +321,7 @@ inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
         char* endp = nullptr;
         errno = 0;
         double v = std::strtod(val, &endp);
-        if (errno != 0 || !endp || *endp != '\0' || v < 0.0 || v > 1024.0) {
+        if (errno != 0 || endp == val || *endp != '\0' || !std::isfinite(v) || v < 0.0 || v > 1024.0) {
             err = std::string("invalid --vram-expert-gb '") + val + "' (expected number in [0, 1024])";
             return -1;
         }
@@ -333,15 +334,15 @@ inline int parse_ds_cold_moe_cli_flag(int argc, const char* const* argv, int& i,
     }
     if (a == "--ds-ram-tier-gb") {
         if (i + 1 >= argc) {
-            err = "--ds-ram-tier-gb requires a positive number (GB)";
+            err = "--ds-ram-tier-gb requires a size in GiB (<=0 for auto)";
             return -1;
         }
         const char* val = argv[++i];
         char* endp = nullptr;
         errno = 0;
         double v = std::strtod(val, &endp);
-        if (errno != 0 || !endp || *endp != '\0' || v < 0.0 || v > 4096.0) {
-            err = std::string("invalid --ds-ram-tier-gb '") + val + "' (expected number in [0, 4096])";
+        if (errno != 0 || endp == val || *endp != '\0' || !std::isfinite(v) || v > 4096.0) {
+            err = std::string("invalid --ds-ram-tier-gb '") + val + "' (expected GiB <= 4096, <=0 for auto)";
             return -1;
         }
         cfg.ram_tier_gb = v;
@@ -517,7 +518,7 @@ inline void ds_cold_moe_close_fd(int& fd) noexcept {
 inline bool save_ds_expert_profile(const std::string& path,
                                    int num_layers, int n_experts,
                                    const std::vector<uint64_t>& counts,
-                                   std::string& err) {
+                                   std::string& err, bool include_zeros = false) {
     if (path.empty() || num_layers <= 0 || n_experts <= 0) {
         err = "invalid expert profile export arguments";
         return false;
@@ -542,7 +543,7 @@ inline bool save_ds_expert_profile(const std::string& path,
     for (int l = 0; l < num_layers; ++l) {
         for (int e = 0; e < n_experts; ++e) {
             uint64_t c = counts[static_cast<size_t>(l) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)];
-            if (c > 0ull) oss << l << ' ' << e << ' ' << c << '\n';
+            if (include_zeros || c > 0ull) oss << l << ' ' << e << ' ' << c << '\n';
         }
     }
     const std::string data = oss.str();

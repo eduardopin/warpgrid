@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstring>
 
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
@@ -117,7 +118,7 @@ Q4_PACK_INLINE Bf16x16 unpack(uint32_t w0, uint32_t w1, uint8_t scale_code) {
 }
 
 inline bool is_rdna3_arch(const char* arch) {
-    if (!arch) return false;
+    if (!arch || std::strlen(arch) < 7) return false;
     static constexpr const char* kRdna3[] = {
         "gfx1100", "gfx1101", "gfx1102", "gfx1103",
         "gfx1150", "gfx1151", "gfx1152", "gfx1153"

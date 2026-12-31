@@ -12,6 +12,31 @@
 #include "../src/exl3_math.hpp"
 #include "../src/ds_cold_moe.hpp"
 #include "../src/ds_exl3_cpu_moe.hpp"
+#include "../src/ds_q2_cpu_moe.hpp"
+
+static void bench_q2_pool(uint32_t N, uint32_t K) {
+    std::mt19937 rng(42);
+    std::vector<uint8_t> w(ink::q2_g32_matrix_bytes(N, K));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = i % 9 == 8 ? 0x18 : uint8_t(rng());
+    std::vector<float> x(6 * K, .01f), y(6 * N);
+    printf("\nQ2_G32 persistent pool (%s), %u x %u projection, median of 31 runs\n",
+           ink::q2_g32_active_isa_name(), N, K);
+    for (int threads : {1, 2, 4, 8, 16}) {
+        ink::DsQ2ThreadPool pool(threads);
+        for (uint32_t M : {1u, 6u}) {
+            std::vector<double> samples;
+            for (int i = -3; i < 31; ++i) {
+                std::fill(y.begin(), y.end(), 0.0f);
+                const auto start = std::chrono::steady_clock::now();
+                ink::q2_g32_gemv_threaded(w.data(), N, K, x.data(), M, y.data(), pool);
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                if (i >= 0) samples.push_back(std::chrono::duration<double, std::micro>(elapsed).count());
+            }
+            std::sort(samples.begin(), samples.end());
+            printf("  %2dt M=%u %9.2f us/projection\n", threads, M, samples[samples.size() / 2]);
+        }
+    }
+}
 
 // Bench a full 3-matrix SwiGLU expert (gate + up + down) in EXL3 format.
 static void bench_exl3_full_expert(uint32_t hidden, uint32_t inter, int bits_x2,
@@ -201,6 +226,8 @@ int main() {
 
     const uint32_t hidden = 5120, inter = 2304;
     const int bits_x2 = 6;
+
+    bench_q2_pool(inter, hidden);
 
     // Compute full 3-matrix expert size
     size_t gate_trellis = ink::exl3_trellis_bytes(hidden, inter, bits_x2);

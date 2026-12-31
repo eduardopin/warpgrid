@@ -1,7 +1,138 @@
 #include "../src/ds_q2_cpu_moe.hpp"
 #include "../src/ds_hydra_scheduler.hpp"
 
+#include <filesystem>
+
 namespace ds_hydra50_tests {
+
+inline void test_q2_persistent_pool() {
+    constexpr uint32_t N = 71, K = 139;
+    std::mt19937 rng(77);
+    ink::DsQ2ThreadPool pool(4);
+    std::vector<float> src(N * K), x(6 * K);
+    for (auto& f : src) f = int(rng() % 201) * .01f - 1;
+    for (auto& f : x) f = int(rng() % 201) * .01f - 1;
+    std::vector<uint8_t> w(ink::q2_g32_matrix_bytes(N, K));
+    ink::quantize_f32_to_q2_g32(src.data(), N, K, w.data());
+    for (int rep = 0; rep < 64; ++rep) {
+        uint32_t M = rep % 2 ? 6 : 1;
+        std::vector<float> ref(M * N, .25f), y = ref;
+        ink::q2_g32_gemv_cpu_scalar(w.data(), N, K, x.data(), M, ref.data());
+        if (rep == 32) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ink::q2_g32_gemv_threaded(w.data(), N, K, x.data(), M, y.data(), pool);
+        for (size_t j = 0; j < y.size(); ++j) EXPECT_TRUE(std::abs(y[j] - ref[j]) <= 2e-5);
+    }
+    auto w1 = ink::make_ds_q2_expert(K, N);
+    for (size_t j = 0; j < w1.data.size(); ++j)
+        w1.data[j] = j % 9 == 8 ? 0x28 : uint8_t(rng());
+    auto w2 = w1;
+    w2.data[3] ^= 0xff;
+    std::vector<ink::DsQ2CpuMoeExecutor::ExpertTask> tasks;
+    for (const auto* weight : {&w1, &w2})
+        for (int m = 0; m < 6; ++m) tasks.push_back({ink::ds_q2_view(*weight), .25f, m});
+    std::vector<float> ref(x.size(), .5f), y = ref;
+    ink::DsQ2CpuMoeExecutor serial(1), parallel(4);
+    for (auto& task : tasks) serial.execute(x.data(), 6, K, &task, 1, ref.data(), 1.5f);
+    parallel.execute(x.data(), 6, K, tasks.data(), int(tasks.size()), y.data(), 1.5f);
+    for (size_t j = 0; j < y.size(); ++j) EXPECT_TRUE(std::abs(y[j] - ref[j]) <= 1e-5);
+}
+
+inline void test_q2_ram_lru() {
+    auto a = std::make_shared<ink::DsQ2Expert>(ink::make_ds_q2_expert(128, 128));
+    const size_t bytes = a->data.size();
+    ink::DsQ2RamLruStore cache(2 * bytes);
+    EXPECT_TRUE(!cache.find(0, 3));
+    EXPECT_TRUE(cache.insert(0, 3, a));
+    EXPECT_TRUE(cache.insert(1, 3, a));
+    auto held = cache.find(0, 3);
+    EXPECT_TRUE(held == a);
+    EXPECT_TRUE(cache.insert(1, 4, a));
+    EXPECT_TRUE(!cache.find(1, 3));
+    EXPECT_TRUE(cache.find(0, 3) && cache.find(1, 4));
+    EXPECT_TRUE(cache.insert(1, 4, a));
+    EXPECT_EQ(cache.used_bytes(), 2 * bytes);
+    EXPECT_TRUE(!ink::DsQ2RamLruStore(bytes - 1).insert(0, 3, a));
+}
+
+#ifndef _WIN32
+inline void test_q2_nvme_roundtrip() {
+    auto path = (std::filesystem::temp_directory_path() /
+                 ("wgq2-test-" + std::to_string(::getpid()) + ".wgq2")).string();
+    auto w = ink::make_ds_q2_expert(128, 256);
+    std::iota(w.data.begin(), w.data.end(), uint8_t(0));
+    {
+        ink::DsQ2NvmeStore writer(42, 3, 4, 128, 256);
+        writer.create(path);
+        writer.write_expert(2, 3, w);
+        writer.finish();
+    }
+    {
+        ink::DsQ2NvmeStore bad(41, 3, 4, 128, 256), wrong_dims(42, 3, 4, 256, 128);
+        EXPECT_TRUE(!bad.open_existing(path));
+        EXPECT_TRUE(!wrong_dims.open_existing(path));
+        ink::DsQ2NvmeStore extend(42, 3, 4, 128, 256);
+        EXPECT_TRUE(extend.open_existing(path));
+        EXPECT_TRUE(!extend.contains(0, 0));
+        auto second = w;
+        second.data.back() ^= 1;
+        extend.write_expert(0, 0, second);
+        extend.finish();
+    }
+    ink::DsQ2NvmeStore reader(42, 3, 4, 128, 256);
+    EXPECT_TRUE(reader.open_existing(path));
+    std::atomic<bool> ok{true};
+    auto check = [&](bool last) {
+        auto want = w.data;
+        if (!last) want.back() ^= 1;
+        for (int i = 0; i < 12; ++i) {
+            auto got = reader.read_expert(last ? 2 : 0, last ? 3 : 0);
+            if (got.data != want || got.down_bytes != w.down_bytes) ok = false;
+        }
+    };
+    std::thread t(check, true);
+    check(false);
+    t.join();
+    EXPECT_TRUE(ok.load());
+    std::filesystem::resize_file(path, 41);
+    ink::DsQ2NvmeStore truncated(42, 3, 4, 128, 256);
+    EXPECT_TRUE(!truncated.open_existing(path));
+    std::filesystem::remove(path);
+}
+#endif
+
+inline void test_q2_exl3_conversion() {
+    constexpr uint32_t D = 256, I = 128;
+    std::mt19937 rng(42);
+    std::vector<uint32_t> gate(ink::exl3_trellis_bytes(D, I, 6) / 4),
+                          up(ink::exl3_trellis_bytes(D, I, 5) / 4),
+                          down(ink::exl3_trellis_bytes(I, D, 7) / 4);
+    for (auto* p : {&gate, &up, &down}) for (auto& t : *p) t = rng();
+    std::vector<uint16_t> sd(D), si(I);
+    for (auto* p : {&sd, &si}) for (auto& s : *p) s = 0x3000 + rng() % 1024 + (rng() % 2) * 0x8000;
+    ink::DsExl3RamExpertView src{gate.data(), sd.data(), si.data(), up.data(), sd.data(), si.data(),
+                                down.data(), si.data(), sd.data(), D, I, 6, false};
+    ink::DsQ2ThreadPool pool(3);
+    auto q = ink::convert_exl3_expert_to_q2_g32(src, &pool, 5, 7);
+    auto v = ink::ds_q2_view(q);
+    auto check = [&](const uint32_t* t, const uint16_t* su, const uint16_t* sv, uint32_t N,
+                     uint32_t K, int bits, const uint8_t* packed) {
+        std::vector<float> x(6 * K), ref(6 * N), y(6 * N);
+        for (auto& f : x) f = int(rng() % 201) * .01f - 1;
+        ink::exl3_gemv_cpu(x.data(), t, su, sv, ref.data(), 6, N, K, bits);
+        ink::q2_g32_gemv_cpu_scalar(packed, N, K, x.data(), 6, y.data());
+        double dot = 0, a = 0, b = 0;
+        for (size_t j = 0; j < y.size(); ++j) {
+            dot += ref[j] * y[j];
+            a += ref[j] * ref[j];
+            b += y[j] * y[j];
+        }
+        EXPECT_TRUE(dot / std::sqrt(a * b) > .88);
+        EXPECT_TRUE((a + b - 2 * dot) / a < .25);
+    };
+    check(src.gate_trellis, src.gate_suh, src.gate_svh, I, D, 6, v.gate_q2);
+    check(src.up_trellis, src.up_suh, src.up_svh, I, D, 5, v.up_q2);
+    check(src.down_trellis, src.down_suh, src.down_svh, D, I, 7, v.down_q2);
+}
 
 inline void test_q2_g32_avx2_matches_scalar_multi_m() {
     std::mt19937 rng(42);

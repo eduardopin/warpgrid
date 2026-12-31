@@ -24568,6 +24568,12 @@ int main(int argc, char** argv) {
     run_test("test_ds_cold_moe_vram_budget_and_100pct_cold_cli", ds_exl3_3tier_tests::test_ds_cold_moe_vram_budget_and_100pct_cold_cli);
     run_test("test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf", ds_exl3_3tier_tests::test_ds_cold_vram_cache_exact_freq_admission_vs_unfiltered_zipf);
     run_test("test_ds_exl3_ram_tier2_store_budget_and_nvme_spill", ds_exl3_3tier_tests::test_ds_exl3_ram_tier2_store_budget_and_nvme_spill);
+    run_test("test_q2_persistent_pool", ds_hydra50_tests::test_q2_persistent_pool);
+    run_test("test_q2_ram_lru", ds_hydra50_tests::test_q2_ram_lru);
+#ifndef _WIN32
+    run_test("test_q2_nvme_roundtrip", ds_hydra50_tests::test_q2_nvme_roundtrip);
+#endif
+    run_test("test_q2_exl3_conversion", ds_hydra50_tests::test_q2_exl3_conversion);
     run_test("test_q2_g32_avx2_matches_scalar_multi_m", ds_hydra50_tests::test_q2_g32_avx2_matches_scalar_multi_m);
     run_test("test_q2_g32_cpu_moe_executor_swiglu_and_grouping_parity", ds_hydra50_tests::test_q2_g32_cpu_moe_executor_swiglu_and_grouping_parity);
     run_test("test_q2_g32_quantization_cosine_similarity", ds_hydra50_tests::test_q2_g32_quantization_cosine_similarity);

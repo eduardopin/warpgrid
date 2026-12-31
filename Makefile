@@ -214,6 +214,10 @@ src/rocm/kernels_fitq.o: src/rocm/kernels_fitq.hip src/rocm/kernels_fitq.hpp src
 src/rocm/deepseek_v41_kernels.o: src/rocm/deepseek_v41_kernels.hip src/rocm/deepseek_v41_kernels.hpp
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/deepseek_v41_kernels.hip -o src/rocm/deepseek_v41_kernels.o
 
+# Enable CPU SIMD only on the host side of the DeepSeek dispatch unit.
+DS_Q2_HOST_FLAGS ?= -Xarch_host -march=native
+src/rocm/deepseek_v41_rocm.o: HIPFLAGS += $(DS_Q2_HOST_FLAGS)
+src/rocm/deepseek_v41_rocm.o: src/memory_budget.hpp
 src/rocm/deepseek_v41_rocm.o: src/rocm/deepseek_v41_rocm.hip $(COMMON_HDRS) $(ROCM_HDRS)
 	$(HIPCC) $(HIPFLAGS) -x hip -c src/rocm/deepseek_v41_rocm.hip -o src/rocm/deepseek_v41_rocm.o
 
@@ -451,6 +455,9 @@ endif
 # aarch64/arm64: detects dotprod, fp16, i8mm, and bf16 individually from host CPU features (Apple M*, Snapdragon X/8, RPi 5, RK3588);
 # riscv64: host-tuned RVV 1.0 (-march=rv64gcv) when host supports Vector extension (SpacemiT K1, SG2044, P670), else -march=rv64gc.
 # Override with NOCUDA_SIMD_FLAGS= (e.g. empty for ARMv8.0 RPi 4 or -march=rv64gc for portable scalar RISC-V builds).
+ifneq ($(filter test-nocuda,$(MAKECMDGOALS)),)
+NO_CUDA := 1
+endif
 ifeq ($(NO_CUDA),1)
 NOCUDA_TARGET := warpgrid-nocuda
 NOCUDA_CXX ?= g++

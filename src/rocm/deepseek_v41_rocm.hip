@@ -2,6 +2,10 @@
 #include "rocm/deepseek_v41_kernels.hpp"
 #include "rocm/kernels_exl3.hpp"
 #include "ds_tp_comm.hpp"
+#include "ds_q2_cpu_moe.hpp"
+#include "memory_budget.hpp"
+#include <atomic>
+#include <mutex>
 #include "exl3_math.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
@@ -67,6 +71,73 @@ static void st_to_f32_host(const std::string& dtype, const uint8_t* raw, float* 
         throw std::runtime_error("Unsupported safetensors dtype in ROCm DeepSeek loader: " + dtype);
     }
 }
+
+static std::string expert_prefix(int layer, uint32_t e) {
+    return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(e);
+}
+
+// A shard replacement must invalidate the cache even for identical geometry.
+// Use file identities and timestamps so a hit does not scan the weight data.
+static uint64_t q2_model_fingerprint(const ShardedSafetensors& st) {
+    uint64_t fp = 14695981039346656037ull;
+    for (size_t i = 0; i < st.num_shards(); ++i) {
+        const auto& path = st.shard_path(i);
+        struct stat s{};
+        if (::stat(path.c_str(), &s)) throw std::runtime_error("Cannot stat " + path);
+        const uint64_t meta[] = {uint64_t(s.st_dev), uint64_t(s.st_ino), uint64_t(s.st_size),
+                                 uint64_t(s.st_mtim.tv_sec), uint64_t(s.st_mtim.tv_nsec),
+                                 uint64_t(s.st_ctim.tv_sec), uint64_t(s.st_ctim.tv_nsec)};
+        fp = ds_cold_moe_fnv1a(path.data(), path.size(), fp);
+        fp = ds_cold_moe_fnv1a(meta, sizeof(meta), fp);
+    }
+    return fp;
+}
+
+static DsColdMoePlan build_ds_cold_moe_plan(const ShardedSafetensors& st, const DeepSeekConfig& cfg,
+                                           const DsColdMoeConfig& cold, std::vector<uint64_t>& counts) {
+    const int L = cfg.num_hidden_layers, E = cfg.n_routed_experts;
+    std::string err;
+    if (!load_ds_expert_profile(cold.hot_experts_path, L, E, counts, err)) throw std::runtime_error(err);
+    int pct = cold.cold_pct;
+    if (cold.vram_expert_gb > 0) {
+        // Each hot slot uses one trellis and two FP16 scale vectors per
+        // projection. Widths may differ between projections and layers.
+        uint64_t per_slot = 0;
+        for (int l = 0; l < L; ++l) {
+            const auto prefix = expert_prefix(l, 0);
+            if (!st.has(prefix + ".w1.trellis")) continue;
+            for (const char* suffix : {".w1", ".w3", ".w2"}) {
+                const auto p = prefix + suffix;
+                per_slot += st.info(p + ".trellis").nbytes + st.info(p + ".suh").nbytes +
+                            st.info(p + ".svh").nbytes;
+            }
+        }
+        const uint64_t budget = uint64_t(cold.vram_expert_gb * (1ull << 30));
+        pct = std::max(pct, compute_ds_cold_pct_for_vram_budget(budget, per_slot * E, E));
+    }
+    return DsColdMoePlan::build(L, E, pct, false, &counts);
+}
+
+struct HostExl3Projection {
+    std::vector<uint32_t> trellis;
+    std::vector<uint16_t> suh, svh;
+    uint32_t bits_x2 = 0;
+
+    void read(const ShardedSafetensors& st, const std::string& p, uint32_t K, uint32_t N) {
+        const auto& t = st.info(p + ".trellis");
+        bits_x2 = t.shape.size() == 3 ? exl3_bits_x2_from_trellis_shape(t.shape[2]) : 0;
+        if (!bits_x2 || t.shape[0] != K / 16 || t.shape[1] != N / 16 ||
+            t.nbytes != exl3_trellis_bytes(K, N, bits_x2) ||
+            st.info(p + ".suh").nbytes != K * 2 || st.info(p + ".svh").nbytes != N * 2)
+            throw std::runtime_error("Invalid EXL3 expert shape: " + p);
+        trellis.resize(t.nbytes / 4);
+        suh.resize(K);
+        svh.resize(N);
+        st.pread_into(p + ".trellis", trellis.data(), t.nbytes);
+        st.pread_into(p + ".suh", suh.data(), K * 2);
+        st.pread_into(p + ".svh", svh.data(), N * 2);
+    }
+};
 
 struct RocmWeightBuf {
     const uint8_t* ptr = nullptr;
@@ -276,8 +347,96 @@ struct DeepSeekV41Model::Impl {
     int32_t* d_argmax = nullptr;
     float* d_taps = nullptr;
 
-    uint64_t cold_moe_hits = 0ull;
-    uint64_t cold_moe_misses = 0ull;
+    DsColdMoePlan cold_plan;
+    std::unique_ptr<DsQ2RamLruStore> ram;
+    std::unique_ptr<DsQ2NvmeStore> nvme;
+    std::unique_ptr<DsQ2CpuMoeExecutor> cpu;
+    std::vector<uint64_t> freq;
+    std::mutex freq_mu;
+    std::vector<int32_t> h_topk_ids, h_hot_topk_ids;
+    std::vector<float> h_topk_w, h_norm, h_cold_out;
+    std::vector<std::vector<uint32_t>> cold_slots;
+    std::vector<uint32_t> cold_ids;
+    std::vector<DsQ2CpuMoeExecutor::ExpertTask> tasks;
+    int32_t* d_hot_topk_ids = nullptr;
+    float* d_cold_out = nullptr;
+    std::atomic<uint64_t> cold_moe_hits{0}, cold_moe_ram_hits{0}, cold_moe_nvme_misses{0};
+    uint64_t q2_bytes = 0;
+    uint64_t model_fp = 0;
+
+    void prepare_cold_tiers(const ShardedSafetensors& st, const DeepSeekConfig& cfg,
+                            const DsColdMoeConfig& cold, const std::string& rank_dir,
+                            const std::vector<uint64_t>& counts) {
+        const uint32_t L = cfg.num_hidden_layers, E = cfg.n_routed_experts;
+        const uint32_t D = cfg.hidden_size, I = cfg.expert_intermediate_size;
+        if (!I || I % 128) throw std::runtime_error("Q2 requires 128-aligned intermediate size");
+        const auto dir = ds_cold_moe_resolve_dir(cold, rank_dir);
+        std::filesystem::create_directories(dir);
+        const auto path = (std::filesystem::path(dir) / "hydra50_q2_tier3.wgq2").string();
+        model_fp = q2_model_fingerprint(st);
+        nvme = std::make_unique<DsQ2NvmeStore>(model_fp, L, E, D, I);
+        const bool reused = nvme->open_existing(path);
+        if (!reused) nvme->create(path);
+        q2_bytes = q2_g32_expert_bytes(D, I);
+        std::vector<uint32_t> cold_keys;
+        uint64_t missing = 0;
+        for (const auto& lp : cold_plan.layers) {
+            if (!layers[lp.layer].router_w.valid()) continue;
+            for (auto e : lp.cold_orig) {
+                cold_keys.push_back(lp.layer * E + e);
+                if (!nvme->contains(lp.layer, e)) ++missing;
+            }
+        }
+        if (missing * q2_bytes > std::filesystem::space(dir).available)
+            throw std::runtime_error("Insufficient disk space for Q2 cache in " + dir);
+        std::fprintf(stderr, "[hydra50] %u/%u hot per layer, %zu cold, %llu to bake (%s)\n",
+                     cold_plan.layers.front().n_hot, E, cold_keys.size(),
+                     (unsigned long long)missing, path.c_str());
+        if (missing) {
+            DsQ2ThreadPool pool;
+            HostExl3Projection gate, up, down;
+            for (auto key : cold_keys) {
+                const auto l = key / E, e = key % E;
+                if (nvme->contains(l, e)) continue;
+                const auto p = expert_prefix(l, e);
+                gate.read(st, p + ".w1", D, I);
+                up.read(st, p + ".w3", D, I);
+                down.read(st, p + ".w2", I, D);
+                DsExl3RamExpertView view{gate.trellis.data(), gate.suh.data(), gate.svh.data(),
+                                         up.trellis.data(), up.suh.data(), up.svh.data(),
+                                         down.trellis.data(), down.suh.data(), down.svh.data(),
+                                         D, I, gate.bits_x2, false};
+                nvme->write_expert(l, e, convert_exl3_expert_to_q2_g32(view, &pool, up.bits_x2, down.bits_x2));
+                if (--missing % 512 == 0) {
+                    st.evict_all_pages();
+                    std::fprintf(stderr, "[hydra50] %llu left to bake\n", (unsigned long long)missing);
+                }
+            }
+            st.evict_all_pages();
+        }
+        nvme->finish();
+
+        const uint64_t budget = cold.ram_tier_gb > 0 ? uint64_t(cold.ram_tier_gb * (1ull << 30))
+            : std::min<uint64_t>(12ull << 30, read_mem_available_bytes() * 2 / 5);
+        ram = std::make_unique<DsQ2RamLruStore>(budget);
+        // Among equal frequencies distribute warm entries across layers.
+        std::sort(cold_keys.begin(), cold_keys.end(), [&](uint32_t a, uint32_t b) {
+            if (counts[a] != counts[b]) return counts[a] > counts[b];
+            return a % E == b % E ? a < b : a % E < b % E;
+        });
+        const size_t warm = std::min<uint64_t>(cold_keys.size(), budget / q2_bytes);
+        for (size_t i = warm; i > 0; --i) {
+            const auto l = cold_keys[i - 1] / E, e = cold_keys[i - 1] % E;
+            ram->insert(l, e, std::make_shared<DsQ2Expert>(nvme->read_expert(l, e)));
+        }
+        cpu = std::make_unique<DsQ2CpuMoeExecutor>();
+        cold_slots.resize(E);
+        cold_ids.reserve(E);
+        tasks.reserve(max_chunk);
+        std::fprintf(stderr, "[hydra50] %zu warm (%.2f GiB), %s %dt\n", warm,
+                     double(ram->used_bytes()) / (1ull << 30), q2_g32_active_isa_name(), cpu->num_threads());
+    }
+
     double prof_total_ms = 0.0;
     double prof_hc_ms = 0.0;
     double prof_attn_proj_ms = 0.0;
@@ -438,9 +597,12 @@ struct DeepSeekV41Model::Impl {
 
     RocmWeightBuf load_st_exl3_groups(const ShardedSafetensors& st, const std::string& prefix,
                                       const std::string& suffix, uint32_t total_groups,
-                                      uint32_t g_start, uint32_t g_count) {
-        std::string p0 = prefix + std::to_string(g_start) + suffix;
+                                      uint32_t g_start, uint32_t g_count,
+                                      const std::vector<uint32_t>* hot_orig = nullptr) {
+        if (!g_count) return {};
+        std::string p0 = prefix + std::to_string(hot_orig ? hot_orig->at(0) : g_start) + suffix;
         const auto& mt0 = st.info(p0 + ".trellis");
+        if (mt0.shape.size() != 3) throw std::runtime_error("Invalid grouped EXL3 shape: " + p0);
         uint32_t K = (uint32_t)(mt0.shape[0] * 16);
         uint32_t N = (uint32_t)(mt0.shape[1] * 16);
         uint32_t bits_x2 = exl3_bits_x2_from_trellis_shape(mt0.shape[2]);
@@ -461,9 +623,13 @@ struct DeepSeekV41Model::Impl {
         std::vector<uint8_t> h_t(one_t);
         std::vector<uint16_t> h_suh(K), h_svh(N);
         for (uint32_t i = 0; i < g_count; ++i) {
-            uint32_t g = g_start + i;
-            if (g >= total_groups) break;
+            uint32_t g = hot_orig ? hot_orig->at(i) : g_start + i;
+            if (g >= total_groups) throw std::out_of_range("EXL3 group index");
             std::string pg = prefix + std::to_string(g) + suffix;
+            if (st.info(pg + ".trellis").shape != mt0.shape ||
+                st.info(pg + ".trellis").nbytes != one_t || st.info(pg + ".suh").nbytes != K * 2 ||
+                st.info(pg + ".svh").nbytes != N * 2)
+                throw std::runtime_error("Inconsistent grouped EXL3 projection: " + pg);
             st.read_into(pg + ".trellis", h_t.data(), one_t);
             st.read_into(pg + ".suh", h_suh.data(), (size_t)K * sizeof(uint16_t));
             st.read_into(pg + ".svh", h_svh.data(), (size_t)N * sizeof(uint16_t));
@@ -555,6 +721,163 @@ struct DeepSeekV41Model::Impl {
                                                first_blk, HD, stream);
             }
         }
+    }
+
+    // Read the original IDs exactly once before replacing cold routes with
+    // -1. The stream fence also retires the previous layer's host uploads.
+    const int32_t* prepare_routes(int l, uint32_t T, uint32_t D, uint32_t E, uint32_t K) {
+        if (freq.empty()) return d_topk_ids;
+        const size_t n = size_t(T) * K;
+        h_topk_ids.resize(n);
+        hip_check(hipMemcpyAsync(h_topk_ids.data(), d_topk_ids, n * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream), "moe_ids");
+        if (cpu) {
+            h_topk_w.resize(n);
+            h_norm.resize(size_t(T) * D);
+            hip_check(hipMemcpyAsync(h_topk_w.data(), d_topk_w, n * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream), "moe_weights");
+            hip_check(hipMemcpyAsync(h_norm.data(), d_norm, h_norm.size() * sizeof(float),
+                                     hipMemcpyDeviceToHost, stream), "moe_input");
+        }
+        hip_check(hipStreamSynchronize(stream), "moe_router_sync");
+        {
+            std::lock_guard lock(freq_mu);
+            for (auto e : h_topk_ids)
+                if (uint32_t(e) < E) ++freq[size_t(l) * E + e];
+        }
+        if (!cpu) return d_topk_ids;
+
+        const auto& slots = cold_plan.layers[l].expert_to_hot;
+        h_hot_topk_ids.assign(n, -1);
+        cold_ids.clear();
+        uint64_t hits = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t e = h_topk_ids[i];
+            if (e >= E) continue; // includes router-pruned slots
+            h_hot_topk_ids[i] = slots[e];
+            if (slots[e] >= 0) { ++hits; continue; }
+            if (cold_slots[e].empty()) cold_ids.push_back(e);
+            cold_slots[e].push_back(i);
+        }
+        cold_moe_hits += hits;
+        if (!hits) return nullptr;
+        hip_check(hipMemcpyAsync(d_hot_topk_ids, h_hot_topk_ids.data(), n * sizeof(int32_t),
+                                 hipMemcpyHostToDevice, stream), "moe_hot_ids");
+        return d_hot_topk_ids;
+    }
+
+    void accumulate_cold(int l, uint32_t T, uint32_t D, uint32_t K, float clamp) {
+        if (cold_ids.empty()) return;
+        h_cold_out.assign(size_t(T) * D, 0.0f);
+        // Group repeated verify/prefill routes. Hold just one expert beyond
+        // the LRU budget and charge at most one physical read per group.
+        for (auto e : cold_ids) {
+            auto& routes = cold_slots[e];
+            auto w = ram->find(l, e);
+            const bool miss = !w;
+            if (miss) {
+                w = std::make_shared<DsQ2Expert>(nvme->read_expert(l, e));
+                ram->insert(l, e, w);
+                ++cold_moe_nvme_misses;
+            }
+            cold_moe_ram_hits += routes.size() - size_t(miss);
+            tasks.clear();
+            const auto view = ds_q2_view(*w);
+            for (auto slot : routes) tasks.push_back({view, h_topk_w[slot], int(slot / K)});
+            cpu->execute(h_norm.data(), T, D, tasks.data(), int(tasks.size()), h_cold_out.data(), clamp);
+            routes.clear();
+        }
+        hip_check(hipMemcpyAsync(d_cold_out, h_cold_out.data(), h_cold_out.size() * sizeof(float),
+                                 hipMemcpyHostToDevice, stream), "moe_cold_out");
+        rocm_ds41::launch_add_f32(d_sub, d_cold_out, T * D, stream);
+    }
+
+    void run_moe(const DeepSeekConfig& cfg, int l, uint32_t T, float router_top_p,
+                 int router_min_k, auto mark) {
+        const auto& lw = layers[l];
+        const uint32_t D = cfg.hidden_size, E = cfg.n_routed_experts, K = cfg.num_experts_per_tok;
+        run_linear(lw.router_w, d_norm, d_router_logits, T);
+        rocm_ds41::launch_router_sqrtsoftplus_topk(d_router_logits, lw.router_bias, d_topk_ids,
+            d_topk_w, T, E, K, lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, router_min_k);
+        const int32_t* ids = prepare_routes(l, T, D, E, K);
+
+        const bool shared = lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid();
+        auto launch_shared = [&] {
+            if (!shared) return;
+            rocm_exl3::launch_exl3_dense_gate_up_swiglu(
+                d_norm,
+                lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
+                lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
+                d_xh, d_shexp_g, d_shexp_u, d_shexp_act, T, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp,
+                stream, lw.shexp_gate.exl3_n_major);
+            run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, T);
+        };
+
+        const bool remote = !cpu && expert_pool && comm.tp_size == 1 && expert_pool->has_peer_for_layer(l);
+        bool remote_moe_ok = false;
+        if (remote) {
+            const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
+            const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(cfg.num_experts_per_tok);
+            h_pool_f32.resize(act_elems);
+            h_pool_act_in.resize(act_elems);
+            h_pool_ids.resize(route_elems);
+            h_pool_wts.resize(route_elems);
+            h_pool_out.resize(act_elems);
+            hip_check(hipMemcpyAsync(h_pool_f32.data(), d_norm, act_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_norm");
+            hip_check(hipMemcpyAsync(h_pool_ids.data(), d_topk_ids, route_elems * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "ep_d2h_ids");
+            hip_check(hipMemcpyAsync(h_pool_wts.data(), d_topk_w, route_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_wts");
+            hip_check(hipStreamSynchronize(stream), "ep_sync_router");
+            for (size_t i = 0; i < act_elems; ++i) {
+                h_pool_act_in[i] = ds_f32_to_bf16(h_pool_f32[i]);
+            }
+            uint64_t pool_seq = expert_pool->submit_async(
+                l, T, cfg.num_experts_per_tok,
+                h_pool_act_in.data(), h_pool_ids.data(), h_pool_wts.data());
+            launch_shared();
+            remote_moe_ok = expert_pool->await_or_fallback(pool_seq, h_pool_out.data(), expert_pool_deadline_ms);
+            if (remote_moe_ok) {
+                for (size_t i = 0; i < act_elems; ++i) {
+                    h_pool_f32[i] = ds_bf16_to_f32(h_pool_out[i]);
+                }
+                hip_check(hipMemcpyAsync(d_sub, h_pool_f32.data(), act_elems * sizeof(float), hipMemcpyHostToDevice, stream), "ep_h2d_sub");
+            }
+        }
+        if (!remote_moe_ok) {
+            if (!ids) {
+                // With e_count == 0 both EXL3 launchers would return early.
+                hip_check(hipMemsetAsync(d_sub, 0, size_t(T) * D * sizeof(float), stream), "moe_all_cold");
+            } else {
+                // Signed range checks skip -1. overwrite=true also zeros
+                // individual all-cold rows in a mixed batch.
+                rocm_exl3::launch_exl3_moe_gate_up_swiglu(
+                    d_norm,
+                    lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
+                    lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
+                    lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
+                    lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
+                    ids, d_xh, d_moe_act,
+                    T, K, lw.ffn_gate_exps.rows, D,
+                    lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
+                    d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
+                rocm_exl3::launch_exl3_moe_down_accum(
+                    d_moe_act,
+                    lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
+                    lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
+                    ids, d_topk_w, d_xh, d_sub,
+                    T, K, D, lw.ffn_down_exps.cols,
+                    lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
+                    lw.ffn_down_exps.exl3_n_major, true);
+            }
+            if (comm.tp_size > 1) comm.allreduce_sum_f32(d_sub, size_t(T) * D, stream);
+        }
+        if (cpu) {
+            launch_shared();
+            accumulate_cold(l, T, D, K, cfg.swiglu_clamp_exp);
+        }
+        mark(prof_moe_ms);
+        if (!cpu && !remote) launch_shared();
+        if (shared) rocm_ds41::launch_add_f32(d_sub, d_shexp_out, T * D, stream);
+        mark(prof_shexp_ms);
     }
 
     void run_forward_rows(const DeepSeekConfig& cfg, EngramTable& engram,
@@ -750,89 +1073,7 @@ struct DeepSeekV41Model::Impl {
                     lw.ffn_gate_dense.exl3_n_major);
                 run_linear(lw.ffn_down_dense, d_shexp_act, d_sub, (uint32_t)T);
             } else {
-                run_linear(lw.router_w, d_norm, d_router_logits, (uint32_t)T);
-                rocm_ds41::launch_router_sqrtsoftplus_topk(
-                    d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
-                    (uint32_t)T, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
-                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
-                const bool use_expert_pool = (expert_pool != nullptr && comm.tp_size == 1 && expert_pool->has_peer_for_layer(l));
-                bool remote_moe_ok = false;
-                bool pool_shexp_done = false;
-                if (use_expert_pool) {
-                    const size_t act_elems = static_cast<size_t>(T) * static_cast<size_t>(D);
-                    const size_t route_elems = static_cast<size_t>(T) * static_cast<size_t>(cfg.num_experts_per_tok);
-                    h_pool_f32.resize(act_elems);
-                    h_pool_act_in.resize(act_elems);
-                    h_pool_ids.resize(route_elems);
-                    h_pool_wts.resize(route_elems);
-                    h_pool_out.resize(act_elems);
-                    hip_check(hipMemcpyAsync(h_pool_f32.data(), d_norm, act_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_norm");
-                    hip_check(hipMemcpyAsync(h_pool_ids.data(), d_topk_ids, route_elems * sizeof(int32_t), hipMemcpyDeviceToHost, stream), "ep_d2h_ids");
-                    hip_check(hipMemcpyAsync(h_pool_wts.data(), d_topk_w, route_elems * sizeof(float), hipMemcpyDeviceToHost, stream), "ep_d2h_wts");
-                    hip_check(hipStreamSynchronize(stream), "ep_sync_router");
-                    for (size_t i = 0; i < act_elems; ++i) {
-                        h_pool_act_in[i] = ds_f32_to_bf16(h_pool_f32[i]);
-                    }
-                    uint64_t pool_seq = expert_pool->submit_async(
-                        l, T, cfg.num_experts_per_tok,
-                        h_pool_act_in.data(), h_pool_ids.data(), h_pool_wts.data());
-                    if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
-                        rocm_exl3::launch_exl3_dense_gate_up_swiglu(
-                            d_norm,
-                            lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
-                            lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
-                            d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
-                            (uint32_t)T, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
-                            lw.shexp_gate.exl3_n_major);
-                        run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, (uint32_t)T);
-                        pool_shexp_done = true;
-                    }
-                    remote_moe_ok = expert_pool->await_or_fallback(pool_seq, h_pool_out.data(), expert_pool_deadline_ms);
-                    if (remote_moe_ok) {
-                        for (size_t i = 0; i < act_elems; ++i) {
-                            h_pool_f32[i] = ds_bf16_to_f32(h_pool_out[i]);
-                        }
-                        hip_check(hipMemcpyAsync(d_sub, h_pool_f32.data(), act_elems * sizeof(float), hipMemcpyHostToDevice, stream), "ep_h2d_sub");
-                    }
-                }
-                if (!remote_moe_ok) {
-                    rocm_exl3::launch_exl3_moe_gate_up_swiglu(
-                        d_norm,
-                        lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
-                        lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
-                        lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
-                        lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
-                        d_topk_ids, d_xh, d_moe_act,
-                        (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
-                        lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
-                        d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
-                    rocm_exl3::launch_exl3_moe_down_accum(
-                        d_moe_act,
-                        lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
-                        lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
-                        d_topk_ids, d_topk_w, d_xh, d_sub,
-                        (uint32_t)T, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
-                        lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
-                        lw.ffn_down_exps.exl3_n_major, true);
-                    if (comm.tp_size > 1) {
-                        comm.allreduce_sum_f32(d_sub, (size_t)T * D, stream);
-                    }
-                }
-                pmark(prof_moe_ms, tp);
-                if (pool_shexp_done) {
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, (uint32_t)T * D, stream);
-                } else if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
-                    rocm_exl3::launch_exl3_dense_gate_up_swiglu(
-                        d_norm,
-                        lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
-                        lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
-                        d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
-                        (uint32_t)T, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
-                        lw.shexp_gate.exl3_n_major);
-                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, (uint32_t)T);
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, (uint32_t)T * D, stream);
-                }
-                pmark(prof_shexp_ms, tp);
+                run_moe(cfg, l, T, router_top_p, router_min_k, [&](double& acc) { pmark(acc, tp); });
             }
             rocm_ds41::launch_hc_post_bf16(d_sub, d_streams, d_hc_post, d_hc_comb, d_streams_alt, (uint32_t)T, D, hc, stream);
             std::swap(d_streams, d_streams_alt);
@@ -1011,40 +1252,7 @@ struct DeepSeekV41Model::Impl {
                     lw.ffn_gate_dense.exl3_n_major);
                 run_linear(lw.ffn_down_dense, d_shexp_act, d_sub, 1u);
             } else {
-                run_linear(lw.router_w, d_norm, d_router_logits, 1u);
-                rocm_ds41::launch_router_sqrtsoftplus_topk(
-                    d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
-                    1u, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
-                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
-                rocm_exl3::launch_exl3_moe_gate_up_swiglu(
-                    d_norm,
-                    lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
-                    lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
-                    lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
-                    lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
-                    d_topk_ids, d_xh, d_moe_act,
-                    1u, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
-                    lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
-                    d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
-                rocm_exl3::launch_exl3_moe_down_accum(
-                    d_moe_act,
-                    lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
-                    lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
-                    d_topk_ids, d_topk_w, d_xh, d_sub,
-                    1u, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
-                    lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
-                    lw.ffn_down_exps.exl3_n_major, true);
-                if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
-                    rocm_exl3::launch_exl3_dense_gate_up_swiglu(
-                        d_norm,
-                        lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
-                        lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
-                        d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
-                        1u, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
-                        lw.shexp_gate.exl3_n_major);
-                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, 1u);
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, D, stream);
-                }
+                run_moe(cfg, l, 1u, router_top_p, router_min_k, [](double&) {});
             }
             rocm_ds41::launch_hc_post_bf16(d_sub, d_streams, d_hc_post, d_hc_comb, d_streams_alt, 1u, D, hc, stream);
             std::swap(d_streams, d_streams_alt);
@@ -1241,40 +1449,7 @@ struct DeepSeekV41Model::Impl {
                     lw.ffn_gate_dense.exl3_n_major);
                 run_linear(lw.ffn_down_dense, d_shexp_act, d_sub, N_tot);
             } else {
-                run_linear(lw.router_w, d_norm, d_router_logits, N_tot);
-                rocm_ds41::launch_router_sqrtsoftplus_topk(
-                    d_router_logits, lw.router_bias, d_topk_ids, d_topk_w,
-                    N_tot, (uint32_t)cfg.n_routed_experts, (uint32_t)cfg.num_experts_per_tok,
-                    lw.router_bias ? 1u : 0u, cfg.route_scale, stream, router_top_p, (uint32_t)router_min_k);
-                rocm_exl3::launch_exl3_moe_gate_up_swiglu(
-                    d_norm,
-                    lw.ffn_gate_exps.ptr, lw.ffn_gate_exps.exl3_suh, lw.ffn_gate_exps.exl3_svh,
-                    lw.ffn_gate_exps.exl3_bits_x2, lw.ffn_gate_exps.group_stride_bytes,
-                    lw.ffn_up_exps.ptr, lw.ffn_up_exps.exl3_suh, lw.ffn_up_exps.exl3_svh,
-                    lw.ffn_up_exps.exl3_bits_x2, lw.ffn_up_exps.group_stride_bytes,
-                    d_topk_ids, d_xh, d_moe_act,
-                    N_tot, (uint32_t)cfg.num_experts_per_tok, lw.ffn_gate_exps.rows, D,
-                    lw.ffn_gate_exps.e_start, lw.ffn_gate_exps.e_count, cfg.swiglu_clamp_exp, stream,
-                    d_moe_gtmp, d_moe_utmp, lw.ffn_gate_exps.exl3_n_major);
-                rocm_exl3::launch_exl3_moe_down_accum(
-                    d_moe_act,
-                    lw.ffn_down_exps.ptr, lw.ffn_down_exps.exl3_suh, lw.ffn_down_exps.exl3_svh,
-                    lw.ffn_down_exps.exl3_bits_x2, lw.ffn_down_exps.group_stride_bytes,
-                    d_topk_ids, d_topk_w, d_xh, d_sub,
-                    N_tot, (uint32_t)cfg.num_experts_per_tok, D, lw.ffn_down_exps.cols,
-                    lw.ffn_down_exps.e_start, lw.ffn_down_exps.e_count, stream,
-                    lw.ffn_down_exps.exl3_n_major, true);
-                if (lw.shexp_gate.valid() && lw.shexp_up.valid() && lw.shexp_down.valid()) {
-                    rocm_exl3::launch_exl3_dense_gate_up_swiglu(
-                        d_norm,
-                        lw.shexp_gate.ptr, lw.shexp_gate.exl3_suh, lw.shexp_gate.exl3_svh, lw.shexp_gate.exl3_bits_x2,
-                        lw.shexp_up.ptr, lw.shexp_up.exl3_suh, lw.shexp_up.exl3_svh, lw.shexp_up.exl3_bits_x2,
-                        d_xh, d_shexp_g, d_shexp_u, d_shexp_act,
-                        N_tot, lw.shexp_gate.rows, D, cfg.swiglu_clamp_shexp, stream,
-                        lw.shexp_gate.exl3_n_major);
-                    run_linear(lw.shexp_down, d_shexp_act, d_shexp_out, N_tot);
-                    rocm_ds41::launch_add_f32(d_sub, d_shexp_out, N_tot * D, stream);
-                }
+                run_moe(cfg, l, N_tot, router_top_p, router_min_k, [](double&) {});
             }
             rocm_ds41::launch_hc_post_bf16(d_sub, sa, d_hc_post, d_hc_comb, sb, N_tot, D, hc, stream);
             std::swap(sa, sb);
@@ -1297,7 +1472,7 @@ struct DeepSeekV41Model::Impl {
         hip_check(hipMemcpyAsync(d_batch_pos, h_pos, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_pos");
         hip_check(hipMemcpyAsync(d_batch_tap_rows, h_tap_rows, (size_t)N_tot * sizeof(int32_t), hipMemcpyHostToDevice, stream), "bg_trow");
 
-        if (allow_graph && N_tot <= 8u) {
+        if (allow_graph && freq.empty() && !expert_pool && N_tot <= 8u) {
             int key = (int)N_tot;
             auto it = batch_graphs.find(key);
             if (it != batch_graphs.end() && it->second) {
@@ -1341,7 +1516,62 @@ struct DeepSeekV41Model::Impl {
 };
 
 DeepSeekV41Model::DeepSeekV41Model() : impl_(std::make_unique<Impl>()) {}
-DeepSeekV41Model::~DeepSeekV41Model() = default;
+void DeepSeekV41Model::export_expert_profile(const std::string& path) const {
+    if (tp_rank != 0 || path.empty() || impl_->freq.empty()) return;
+    const int L = cfg.num_hidden_layers, E = cfg.n_routed_experts;
+    std::vector<uint64_t> counts;
+    {
+        std::lock_guard lock(impl_->freq_mu);
+        counts = impl_->freq;
+    }
+    // The evaluation script derives E from the row count, including zeros.
+    std::string err;
+    if (!save_ds_expert_profile(path, L, E, counts, err, true)) throw std::runtime_error(err);
+    for (int l = 0; l < L; ++l) {
+        auto first = counts.begin() + size_t(l) * E;
+        std::sort(first, first + E, std::greater<uint64_t>());
+    }
+    const auto total = std::accumulate(counts.begin(), counts.end(), uint64_t(0));
+    if (!total) return;
+    for (int pct : {6, 10, 15, 25, 40}) {
+        const int k = std::max(1, int(std::nearbyint(E * pct / 100.0)));
+        uint64_t hits = 0;
+        std::vector<double> rates;
+        for (int l = 0; l < L; ++l) {
+            auto first = counts.begin() + size_t(l) * E;
+            const auto n = std::accumulate(first, first + E, uint64_t(0));
+            if (!n) continue;
+            const auto covered = std::accumulate(first, first + k, uint64_t(0));
+            hits += covered;
+            rates.push_back(100.0 * covered / n);
+        }
+        std::sort(rates.begin(), rates.end());
+        const double median = (rates[(rates.size() - 1) / 2] + rates[rates.size() / 2]) / 2;
+        std::fprintf(stderr, "[hydra50] top %d%% (%d) hits=%.2f%% layer min/median/max=%.2f/%.2f/%.2f%%\n",
+                     pct, k, 100.0 * hits / total, rates.front(), median, rates.back());
+    }
+}
+
+DeepSeekV41Model::~DeepSeekV41Model() {
+    if (!impl_ || !impl_->fingerprint || tp_rank != 0) return;
+    if (!cold_moe.export_profile_path.empty()) {
+        try {
+            export_expert_profile(cold_moe.export_profile_path);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[hydra50] profile export failed: %s\n", e.what());
+        }
+    }
+    if (impl_->cold_plan.active()) {
+        ColdMoeMetrics cm;
+        fill_cold_moe_metrics(cm);
+        const auto ram_hits = cm.cpu_executions - cm.ram_lru_misses;
+        const double denom = std::max<uint64_t>(1, cm.total_expert_calls);
+        std::fprintf(stderr, "[hydra50] VRAM hits=%llu (%.2f%%) RAM hits=%llu (%.2f%%) NVMe misses=%llu (%.2f%%)\n",
+                     (unsigned long long)cm.vram_hits, 100.0 * cm.vram_hits / denom,
+                     (unsigned long long)ram_hits, 100.0 * ram_hits / denom,
+                     (unsigned long long)cm.ram_lru_misses, 100.0 * cm.ram_lru_misses / denom);
+    }
+}
 
 void DeepSeekV41Model::load_tokenizer(Tokenizer& tok) const {
     if (!impl_->loaded_path.empty()) {
@@ -1376,6 +1606,8 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
         throw std::runtime_error("Invalid DeepSeek-V4.1 config for ROCm backend");
     }
     impl_->comp_stop_layer = deepseek_v41_comp_stop_layer(cfg);
+    if (cold_moe.enabled() && tp_size > 1)
+        throw std::runtime_error("ROCm Q2 cold experts require a single GPU");
 
     if (tp_size > 1) {
         hip_check(hipSetDevice(tp_rank), "hipSetDevice");
@@ -1386,6 +1618,18 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
 
     ShardedSafetensors st;
     st.open_dir(model_path);
+    std::vector<uint64_t> counts;
+    if (cold_moe.enabled()) {
+        impl_->cold_plan = build_ds_cold_moe_plan(st, cfg, cold_moe, counts);
+        if (impl_->cold_plan.active()) {
+            cold_moe.hybrid_cpu_miss = true;
+            impl_->ep_plan = {0, int(impl_->cold_plan.layers.front().n_hot)};
+        }
+    }
+    if (cold_moe.enabled() || !cold_moe.export_profile_path.empty()) {
+        impl_->freq.resize(size_t(cfg.num_hidden_layers) * cfg.n_routed_experts);
+        use_cuda_graph = false;
+    }
 
     if (!engram_path.empty()) {
         engram.open(engram_path, 131072);
@@ -1456,18 +1700,15 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
             if (st.has(p + "ffn.gate.bias")) {
                 lw.router_bias = impl_->load_st_f32(st, p + "ffn.gate.bias");
             }
-            lw.ffn_gate_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w1",
-                                                          (uint32_t)cfg.n_routed_experts,
-                                                          (uint32_t)impl_->ep_plan.e_start,
-                                                          (uint32_t)impl_->ep_plan.e_count);
-            lw.ffn_up_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w3",
-                                                        (uint32_t)cfg.n_routed_experts,
-                                                        (uint32_t)impl_->ep_plan.e_start,
-                                                        (uint32_t)impl_->ep_plan.e_count);
-            lw.ffn_down_exps = impl_->load_st_exl3_groups(st, p + "ffn.experts.", ".w2",
-                                                          (uint32_t)cfg.n_routed_experts,
-                                                          (uint32_t)impl_->ep_plan.e_start,
-                                                          (uint32_t)impl_->ep_plan.e_count);
+            const auto* lp = impl_->cold_plan.active() ? &impl_->cold_plan.layers[l] : nullptr;
+            auto load_routed = [&](const char* suffix) {
+                return impl_->load_st_exl3_groups(st, p + "ffn.experts.", suffix, cfg.n_routed_experts,
+                    lp ? 0 : impl_->ep_plan.e_start, lp ? lp->n_hot : impl_->ep_plan.e_count,
+                    lp ? &lp->hot_orig : nullptr);
+            };
+            lw.ffn_gate_exps = load_routed(".w1");
+            lw.ffn_up_exps = load_routed(".w3");
+            lw.ffn_down_exps = load_routed(".w2");
             if (st.has(p + "ffn.shared_experts.w1.trellis")) {
                 lw.shexp_gate = impl_->load_st_exl3(st, p + "ffn.shared_experts.w1");
                 lw.shexp_up = impl_->load_st_exl3(st, p + "ffn.shared_experts.w3");
@@ -1587,6 +1828,10 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     impl_->d_router_logits = impl_->alloc_dev<float>(Tmax * E);
     impl_->d_topk_ids = impl_->alloc_dev<int32_t>(Tmax * Ktop);
     impl_->d_topk_w = impl_->alloc_dev<float>(Tmax * Ktop);
+    if (impl_->cold_plan.active()) {
+        impl_->d_hot_topk_ids = impl_->alloc_dev<int32_t>(Tmax * Ktop);
+        impl_->d_cold_out = impl_->alloc_dev<float>(Tmax * D);
+    }
     impl_->d_moe_act = impl_->alloc_dev<float>(Tmax * Ktop * Ie);
     impl_->d_moe_gtmp = impl_->alloc_dev<float>(Tmax * Ktop * Ie);
     impl_->d_moe_utmp = impl_->alloc_dev<float>(Tmax * Ktop * Ie);
@@ -1698,6 +1943,11 @@ void DeepSeekV41Model::load(const std::string& model_path, int max_seq, int max_
     mix((uint64_t)cfg.n_routed_experts);
     mix((uint64_t)cfg.hidden_size);
     mix((uint64_t)cfg.vocab_size);
+    if (impl_->cold_plan.active()) {
+        impl_->prepare_cold_tiers(st, cfg, cold_moe, rank_cache_dir, counts);
+        mix(impl_->model_fp);
+        mix(impl_->cold_plan.fingerprint);
+    }
     impl_->fingerprint = fp;
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
     int dev_idx = 0;
@@ -1757,9 +2007,12 @@ uint64_t DeepSeekV41Model::slot_state_fingerprint() const { return impl_->finger
 
 void DeepSeekV41Model::fill_cold_moe_metrics(ColdMoeMetrics& cm) const {
     cm.available = true;
-    cm.active = cold_moe.enabled();
-    cm.vram_hits = impl_->cold_moe_hits;
-    cm.ram_lru_misses = impl_->cold_moe_misses;
+    cm.active = impl_->cold_plan.active();
+    cm.vram_hits = impl_->cold_moe_hits.load();
+    cm.ram_lru_misses = impl_->cold_moe_nvme_misses.load();
+    cm.cpu_executions = impl_->cold_moe_ram_hits.load() + cm.ram_lru_misses;
+    cm.total_expert_calls = cm.vram_hits + cm.cpu_executions;
+    cm.nvme_bytes_read = cm.ram_lru_misses * impl_->q2_bytes;
 }
 
 void DeepSeekV41Model::fill_cache_storage_metrics(CacheStorageMetrics&) const {}
@@ -1857,7 +2110,9 @@ int32_t DeepSeekV41Model::forward_and_greedy(const int32_t* h_tokens, int T, int
         hip_check(hipMemcpyAsync(impl_->d_pos, &pos_i32, sizeof(int32_t), hipMemcpyHostToDevice, impl_->stream), "g_pos");
 
         auto it = impl_->decode_graphs.find(slot_id);
-        if (it != impl_->decode_graphs.end() && it->second) {
+        if (!impl_->freq.empty()) {
+            impl_->run_decode_t1_body(cfg, slot_id, router_top_p, router_min_k);
+        } else if (it != impl_->decode_graphs.end() && it->second) {
             hip_check(hipGraphLaunch(it->second, impl_->stream), "hipGraphLaunch");
         } else if (impl_->decode_graph_warmup[slot_id] == 0) {
             impl_->run_decode_t1_body(cfg, slot_id, router_top_p, router_min_k);
@@ -2535,7 +2790,7 @@ bool DeepSeekV41Model::eval_routed_experts(
     if (!impl_ || !act_bf16 || !ids || !weights || !out_bf16) return false;
     if (layer_idx < 0 || layer_idx >= static_cast<int>(impl_->layers.size())) return false;
     if (T <= 0 || T > impl_->max_chunk || K <= 0 || K != cfg.num_experts_per_tok) return false;
-    if (impl_->comm.tp_size > 1) return false;
+    if (impl_->comm.tp_size > 1 || impl_->cold_plan.active()) return false;
     const auto& lw = impl_->layers[static_cast<size_t>(layer_idx)];
     if (!lw.ffn_gate_exps.valid() || !lw.ffn_up_exps.valid() || !lw.ffn_down_exps.valid()) return false;
     std::lock_guard<std::mutex> lk(impl_->expert_pool_eval_mu);

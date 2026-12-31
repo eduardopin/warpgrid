@@ -3,7 +3,19 @@
 // Clean-room Apache-2.0. Symmetric 4-level Lloyd-Max Gaussian codebook with
 // OCP FP8 E4M3FN group scales. High-throughput AVX2+FMA fused GEMV kernel.
 
-#include "exl3_math.hpp"
+#include "ds_exl3_cpu_moe.hpp"
+#include <list>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,7 +29,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 #include <immintrin.h>
 #endif
 
@@ -152,41 +164,6 @@ inline void quantize_f32_to_q2_g32(const float* src, uint32_t N, uint32_t K,
     }
 }
 
-// --- Trans-quantizer: EXL3 blob -> Q2_G32_SYM (offline load-time repack) ---
-// Decodes EXL3 trellis to FP32 then re-quantizes to Q2_G32.
-
-inline void transquant_exl3_to_q2_g32(const uint32_t* trellis, const uint16_t* suh,
-                                       const uint16_t* svh, uint32_t N, uint32_t K,
-                                       int bits_x2, uint8_t* q2_dst) noexcept {
-    std::vector<float> fp32_mat(static_cast<size_t>(N) * K, 0.0f);
-
-#if !defined(WARPGRID_NO_CUDA) || defined(__AVX2__)
-    // Use whatever GEMV path is available to decode the trellis
-#endif
-
-    // Simple scalar decode path
-    const uint32_t tiles_k = K / 16u;
-    const uint32_t tiles_n = N / 16u;
-    const size_t tw = static_cast<size_t>(ink::exl3_tile_words(static_cast<uint32_t>(bits_x2)));
-
-    for (uint32_t tk = 0; tk < tiles_k; ++tk) {
-        for (uint32_t tn = 0; tn < tiles_n; ++tn) {
-            float tile[16][16];
-            ink::exl3_decode_tile_cpu(trellis + (static_cast<size_t>(tk) * tiles_n + tn) * tw,
-                                     bits_x2, tile);
-            for (int r = 0; r < 16; ++r) {
-                float su = ink::exl3_f16_bits_to_f32(suh[tk * 16u + static_cast<uint32_t>(r)]);
-                for (int c = 0; c < 16; ++c) {
-                    float sv = ink::exl3_f16_bits_to_f32(svh[tn * 16u + static_cast<uint32_t>(c)]);
-                    fp32_mat[static_cast<size_t>(tn * 16u + static_cast<uint32_t>(c)) * K +
-                             static_cast<size_t>(tk * 16u + static_cast<uint32_t>(r))] = tile[r][c] * su * sv;
-                }
-            }
-        }
-    }
-    quantize_f32_to_q2_g32(fp32_mat.data(), N, K, q2_dst);
-}
-
 // --- Scalar GEMV fallback ---
 
 inline void q2_g32_gemv_cpu_scalar(const uint8_t* w_q2, uint32_t N, uint32_t K,
@@ -307,7 +284,7 @@ inline void q2_g32_gemv_cpu_avx512(const uint8_t* w_q2, uint32_t N, uint32_t K,
 // High-throughput AVX2+FMA Q2_G32 GEMV using vpermps for 4-entry codebook lookup.
 // Decodes all 32 weights of a group ONCE into 4 YMM registers, shares across M tokens,
 // and performs only ONE horizontal reduction per output row (zero heap allocs).
-#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#if defined(__AVX2__) && defined(__FMA__)
 inline void q2_g32_gemv_cpu_avx2(const uint8_t* w_q2, uint32_t N, uint32_t K,
                                   const float* x, uint32_t M, float* y,
                                   uint32_t y_stride = 0) noexcept {
@@ -398,7 +375,7 @@ inline void q2_g32_gemv_cpu_avx2(const uint8_t* w_q2, uint32_t N, uint32_t K,
 inline const char* q2_g32_active_isa_name() noexcept {
 #if defined(__AVX512F__)
     return "avx512f";
-#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#elif defined(__AVX2__) && defined(__FMA__)
     return "avx2+fma";
 #else
     return "scalar";
@@ -411,50 +388,106 @@ inline void q2_g32_gemv_dispatch(const uint8_t* w_q2, uint32_t N, uint32_t K,
                                  uint32_t y_stride = 0) noexcept {
 #if defined(__AVX512F__)
     q2_g32_gemv_cpu_avx512(w_q2, N, K, x, M, y, y_stride);
-#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#elif defined(__AVX2__) && defined(__FMA__)
     q2_g32_gemv_cpu_avx2(w_q2, N, K, x, M, y, y_stride);
 #else
     q2_g32_gemv_cpu_scalar(w_q2, N, K, x, M, y, y_stride);
 #endif
 }
 
-// --- Threaded GEMV: splits rows across threads (preserves [M x N] stride for M > 1) ---
-
-inline void q2_g32_gemv_threaded(const uint8_t* w_q2, uint32_t N, uint32_t K,
-                                  const float* x, uint32_t M, float* y,
-                                  int n_threads) noexcept {
-    if (n_threads <= 1) {
-        q2_g32_gemv_dispatch(w_q2, N, K, x, M, y, N);
-        return;
-    }
-
-    const size_t row_bytes = q2_g32_row_bytes(K);
-    std::vector<std::thread> threads;
-    threads.reserve(static_cast<size_t>(n_threads - 1));
-
-    for (int tid = 0; tid < n_threads; ++tid) {
-        uint32_t row_begin = static_cast<uint32_t>((static_cast<uint64_t>(N) * tid) / n_threads);
-        uint32_t row_end = static_cast<uint32_t>((static_cast<uint64_t>(N) * (tid + 1)) / n_threads);
-        if (row_begin >= row_end) continue;
-
-        auto work = [=]() {
-            q2_g32_gemv_dispatch(w_q2 + static_cast<size_t>(row_begin) * row_bytes,
-                                row_end - row_begin, K, x, M,
-                                y + row_begin, N);
-        };
-
-        if (tid < n_threads - 1) {
-            threads.emplace_back(work);
-        } else {
-            work();
+// Single submitting thread. The caller owns stripe zero. Publishing a new
+// generation releases the job, and the last completion releases its results.
+class DsQ2ThreadPool {
+public:
+    explicit DsQ2ThreadPool(int threads = 0) {
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        count_ = threads > 0 ? std::min(threads, 64) : std::clamp(hw / 2, 1, 16);
+        try {
+            for (int i = 1; i < count_; ++i)
+                workers_.emplace_back([this, i] { worker(i); });
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
-    for (auto& t : threads) t.join();
+
+    ~DsQ2ThreadPool() { shutdown(); }
+    DsQ2ThreadPool(const DsQ2ThreadPool&) = delete;
+    DsQ2ThreadPool& operator=(const DsQ2ThreadPool&) = delete;
+    int num_threads() const noexcept { return count_; }
+
+    template<class F>
+    void run(const F& job) noexcept {
+        if (count_ == 1) { job(0, 1); return; }
+        ctx_ = &job;
+        fn_ = [](const void* p, int i, int n) { (*static_cast<const F*>(p))(i, n); };
+        remaining_.store(count_ - 1, std::memory_order_relaxed);
+        publish();
+        job(0, count_);
+        for (int spin = 0; ; ++spin) {
+            const auto left = remaining_.load(std::memory_order_acquire);
+            if (!left) break;
+            if (spin < 2000) pause();
+            else remaining_.wait(left, std::memory_order_acquire);
+        }
+    }
+
+private:
+    static void pause() noexcept {
+#if defined(__i386__) || defined(__x86_64__)
+        __builtin_ia32_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
+    void publish() noexcept {
+        generation_.fetch_add(1, std::memory_order_release);
+        generation_.notify_all();
+    }
+    void shutdown() noexcept {
+        fn_ = nullptr;
+        publish();
+        for (auto& w : workers_) w.join();
+    }
+    void worker(int i) noexcept {
+        uint32_t seen = 0;
+        for (;;) {
+            for (int spin = 0; spin < 2000 &&
+                 generation_.load(std::memory_order_relaxed) == seen; ++spin) pause();
+            generation_.wait(seen, std::memory_order_acquire);
+            seen = generation_.load(std::memory_order_acquire);
+            if (!fn_) return;
+            fn_(ctx_, i, count_);
+            if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                remaining_.notify_one();
+        }
+    }
+    int count_ = 1;
+    std::vector<std::thread> workers_;
+    const void* ctx_ = nullptr;
+    void (*fn_)(const void*, int, int) = nullptr;
+    alignas(64) std::atomic<uint32_t> generation_{0};
+    alignas(64) std::atomic<uint32_t> remaining_{0};
+};
+
+inline void q2_g32_gemv_threaded(const uint8_t* w, uint32_t N, uint32_t K,
+                                 const float* x, uint32_t M, float* y, DsQ2ThreadPool& pool) noexcept {
+    pool.run([=](int tid, int n) {
+        const uint32_t lo = uint64_t(N) * tid / n, hi = uint64_t(N) * (tid + 1) / n;
+        if (lo < hi)
+            q2_g32_gemv_dispatch(w + lo * q2_g32_row_bytes(K), hi - lo, K, x, M, y + lo, N);
+    });
 }
 
-// Note: threaded y output layout is [M x N] with y offset by row_begin columns.
-// The caller must handle output layout appropriately. For the full-matrix case
-// the simpler per-row offset works because y[m*N + row] is contiguous in row.
+// Keep the original entry point for callers that select a thread count.
+inline void q2_g32_gemv_threaded(const uint8_t* w, uint32_t N, uint32_t K,
+                                 const float* x, uint32_t M, float* y, int threads) {
+    if (threads <= 1) return q2_g32_gemv_dispatch(w, N, K, x, M, y);
+    thread_local std::unique_ptr<DsQ2ThreadPool> pool;
+    if (!pool || pool->num_threads() != std::min(threads, 64))
+        pool = std::make_unique<DsQ2ThreadPool>(threads);
+    q2_g32_gemv_threaded(w, N, K, x, M, y, *pool);
+}
 
 // --- SiLU ---
 
@@ -482,6 +515,277 @@ struct DsQ2RamExpertView {
 
     bool valid() const noexcept { return gate_q2 && up_q2 && down_q2; }
 };
+
+using DsQ2Expert = DsQ2RamExpertBlob;
+
+inline DsQ2Expert make_ds_q2_expert(uint32_t hidden, uint32_t inter) {
+    DsQ2Expert w;
+    w.hidden = hidden;
+    w.intermediate = inter;
+    w.gate_bytes = w.up_bytes = q2_g32_matrix_bytes(inter, hidden);
+    w.down_bytes = q2_g32_matrix_bytes(hidden, inter);
+    w.data.resize(w.gate_bytes + w.up_bytes + w.down_bytes);
+    return w;
+}
+
+inline DsQ2RamExpertView ds_q2_view(const DsQ2Expert& w) {
+    const auto* gate = w.data.data();
+    return {gate, gate + w.gate_bytes, gate + w.gate_bytes + w.up_bytes, w.hidden, w.intermediate};
+}
+
+// Fold both normalized Hadamards into the projection before packing it.
+// Each worker decodes a 128x128 block, independent of the model size.
+inline void transquant_exl3_to_q2_g32(const uint32_t* trellis, const uint16_t* suh,
+                                      const uint16_t* svh, uint32_t N, uint32_t K,
+                                      int bits_x2, uint8_t* dst, bool n_major = false,
+                                      DsQ2ThreadPool* pool = nullptr) {
+    if (!trellis || !suh || !svh || !dst || !N || !K || (N % 128) || (K % 128) ||
+        !exl3_is_valid_bits_x2(bits_x2))
+        throw std::invalid_argument("Invalid EXL3 projection for Q2 conversion");
+    const size_t words = exl3_tile_words(bits_x2);
+    auto convert = [=](int tid, int threads) {
+        alignas(64) float block[128][128];
+        float tile[16][16];
+        for (uint32_t b = tid; b < (N / 128) * (K / 128); b += threads) {
+            const uint32_t nb = b / (K / 128), kb = b % (K / 128);
+            for (uint32_t k = 0; k < 8; ++k) {
+                const size_t tk = kb * 8 + k;
+                for (uint32_t n = 0; n < 8; ++n) {
+                    const size_t idx = n_major ? (nb * (K / 16) + tk) * 8 + n
+                                               : tk * (N / 16) + nb * 8 + n;
+                    exl3_decode_tile_cpu_fast(trellis + idx * words, bits_x2, tile);
+                    for (int r = 0; r < 16; ++r)
+                        for (int c = 0; c < 16; ++c)
+                            block[n * 16 + c][k * 16 + r] = tile[r][c];
+                }
+            }
+            // Unnormalized column butterflies. Apply 1/sqrt(128) below.
+            for (int len = 1; len < 128; len *= 2) {
+                for (int i = 0; i < 128; i += 2 * len) {
+                    for (int j = i; j < i + len; ++j) {
+                        for (int k = 0; k < 128; ++k) {
+                            const float a = block[j][k], c = block[j + len][k];
+                            block[j][k] = a + c;
+                            block[j + len][k] = a - c;
+                        }
+                    }
+                }
+            }
+            float su[128];
+            for (int k = 0; k < 128; ++k) su[k] = exl3_f16_bits_to_f32(suh[kb * 128 + k]);
+            for (uint32_t n = 0; n < 128; ++n) {
+                const uint32_t row = nb * 128 + n;
+                const float sv = exl3_f16_bits_to_f32(svh[row]) * 0.08838834764831845f;
+                exl3_fwht128_cpu(block[n], 128);
+                for (int k = 0; k < 128; ++k) block[n][k] *= su[k] * sv;
+                quantize_f32_to_q2_g32(block[n], 1, 128, dst + row * q2_g32_row_bytes(K) + kb * 36);
+            }
+        }
+    };
+    if (pool) pool->run(convert);
+    else convert(0, 1);
+}
+
+inline DsQ2Expert convert_exl3_expert_to_q2_g32(const DsExl3RamExpertView& v,
+                                                DsQ2ThreadPool* pool = nullptr,
+                                                uint32_t up_bits_x2 = 0, uint32_t down_bits_x2 = 0) {
+    const uint32_t D = v.hidden, I = v.intermediate;
+    auto w = make_ds_q2_expert(D, I);
+    auto* gate = w.data.data();
+    transquant_exl3_to_q2_g32(v.gate_trellis, v.gate_suh, v.gate_svh, I, D,
+                              v.bits_x2, gate, v.n_major, pool);
+    transquant_exl3_to_q2_g32(v.up_trellis, v.up_suh, v.up_svh, I, D,
+                              up_bits_x2 ? up_bits_x2 : v.bits_x2, gate + w.gate_bytes, v.n_major, pool);
+    transquant_exl3_to_q2_g32(v.down_trellis, v.down_suh, v.down_svh, D, I,
+                              down_bits_x2 ? down_bits_x2 : v.bits_x2,
+                              gate + w.gate_bytes + w.up_bytes, v.n_major, pool);
+    return w;
+}
+
+class DsQ2RamLruStore {
+public:
+    using Handle = std::shared_ptr<const DsQ2Expert>;
+    explicit DsQ2RamLruStore(uint64_t budget) : budget_(budget) {}
+
+    // Handles keep in-flight weights alive across eviction.
+    Handle find(uint32_t layer, uint32_t expert) {
+        std::lock_guard lock(mu_);
+        auto it = map_.find((uint64_t(layer) << 32) | expert);
+        if (it == map_.end()) return {};
+        list_.splice(list_.begin(), list_, it->second);
+        return it->second->second;
+    }
+
+    bool insert(uint32_t layer, uint32_t expert, Handle w) {
+        if (!w || w->data.empty() || w->data.size() > budget_) return false;
+        std::lock_guard lock(mu_);
+        const uint64_t key = (uint64_t(layer) << 32) | expert;
+        if (auto it = map_.find(key); it != map_.end()) {
+            used_ -= it->second->second->data.size();
+            list_.erase(it->second);
+            map_.erase(it);
+        }
+        while (used_ > budget_ - w->data.size()) {
+            used_ -= list_.back().second->data.size();
+            map_.erase(list_.back().first);
+            list_.pop_back();
+        }
+        list_.emplace_front(key, std::move(w));
+        map_[key] = list_.begin();
+        used_ += list_.front().second->data.size();
+        return true;
+    }
+
+    uint64_t used_bytes() const { std::lock_guard lock(mu_); return used_; }
+
+private:
+    mutable std::mutex mu_;
+    uint64_t budget_, used_ = 0;
+    std::list<std::pair<uint64_t, Handle>> list_;
+    std::unordered_map<uint64_t, decltype(list_)::iterator> map_;
+};
+
+#ifndef _WIN32
+// Sparse fixed offsets by original ID. Changing the VRAM budget or profile
+// only requires baking newly cold experts. Publish the presence map *after*
+// flushing data so interrupted writes can never become cache hits.
+class DsQ2NvmeStore {
+    struct Header {
+        char magic[8] = {'W','G','Q','2','G','3','2',0};
+        uint32_t version = 1, layers, experts, hidden, inter, reserved = 0;
+        uint64_t fingerprint;
+    };
+    static_assert(sizeof(Header) == 40);
+    Header header_{};
+    int fd_ = -1;
+    size_t bytes_ = 0;
+    std::vector<uint8_t> present_;
+    std::string temp_, path_;
+    bool writing_ = false;
+
+    size_t index(uint32_t l, uint32_t e) const {
+        if (l >= header_.layers || e >= header_.experts) throw std::out_of_range("Q2 expert index");
+        return size_t(l) * header_.experts + e;
+    }
+    uint64_t offset(size_t i) const {
+        return ((sizeof(Header) + present_.size() + 4095) & ~uint64_t(4095)) + i * bytes_;
+    }
+    static void fail(const char* op) {
+        throw std::system_error(errno, std::generic_category(), op);
+    }
+    void transfer(void* data, size_t len, uint64_t pos, bool write) const {
+        auto* p = static_cast<uint8_t*>(data);
+        while (len) {
+            const ssize_t n = write ? ::pwrite(fd_, p, len, pos) : ::pread(fd_, p, len, pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) fail(write ? "Q2 pwrite" : "Q2 pread");
+            if (!n) throw std::runtime_error("Short Q2 file transfer");
+            p += n;
+            pos += n;
+            len -= n;
+        }
+    }
+
+public:
+    DsQ2NvmeStore(uint64_t fingerprint, uint32_t L, uint32_t E, uint32_t D, uint32_t I) {
+        if (!L || !E || !D || !I || D > (1u << 20) || I > (1u << 20))
+            throw std::invalid_argument("Invalid Q2 dimensions");
+        header_.fingerprint = fingerprint;
+        header_.layers = L;
+        header_.experts = E;
+        header_.hidden = D;
+        header_.inter = I;
+        bytes_ = q2_g32_expert_bytes(D, I);
+        if (uint64_t(L) * E > (INT64_MAX - 4096ull) / (bytes_ + 1))
+            throw std::overflow_error("Q2 file too large");
+        present_.resize(size_t(L) * E);
+    }
+    DsQ2NvmeStore(const DsQ2NvmeStore&) = delete;
+    DsQ2NvmeStore& operator=(const DsQ2NvmeStore&) = delete;
+    ~DsQ2NvmeStore() {
+        if (fd_ >= 0) ::close(fd_);
+        if (!temp_.empty()) ::unlink(temp_.c_str());
+    }
+
+    bool open_existing(const std::string& path) {
+        if (fd_ >= 0) throw std::logic_error("Q2 store already open");
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            if (errno == ENOENT) return false;
+            fail("Open Q2 cache");
+        }
+        struct stat st{};
+        Header actual{};
+        if (::fstat(fd_, &st)) fail("Stat Q2 cache");
+        if (uint64_t(st.st_size) == offset(present_.size())) {
+            transfer(&actual, sizeof(actual), 0, false);
+            if (!std::memcmp(&actual, &header_, sizeof(actual))) {
+                transfer(present_.data(), present_.size(), sizeof(Header), false);
+                path_ = path;
+                return true;
+            }
+        }
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
+
+    void create(const std::string& path) {
+        if (fd_ >= 0) throw std::logic_error("Q2 store already open");
+        path_ = path;
+        std::string tmp = path + ".tmp.XXXXXX";
+        fd_ = ::mkstemp(tmp.data());
+        if (fd_ < 0) fail("Create Q2 cache");
+        temp_ = std::move(tmp);
+        writing_ = true;
+        if (::ftruncate(fd_, offset(present_.size()))) fail("Size Q2 cache");
+        transfer(&header_, sizeof(header_), 0, true);
+    }
+
+    bool contains(uint32_t l, uint32_t e) const { return present_[index(l, e)] == 1; }
+
+    // The writer runs only during load. Existing, published records are immutable.
+    void write_expert(uint32_t l, uint32_t e, const DsQ2Expert& w) {
+        const size_t i = index(l, e);
+        if (w.hidden != header_.hidden || w.intermediate != header_.inter || w.data.size() != bytes_)
+            throw std::invalid_argument("Mismatched Q2 expert");
+        if (!writing_) {
+            int fd = ::open(path_.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) fail("Extend Q2 cache");
+            ::close(fd_);
+            fd_ = fd;
+            if (::flock(fd_, LOCK_EX)) fail("Lock Q2 cache");
+            Header actual{};
+            transfer(&actual, sizeof(actual), 0, false);
+            if (std::memcmp(&actual, &header_, sizeof(actual))) throw std::runtime_error("Q2 cache changed");
+            transfer(present_.data(), present_.size(), sizeof(Header), false);
+            writing_ = true;
+        }
+        if (present_[i]) return;
+        transfer(const_cast<uint8_t*>(w.data.data()), bytes_, offset(i), true);
+        present_[i] = 1;
+    }
+
+    void finish() {
+        if (!writing_) return;
+        if (::fsync(fd_)) fail("Flush Q2 data");
+        transfer(present_.data(), present_.size(), sizeof(Header), true);
+        if (::fsync(fd_)) fail("Flush Q2 index");
+        if (!temp_.empty()) {
+            if (::rename(temp_.c_str(), path_.c_str())) fail("Publish Q2 cache");
+            temp_.clear();
+        } else if (::flock(fd_, LOCK_UN)) fail("Unlock Q2 cache");
+        writing_ = false;
+    }
+
+    DsQ2Expert read_expert(uint32_t l, uint32_t e) const {
+        if (!contains(l, e)) throw std::runtime_error("Missing Q2 expert");
+        auto w = make_ds_q2_expert(header_.hidden, header_.inter);
+        transfer(w.data.data(), bytes_, offset(index(l, e)), false);
+        return w;
+    }
+};
+#endif
 
 class DsQ2RamExpertStore {
 public:
@@ -550,170 +854,69 @@ public:
         uint64_t total_ns = 0;
     };
 
-    explicit DsQ2CpuMoeExecutor(int num_threads = 0) {
-        int hw = static_cast<int>(std::thread::hardware_concurrency());
-        if (hw <= 0) hw = 4;
-        if (num_threads <= 0) num_threads = std::min(16, std::max(2, hw / 2));
-        num_threads_ = std::max(1, std::min(num_threads, 64));
-        if (num_threads_ > 1) {
-            workers_.reserve(static_cast<size_t>(num_threads_ - 1));
-            for (int tid = 1; tid < num_threads_; ++tid) {
-                workers_.emplace_back([this, tid]() { worker_loop(tid); });
-            }
-        }
-    }
-
-    ~DsQ2CpuMoeExecutor() {
-        { std::lock_guard<std::mutex> lk(mu_); stop_ = true; ++gen_; }
-        cv_.notify_all();
-        for (auto& t : workers_) { if (t.joinable()) t.join(); }
-    }
-
-    DsQ2CpuMoeExecutor(const DsQ2CpuMoeExecutor&) = delete;
-    DsQ2CpuMoeExecutor& operator=(const DsQ2CpuMoeExecutor&) = delete;
-
-    int num_threads() const noexcept { return num_threads_; }
+    explicit DsQ2CpuMoeExecutor(int threads = 0) : pool_(threads) {}
+    int num_threads() const noexcept { return pool_.num_threads(); }
     const Stats& stats() const noexcept { return stats_; }
 
-    void execute(const float* x_f32, int T, int hidden,
-                 const ExpertTask* tasks, int n_tasks,
-                 float* out_hidden) {
+    // Adjacent routes for the same expert share weight decoding. Workers own
+    // disjoint output columns, including when several routes target one token.
+    void execute(const float* x, int T, int hidden, const ExpertTask* tasks,
+                 int n_tasks, float* out, float clamp = 0.0f) {
         if (n_tasks <= 0 || T <= 0 || hidden <= 0) return;
-        auto t0 = std::chrono::high_resolution_clock::now();
-
-        cur_x_ = x_f32;
-        cur_T_ = T;
-        cur_hidden_ = hidden;
-        cur_tasks_ = tasks;
-        cur_n_tasks_ = n_tasks;
-        cur_out_ = out_hidden;
-
-        uint32_t max_inter = 0;
-        for (int i = 0; i < n_tasks; ++i) {
-            max_inter = std::max(max_inter, tasks[i].view.intermediate);
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < n_tasks; ) {
+            const auto& v = tasks[i].view;
+            if (!v.valid() || v.hidden != uint32_t(hidden) || !v.intermediate)
+                throw std::invalid_argument("Invalid Q2 expert");
+            const uint32_t D = v.hidden, I = v.intermediate;
+            int M = 1;
+            while (M < 8 && i + M < n_tasks && tasks[i + M].view.gate_q2 == v.gate_q2) ++M;
+            if (M > 1) packed_.resize(size_t(M) * D);
+            for (int m = 0; m < M; ++m) {
+                int t = tasks[i + m].token_idx;
+                if (t < 0 || t >= T) throw std::out_of_range("Invalid Q2 route token");
+                if (M > 1) std::copy_n(x + size_t(t) * D, D, packed_.data() + size_t(m) * D);
+            }
+            const float* input = M == 1 ? x + size_t(tasks[i].token_idx) * D : packed_.data();
+            gate_.assign(size_t(M) * I, 0.0f);
+            up_.assign(size_t(M) * I, 0.0f);
+            down_.assign(size_t(M) * D, 0.0f);
+            pool_.run([&](int tid, int n) {
+                const uint32_t lo = I * tid / n, hi = I * (tid + 1) / n;
+                const size_t off = lo * q2_g32_row_bytes(D);
+                q2_g32_gemv_dispatch(v.gate_q2 + off, hi - lo, D, input, M, gate_.data() + lo, I);
+                q2_g32_gemv_dispatch(v.up_q2 + off, hi - lo, D, input, M, up_.data() + lo, I);
+                for (int m = 0; m < M; ++m) {
+                    for (uint32_t j = lo; j < hi; ++j) {
+                        const size_t k = size_t(m) * I + j;
+                        float g = gate_[k], u = up_[k];
+                        if (clamp > 0) { g = std::min(g, clamp); u = std::clamp(u, -clamp, clamp); }
+                        gate_[k] = q2_silu_f32(g) * u;
+                    }
+                }
+            });
+            pool_.run([&](int tid, int n) {
+                const uint32_t lo = D * tid / n, hi = D * (tid + 1) / n;
+                q2_g32_gemv_dispatch(v.down_q2 + lo * q2_g32_row_bytes(I), hi - lo, I,
+                                     gate_.data(), M, down_.data() + lo, D);
+                for (int m = 0; m < M; ++m) {
+                    const auto& task = tasks[i + m];
+                    float* dst = out + size_t(task.token_idx) * D;
+                    for (uint32_t j = lo; j < hi; ++j)
+                        dst[j] += down_[size_t(m) * D + j] * task.route_weight;
+                }
+            });
+            i += M;
         }
-        cur_max_inter_ = static_cast<int>(max_inter);
-        const size_t act_need = static_cast<size_t>(n_tasks) * max_inter;
-        if (act_buf_.size() < act_need) act_buf_.resize(act_need);
-
-        run_parallel(1);
-        run_parallel(2);
-
-        auto t1 = std::chrono::high_resolution_clock::now();
-        stats_.experts_executed += static_cast<uint64_t>(n_tasks);
-        stats_.total_ns += static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        stats_.experts_executed += n_tasks;
+        stats_.total_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
     }
 
 private:
-    void run_phase(int phase, int tid) noexcept {
-        const int n = cur_n_tasks_;
-        const int begin = (n * tid) / num_threads_;
-        const int end = (n * (tid + 1)) / num_threads_;
-
-        if (phase == 1) {
-            for (int t = begin; t < end; ++t) {
-                const auto& task = cur_tasks_[t];
-                const auto& v = task.view;
-                if (!v.valid()) continue;
-                const uint32_t inter = v.intermediate;
-                const uint32_t K = v.hidden;
-                const float* xp = cur_x_ + static_cast<size_t>(task.token_idx) * K;
-                float* act = act_buf_.data() + static_cast<size_t>(t) * cur_max_inter_;
-
-                std::vector<float> gate_out(inter, 0.0f);
-                std::vector<float> up_out(inter, 0.0f);
-
-                q2_g32_gemv_dispatch(v.gate_q2, inter, K, xp, 1, gate_out.data());
-                q2_g32_gemv_dispatch(v.up_q2, inter, K, xp, 1, up_out.data());
-
-                for (uint32_t i = 0; i < inter; ++i) {
-                    act[i] = q2_silu_f32(gate_out[i]) * up_out[i];
-                }
-            }
-        } else {
-            for (int t = begin; t < end; ++t) {
-                const auto& task = cur_tasks_[t];
-                const auto& v = task.view;
-                if (!v.valid()) continue;
-                const uint32_t K = v.hidden;
-                const uint32_t inter = v.intermediate;
-                const float* act = act_buf_.data() + static_cast<size_t>(t) * cur_max_inter_;
-                float* out = cur_out_ + static_cast<size_t>(task.token_idx) * K;
-
-                std::vector<float> down_out(K, 0.0f);
-                q2_g32_gemv_dispatch(v.down_q2, K, inter, act, 1, down_out.data());
-
-                const float w = task.route_weight;
-                for (uint32_t d = 0; d < K; ++d) {
-                    out[d] += down_out[d] * w;
-                }
-            }
-        }
-    }
-
-    void run_parallel(int phase) noexcept {
-        if (num_threads_ <= 1) { run_phase(phase, 0); return; }
-        cur_phase_.store(phase, std::memory_order_relaxed);
-        done_count_.store(0, std::memory_order_relaxed);
-        gen_.fetch_add(1, std::memory_order_seq_cst);
-        { std::lock_guard<std::mutex> lk(mu_); }
-        cv_.notify_all();
-        run_phase(phase, 0);
-        while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
-#if defined(__x86_64__) || defined(_M_X64)
-            __builtin_ia32_pause();
-#else
-            std::this_thread::yield();
-#endif
-        }
-    }
-
-    void worker_loop(int tid) noexcept {
-        uint64_t my_gen = 0;
-        for (;;) {
-            uint64_t g = gen_.load(std::memory_order_acquire);
-            if (g == my_gen) {
-                for (int sp = 0; sp < 2000; ++sp) {
-                    g = gen_.load(std::memory_order_acquire);
-                    if (g != my_gen) break;
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
-                }
-            }
-            if (g == my_gen) {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() {
-                    return gen_.load(std::memory_order_seq_cst) != my_gen || stop_;
-                });
-                g = gen_.load(std::memory_order_acquire);
-            }
-            if (stop_) return;
-            my_gen = g;
-            run_phase(cur_phase_.load(std::memory_order_relaxed), tid);
-            done_count_.fetch_add(1, std::memory_order_release);
-        }
-    }
-
-    int num_threads_ = 1;
-    std::vector<std::thread> workers_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<int> cur_phase_{0};
-    std::atomic<int> done_count_{0};
-    bool stop_ = false;
+    DsQ2ThreadPool pool_;
     Stats stats_{};
-
-    const float* cur_x_ = nullptr;
-    int cur_T_ = 0;
-    int cur_hidden_ = 0;
-    const ExpertTask* cur_tasks_ = nullptr;
-    int cur_n_tasks_ = 0;
-    int cur_max_inter_ = 0;
-    float* cur_out_ = nullptr;
-    std::vector<float> act_buf_;
+    std::vector<float> packed_, gate_, up_, down_;
 };
 
 } // namespace ink
